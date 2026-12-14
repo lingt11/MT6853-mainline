@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <linux/module.h>
+#include <linux/io.h>
+#include <linux/of.h>
+#include <linux/iopoll.h>
+#include <linux/ioport.h>
+#include <linux/delay.h>
+static void __iomem *wrap, *bus;
+static bool gated;
+static int bus_open(void)
+{
+	u32 v;
+	gated = readl(wrap + 0xe00) & 1;
+	if (gated)
+		writel(1, wrap + 0xe04);
+	return readl_poll_timeout(wrap + 0xe00, v, !(v & 1), 5, 1000);
+}
+static void bus_close(void)
+{
+	if (gated) {
+		writel(1, wrap + 0xe08);
+		readl(wrap + 0xe00);
+	}
+}
+#include "pio.inc"
+#include "read.inc"
+#include "guard.inc"
+static void cleanup(void)
+{
+	stop_guard();
+	if (wrap)
+		iounmap(wrap);
+	if (bus)
+		iounmap(bus);
+	release_mem_region(0x11d00000, 0x1000);
+}
+static int __init start(void)
+{
+	void __iomem *gpio;
+	u32 pins;
+	int ret;
+	if (!of_machine_is_compatible("xiaomi,cannon") ||
+	    !of_machine_is_compatible("mediatek,mt6853"))
+		return -ENODEV;
+	if (!request_mem_region(0x11d00000, 0x1000, "cannon-i2c5"))
+		return -EBUSY;
+	wrap = ioremap(0x11d04000, 0x1000);
+	bus = ioremap(0x11d00000, 0x1000);
+	gpio = ioremap(0x10005000, 0x1000);
+	if (!wrap || !bus || !gpio) {
+		if (gpio)
+			iounmap(gpio);
+		cleanup();
+		return -ENOMEM;
+	}
+	pins = (readl(gpio + 0x3d0) >> 12) & 255;
+	iounmap(gpio);
+	pr_info("cannon-chg: pins=%02x gate=%x\n", pins, readl(wrap + 0xe00));
+	ret = bus_open();
+	if (!ret) {
+		pr_info("cannon-chg: start=%x mask=%x irq=%x ctrl=%x timing=%x lt=%x hs=%x div=%x io=%x fifo=%x\n",
+			readw(bus + 0x24), readw(bus + 8), readw(bus + 12),
+			readw(bus + 16), readw(bus + 32), readw(bus + 0x2c),
+			readw(bus + 0x30), readw(bus + 0x48), readw(bus + 0x34),
+			readw(bus + 0xf4));
+		struct chip_state st;
+		if (pins != 0x11 || readw(bus + 0x34) != 0)
+			ret = -ENODEV;
+		else
+			ret = sample(&st);
+		if (!ret)
+			report(&st);
+	}
+	bus_close();
+	if (!ret && guard)
+		ret = start_guard();
+	if (ret)
+		cleanup();
+	return ret;
+}
+module_init(start);
+module_exit(cleanup);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Cannon MT6360 charging control");

@@ -1,0 +1,101 @@
+#!/bin/sh
+export PATH=/bin:/sbin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t configfs configfs /sys/kernel/config
+exec </dev/console >/dev/console 2>&1
+if grep -qw cannon_selftest /proc/cmdline; then
+ insmod /dummy.ko && cat /proc/modules && rmmod dummy && echo MODULE_TEST_OK
+fi
+say(){ echo "<5>cannon9: $*" >/dev/kmsg; }
+fail(){
+ say "FAIL: $*"; say "blocks: $(ls /sys/class/block)"
+ dmesg | grep -Ei "ufsh|ufs |scsi|sd [0-9]|EXT4-fs|overlayfs|cannon9:" | tail -26 >/run/status
+ if [ -e /dev/ttyGS0 ]; then
+  (while :; do cat /run/status >/dev/ttyGS0; sleep 5; done) &
+ fi
+ while :; do sleep 60; done
+}
+mkdir -p /run /lower /volatile /newroot
+say "initramfs $(uname -r)"
+(
+ set -e
+ cd /sys/kernel/config/usb_gadget
+ mkdir cannon
+ cd cannon
+ echo 0x1d6b >idVendor
+ echo 0x0104 >idProduct
+ mkdir strings/0x409
+ echo cannon-mainline >strings/0x409/serialnumber
+ echo Linux >strings/0x409/manufacturer
+ echo 'Cannon UAC2 + ACM' >strings/0x409/product
+ mkdir configs/c.1 functions/uac2.usb0 functions/acm.usb0
+ ln -s functions/uac2.usb0 configs/c.1/
+ ln -s functions/acm.usb0 configs/c.1/
+ for u in /sys/class/udc/*; do
+  [ -e "$u" ] || continue
+  echo "${u##*/}" >UDC
+  say "USB bound $u"
+  exit 0
+ done
+) || say 'USB setup failed'
+rootid=7ca3889c-8f19-4d72-93b9-efb992b821b7
+homeid=dc86a99c-4ac7-4d47-8c6c-642a8b5dc80c
+i=0
+while [ "$i" -lt 14 ]; do
+ for d in /dev/sd*[0-9] /dev/vd?; do
+  [ -b "$d" ] || continue
+  case "$d" in /dev/sd*) grep -Eq '^PARTNAME=(super|userdata)$' "/sys/class/block/${d##*/}/uevent" || continue;; esac
+  case "$(blkid "$d")" in
+   *" UUID=\"$rootid\""*) rootdev=$d;;
+   *" UUID=\"$homeid\""*) homedev=$d;;
+  esac
+ done
+ [ -n "$rootdev" ] && [ -n "$homedev" ] && break
+ sleep 1
+ i=$((i+1))
+done
+[ -n "$rootdev" ] || fail 'root UUID missing'
+say "root=$rootdev home=$homedev"
+for volume in "$rootdev" "$homedev"; do
+ [ -n "$volume" ] || continue
+ blockdev --setro "$volume" || fail "blockdev $volume"
+ [ "$(blockdev --getro "$volume")" = 1 ] || fail "read-only check $volume"
+ say "read-only block device $volume"
+done
+mount -t ext4 -o ro,noload "$rootdev" /lower || fail ext4
+[ -x /lower/bin/busybox ] && [ -f /lower/etc/alpine-release ] && [ -x /lower/init ] || fail identity
+mount -t tmpfs -o size=48m tmpfs /volatile || fail tmpfs
+mkdir /volatile/upper /volatile/work
+mount -t overlay overlay -o lowerdir=/lower,upperdir=/volatile/upper,workdir=/volatile/work /newroot || fail overlay
+mkdir -p /newroot/home /newroot/dev /newroot/sys /newroot/proc /newroot/run
+if [ -n "$homedev" ]; then
+ mount -t ext4 -o ro,noload,nosuid,nodev "$homedev" /newroot/home || fail home
+fi
+if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
+ if insmod /cannon_power.ko enable=1 && insmod /cannon_bind.ko && [ -c /dev/dri/renderD128 ]; then
+  say 'cannon11: Panfrost renderD128 ready'
+ else
+  say 'cannon11: GPU unavailable, continuing Alpine'
+ fi
+fi
+if [ -e /sys/module/cannon_power ] && [ -e /sys/module/cannon_bind ]; then
+ if insmod /cannon_battery.ko publish=1; then
+  say "cannon12: battery uV=$(cat /sys/class/power_supply/battery/voltage_now)"
+ else
+  say "cannon12: telemetry unavailable, continuing"
+ fi
+fi
+if mkdir /newroot/cannon13 && cp /wifi13/* /newroot/cannon13/; then
+ say 'v13 wireless files ready'
+else
+ say 'v13 wireless files missing, continuing to USB SSH'
+fi
+cp /cannon-stage2 /newroot/cannon-stage2 || fail stage2
+chmod 755 /newroot/cannon-stage2
+chroot /newroot /bin/busybox sh -c 'test -x /init && /bin/busybox cat /etc/alpine-release' || fail chroot
+say 'switch_root to Alpine'
+for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
+exec switch_root /newroot /bin/busybox sh /cannon-stage2

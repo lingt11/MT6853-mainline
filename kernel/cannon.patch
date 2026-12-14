@@ -1,0 +1,430 @@
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -894,6 +894,13 @@
+  * and then initialize num_supplies with ARRAY_SIZE - 1.
+  */
+ static const char * const default_supplies[] = { "mali", NULL };
++static const struct panfrost_compatible mt6853_cannon_data = {
++	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
++	.supply_names = default_supplies,
++	.num_pm_domains = 1,
++	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
++};
++
+ static const struct panfrost_compatible default_data = {
+ 	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
+ 	.supply_names = default_supplies,
+@@ -993,6 +1000,7 @@
+ 	{ .compatible = "arm,mali-t860", .data = &default_data, },
+ 	{ .compatible = "arm,mali-t880", .data = &default_data, },
+ 	{ .compatible = "arm,mali-bifrost", .data = &default_data, },
++	{ .compatible = "mediatek,mt6853-mali", .data = &mt6853_cannon_data },
+ 	{ .compatible = "arm,mali-valhall-jm", .data = &default_data, },
+ 	{ .compatible = "mediatek,mt8183-mali", .data = &mediatek_mt8183_data },
+ 	{ .compatible = "mediatek,mt8183b-mali", .data = &mediatek_mt8183_b_data },
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -84,6 +84,43 @@
+ 	 */
+ SYM_CODE_START(primary_entry)
+ 	bl	record_mmu_state
++
++	// Only for the cannon LK handoff, MMU off.
++	cbnz	x19, .Lcannon_done
++	movz	x9, #0x4bc8, lsl #16
++	cmp	x0, x9
++	b.ne	.Lcannon_done
++	movz	x9, #0x47a8, lsl #16
++	mov	x0, x9
++	adr_l	x10, cannon_linux_dtb
++	adr_l	x11, cannon_linux_dtb_end
++.Lcannon_copy:
++	ldr	x12, [x10], #8
++	str	x12, [x9], #8
++	cmp	x10, x11
++	b.lo	.Lcannon_copy
++	dsb	sy
++	movz	x9, #0xf000
++	movk	x9, #0x4d09, lsl #16
++	ldr	w10, [x9]
++	movz	w11, #0x4244
++	movk	w11, #0x4347, lsl #16
++	cmp	w10, w11
++	b.ne	.Lcannon_done
++	adr_l	x10, cannon_marker
++	ldr	x11, [x10]
++	ldr	x12, [x10, #8]
++	str	w11, [x9, #12]
++	lsr	x11, x11, #32
++	str	w11, [x9, #16]
++	str	w12, [x9, #20]
++	lsr	x12, x12, #32
++	str	w12, [x9, #24]
++	mov	w10, #16
++	str	w10, [x9, #4]
++	str	w10, [x9, #8]
++	dsb	sy
++.Lcannon_done:
+ 	bl	preserve_boot_args
+ 
+ 	adrp	x1, early_init_stack
+@@ -520,3 +557,14 @@
+ 	adrp	x0, KERNEL_START		// __pa(KERNEL_START)
+ 	br	x8
+ SYM_FUNC_END(__primary_switch)
++
++	.pushsection .rodata, "a"
++	.balign 8
++cannon_marker:
++	.ascii "CANNON-ENTRY-12\n"
++	.balign 8
++cannon_linux_dtb:
++	.incbin "cannon-linux.dtb"
++	.balign 8
++cannon_linux_dtb_end:
++	.popsection
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -167,6 +167,99 @@
+ 		pr_warn("Large number of MPIDR hash buckets detected\n");
+ }
+ 
++#include <linux/libfdt.h>
++#include <asm/early_ioremap.h>
++// SPDX-License-Identifier: GPL-2.0-only
++/* Only add complete banks already observed as System RAM on this cannon.
++ * Recheck every boot against the original LK FDT, including memreserve.
++ */
++struct cannon_bank { u64 start, end; };
++static const struct cannon_bank cannon_banks[] __initconst = {
++	{0x4d200000ULL, 0x5fe00000ULL},
++	{0x60000000ULL, 0x70000000ULL},
++	{0x73c00000ULL, 0x77e00000ULL},
++	{0x78a00000ULL, 0x7ba00000ULL},
++	{0x80000000ULL, 0x88000000ULL},
++	{0x8ca00000ULL, 0x8e000000ULL},
++	{0x8e400000ULL, 0x8f000000ULL},
++	{0x8f400000ULL, 0x96000000ULL},
++	{0x98000000ULL, 0x99000000ULL},
++	{0x99200000ULL, 0x99400000ULL},
++	{0xa0e00000ULL, 0xb1000000ULL},
++	{0xb3400000ULL, 0xb7e00000ULL},
++	{0xb9800000ULL, 0xbe000000ULL},
++	{0xbe600000ULL, 0xbf000000ULL},
++	{0xbf400000ULL, 0xbfc00000ULL},
++	{0xc0000000ULL, 0xffe00000ULL},
++	{0x100000000ULL, 0x1bfe00000ULL},
++};
++static unsigned char cannon_lk_fdt[0x80000] __initdata __aligned(8);
++static struct cannon_bank cannon_excluded[128] __initdata;
++
++static int __init cannon_exclude(unsigned int *nr, u64 start, u64 size)
++{
++	if (!size || start + size < start || *nr >= ARRAY_SIZE(cannon_excluded))
++		return -1;
++	cannon_excluded[*nr].start = start;
++	cannon_excluded[*nr].end = start + size;
++	(*nr)++;
++	return 0;
++}
++
++static int __init cannon_import_memory(const void *fdt)
++{
++	const fdt32_t *reg;
++	int i, j, node, rsv, len, count;
++	unsigned int nr = 0, added = 0;
++	bool pstore = false;
++	if (fdt_check_header(fdt) || fdt_totalsize(fdt) > sizeof(cannon_lk_fdt))
++		return -1;
++	node = fdt_path_offset(fdt, "/memory");
++	if (node < 0 || fdt_address_cells(fdt, 0) != 2 || fdt_size_cells(fdt, 0) != 2)
++		return -1;
++	reg = fdt_getprop(fdt, node, "reg", &len);
++	if (!reg || len != 16 || fdt64_ld((const fdt64_t *)(reg)) != 0x40000000 ||
++	    fdt64_ld((const fdt64_t *)(reg + 2)) != 0x180000000ULL)
++		return -1;
++	rsv = fdt_path_offset(fdt, "/reserved-memory");
++	if (rsv < 0 || fdt_address_cells(fdt, rsv) != 2 || fdt_size_cells(fdt, rsv) != 2)
++		return -1;
++	fdt_for_each_subnode(node, fdt, rsv) {
++		reg = fdt_getprop(fdt, node, "reg", &len);
++		if (!reg && len == -FDT_ERR_NOTFOUND)
++			continue;
++		if (!reg || len <= 0 || len % 16)
++			return -1;
++		for (j = 0; j < len / 4; j += 4) {
++			u64 a = fdt64_ld((const fdt64_t *)(reg + j));
++			u64 s = fdt64_ld((const fdt64_t *)(reg + j + 2));
++			if (a == 0x4d010000 && s == 0xe0000)
++				pstore = true;
++			if (cannon_exclude(&nr, a, s))
++				return -1;
++		}
++	}
++	if (node != -FDT_ERR_NOTFOUND || nr < 30 || !pstore)
++		return -1;
++	count = fdt_num_mem_rsv(fdt);
++	if (count < 0 || count > 128)
++		return -1;
++	for (i = 0; i < count; i++) {
++		uint64_t a, s;
++		if (fdt_get_mem_rsv(fdt, i, &a, &s) || cannon_exclude(&nr, a, s))
++			return -1;
++	}
++	for (i = 0; i < ARRAY_SIZE(cannon_banks); i++) {
++		u64 a = cannon_banks[i].start, b = cannon_banks[i].end;
++		for (j = 0; j < nr; j++)
++			if (a < cannon_excluded[j].end && b > cannon_excluded[j].start)
++				break;
++		if (j == nr && !memblock_add(a, b - a))
++			added += (b - a) >> 20;
++	}
++	return added;
++}
++
+ static void __init setup_machine_fdt(phys_addr_t dt_phys)
+ {
+ 	int size = 0;
+@@ -196,6 +289,14 @@
+ 			cpu_relax();
+ 	}
+ 
++	if (dt_phys == 0x47a80000 &&
++	    !copy_from_early_mem(cannon_lk_fdt, 0x4bc80000, sizeof(cannon_lk_fdt))) {
++		int mb = cannon_import_memory(cannon_lk_fdt);
++
++		pr_info("cannon10: additional RAM %d MiB (-1 invalid LK FDT)\n", mb);
++		memzero_explicit(cannon_lk_fdt, sizeof(cannon_lk_fdt));
++	}
++
+ 	/* Early fixups are done, map the FDT as read-only now */
+ 	fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
+ 
+--- a/drivers/tty/serial/earlycon.c
++++ b/drivers/tty/serial/earlycon.c
+@@ -344,3 +344,33 @@
+ }
+ 
+ #endif /* CONFIG_OF_EARLY_FLATTREE */
++
++// Diagnostic console for cannon. Only use the first page of its reserved console.
++static void cannon_write(struct console *con, const char *s, unsigned int count)
++{
++	void __iomem *b = early_console_dev.port.membase;
++	u32 pos = readl(b + 4), size = readl(b + 8);
++	if (pos >= 4084 || size > 4084 || pos > size)
++		return;
++	while (count--) {
++		writeb(*s++, b + 12 + pos);
++		if (++pos == 4084)
++			pos = 0;
++		if (size < 4084)
++			size++;
++	}
++	writel(size, b + 8);
++	writel(pos, b + 4);
++	mb();
++}
++static int __init cannon_setup(struct earlycon_device *dev, const char *args)
++{
++	void __iomem *b = dev->port.membase;
++	if (dev->port.mapbase != 0x4d09f000 || !b ||
++	    readl(b) != 0x43474244 || readl(b + 4) != 16 ||
++	    readl(b + 8) != 16 || readl(b + 12) != 0x4e4e4143)
++		return -ENODEV;
++	dev->con->write = cannon_write;
++	return 0;
++}
++EARLYCON_DECLARE(cannon, cannon_setup);
+--- a/drivers/usb/mtu3/mtu3_plat.c
++++ b/drivers/usb/mtu3/mtu3_plat.c
+@@ -324,6 +324,36 @@
+ 	return 0;
+ }
+ 
++/* MT6853 bring-up only. Preserve firmware's clock parents and rates. */
++static int cannon_usb_clocks(struct device *dev)
++{
++	void __iomem *infra, *pll;
++	u32 val;
++
++	infra = devm_ioremap(dev, 0x10001000, 0x1000);
++	pll = devm_ioremap(dev, 0x1000c3cc, 4);
++	if (!infra || !pll)
++		return -ENOMEM;
++	val = readl(pll);
++	dev_info(dev, "Cannon USBPLL=%x gates=%x dma=%x\n", val,
++		 readl(infra + 0xac), readl(infra + 0xd8));
++	if ((val & 7) != 5) {
++		writel(val | BIT(0), pll);
++		udelay(1);
++		writel(readl(pll) & ~BIT(1), pll);
++		udelay(1);
++		writel(readl(pll) | BIT(2), pll);
++		udelay(20);
++	}
++	writel(BIT(1) | BIT(31), infra + 0xa8);
++	writel(BIT(31), infra + 0xd4);
++	udelay(10);
++	if ((readl(pll) & 7) != 5 || (readl(infra + 0xac) & (BIT(1) | BIT(31))) ||
++	    (readl(infra + 0xd8) & BIT(31)))
++		return dev_err_probe(dev, -EIO, "Cannon USB clock enable failed\n");
++	return 0;
++}
++
+ static int mtu3_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+@@ -360,6 +390,11 @@
+ 
+ 	device_init_wakeup(dev, true);
+ 
++	if (of_device_is_compatible(node, "xiaomi,cannon-mtu3")) {
++		ret = cannon_usb_clocks(dev);
++		if (ret)
++			goto comm_init_err;
++	}
+ 	ret = ssusb_rscs_init(ssusb);
+ 	if (ret)
+ 		goto comm_init_err;
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -877,6 +877,26 @@
+ 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+ 
+ 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
++	/* The phone uses the PMIC for cable detection. This diagnostic image
++	 * runs only while cabled, in peripheral mode, with no VBUS sourcing. */
++	if (of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy")) {
++		dev_info(tphy->dev, "cannon before dtm0=%x dtm1=%x phy1=%x\n",
++			 readl(com + 0x68), readl(com + 0x6c),
++			 readl(instance->port_base + 0xb04));
++		mtk_phy_set_bits(instance->port_base + 0xb04, BIT(29));
++		udelay(250);
++		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, GENMASK(31, 30) | P2C_FORCE_SUSPENDM);
++		mtk_phy_clear_bits(com + U3P_U2PHYACR4, BIT(17) | BIT(16) | BIT(9) | BIT(8));
++		mtk_phy_set_bits(com + U3P_U2PHYACR4, BIT(18));
++		mtk_phy_clear_bits(com + U3P_USBPHYACR6,
++				   PA6_RG_U2_OTG_VBUSCMP_EN | PA6_RG_U2_BC11_SW_EN);
++		udelay(800);
++		mtk_phy_set_bits(com + U3P_U2PHYDTM1, BIT(13) | BIT(12) | BIT(10));
++		dev_info(tphy->dev, "cannon peripheral dtm0=%x dtm1=%x phy1=%x\n",
++			 readl(com + 0x68), readl(com + 0x6c),
++			 readl(instance->port_base + 0xb04));
++	}
++
+ 
+ 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
+ 		mtk_phy_set_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
+--- a/drivers/ufs/host/ufs-mediatek.c
++++ b/drivers/ufs/host/ufs-mediatek.c
+@@ -49,6 +49,7 @@
+ };
+ 
+ static const struct of_device_id ufs_mtk_of_match[] = {
++	{ .compatible = "mediatek,mt6853-ufshci" },
+ 	{ .compatible = "mediatek,mt8183-ufshci" },
+ 	{ .compatible = "mediatek,mt8195-ufshci" },
+ 	{},
+@@ -1308,6 +1309,11 @@
+ 		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
+ 
+ 	ufs_mtk_init_clocks(hba);
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
++		hba->caps &= ~(UFSHCD_CAP_RPM_AUTOSUSPEND | UFSHCD_CAP_CLK_GATING |
++			       UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_CRYPTO | UFSHCD_CAP_WB_EN);
++		host->ref_clk_enabled = true;
++	}
+ 
+ 	/*
+ 	 * ufshcd_vops_init() is invoked after
+@@ -2411,6 +2417,19 @@
+ 	struct ufs_hba *hba;
+ 	struct ufs_mtk_host *host;
+ 
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
++		void __iomem *infra = devm_ioremap(dev, 0x10001000, 0x1000);
++		const u32 mask = BIT(11) | BIT(13) | BIT(28);
++		if (!infra)
++			return -ENOMEM;
++		/* LK already configured the MPHY, voltage rails and PLL. */
++		dev_info(dev, "cannon UFS gates: %08x\n", readl(infra + 0xac));
++		writel(mask, infra + 0xa8);
++		udelay(10);
++		if (readl(infra + 0xac) & mask)
++			return dev_err_probe(dev, -EIO, "UFS clocks gated\n");
++	}
++
+ 	reset_node = of_find_compatible_node(NULL, NULL,
+ 					     "ti,syscon-reset");
+ 	if (!reset_node) {
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,5 @@
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++
++obj-$(CONFIG_ARCH_MEDIATEK) += cannon-check.o
+--- /dev/null
++++ b/drivers/soc/mediatek/cannon-check.c
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Read-only MT6853 boot state for the cannon diagnostic kernel. */
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/of.h>
++
++static int __init cannon_check_gpu(void)
++{
++	static const u16 regs[] = {0x8, 0xa, 0x1708, 0x1726, 0x1728, 0x172e,
++				   0x1f2e, 0x1f32, 0x1f36, 0x1b4a};
++	void __iomem *p;
++	unsigned int i;
++	u32 v, data;
++
++	if (!of_machine_is_compatible("xiaomi,cannon"))
++		return 0;
++	p = ioremap(0x10006000, 0x1000);
++	if (!p)
++		return -ENOMEM;
++	pr_info("cannon-gpu: SPM %08x %08x MFG0/1/2/3/5 %x %x %x %x %x\n",
++		readl(p+0x16c), readl(p+0x170), readl(p+0x308), readl(p+0x30c),
++		readl(p+0x310), readl(p+0x314), readl(p+0x31c));
++	iounmap(p);
++	p = ioremap(0x1000c000, 0x1000);
++	if (!p)
++		return -ENOMEM;
++	pr_info("cannon-gpu: PLL %x %x %x\n", readl(p+0x268), readl(p+0x26c), readl(p+0x274));
++	iounmap(p);
++	p = ioremap(0x10000000, 0x1000);
++	if (!p)
++		return -ENOMEM;
++	pr_info("cannon-gpu: CLK_CFG_4 %x\n", readl(p+0x50));
++	iounmap(p);
++	/* This test tree has no other PWRAP client. Never issue a PMIC write. */
++	p = ioremap(0x10026000, 0x1000);
++	if (!p)
++		return -ENOMEM;
++	v = readl(p+0xca8);
++	pr_info("cannon-gpu: PMIF status %x\n", v);
++	if (!(v & BIT(15)))
++		goto done;
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		if (readl_poll_timeout(p+0xca8, v, !(v & 14), 10, 1000))
++			break;
++		writel(regs[i], p+0xc80);
++		if (readl_poll_timeout(p+0xca8, v, (v & 14) == 12, 10, 1000))
++			break;
++		data = readl(p+0xc94) & 0xffff;
++		writel(1, p+0xca4);
++		pr_info("cannon-gpu: pmic %04x=%04x\n", regs[i], data);
++		if (!i && data != 0x5930)
++			break;
++	}
++done:
++	iounmap(p);
++	return 0;
++}
++late_initcall_sync(cannon_check_gpu);

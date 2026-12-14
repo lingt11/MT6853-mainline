@@ -1,0 +1,17 @@
+/dts-v1/;
+/plugin/;
+/ {
+ fragment@0 {
+  target-path = "/";
+  __overlay__ {
+   #address-cells = <2>;
+   #size-cells = <2>;
+   btif@1100c000 {
+    compatible = "mediatek,btif";
+    reg = <0 0x1100c000 0 0x1000>, <0 0x10217d80 0 0x80>, <0 0x10217e00 0 0x80>;
+    interrupts = <0 158 4>, <0 152 4>, <0 153 4>;
+    status = "okay";
+   };
+  };
+ };
+};
