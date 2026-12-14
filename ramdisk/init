@@ -74,6 +74,11 @@ mkdir -p /newroot/home /newroot/dev /newroot/sys /newroot/proc /newroot/run
 if [ -n "$homedev" ]; then
  mount -t ext4 -o ro,noload,nosuid,nodev "$homedev" /newroot/home || fail home
 fi
+if insmod /cannon_battery.ko publish=1; then
+ say "cannon12: battery uV=$(cat /sys/class/power_supply/battery/voltage_now)"
+else
+ say "cannon12: telemetry unavailable, continuing"
+fi
 if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
  if insmod /cannon_power.ko enable=1 && insmod /cannon_bind.ko && [ -c /dev/dri/renderD128 ]; then
   say 'cannon11: Panfrost renderD128 ready'
@@ -81,12 +86,15 @@ if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
   say 'cannon11: GPU unavailable, continuing Alpine'
  fi
 fi
-if [ -e /sys/module/cannon_power ] && [ -e /sys/module/cannon_bind ]; then
- if insmod /cannon_battery.ko publish=1; then
-  say "cannon12: battery uV=$(cat /sys/class/power_supply/battery/voltage_now)"
- else
-  say "cannon12: telemetry unavailable, continuing"
- fi
+if insmod /cannon_keys.ko; then
+ say 'cannon14: keys ready'
+else
+ say 'cannon14: keys unavailable, continuing'
+fi
+if insmod /cannon_touch.ko; then
+ say 'cannon14: touch ready'
+else
+ say 'cannon14: touch unavailable, continuing'
 fi
 if mkdir /newroot/cannon13 && cp /wifi13/* /newroot/cannon13/; then
  say 'v13 wireless files ready'

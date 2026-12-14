@@ -239,6 +239,28 @@ static int conn_bits(u16 addr, u16 mask, u16 data)
 	return (ret & mask) == data ? 0 : -EIO;
 }
 
+int cannon_pmic_read16(u16 reg)
+{
+	int ret;
+
+	mutex_lock(&lock);
+	ret = rd(reg);
+	mutex_unlock(&lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_pmic_read16);
+
+int cannon_pmic_write16(u16 addr, u16 data)
+{
+	int ret;
+
+	mutex_lock(&lock);
+	ret = write_conn(addr, data);
+	mutex_unlock(&lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_pmic_write16);
+
 static int conn_lp(u16 mode_reg, u16 en_reg, int user, int mode, u8 en, u8 cfg)
 {
 	int ret = 0;
