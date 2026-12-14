@@ -1,0 +1,97 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/include/nic/que_mgt.h
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/include/nic/que_mgt.h
+@@ -350,6 +350,9 @@
+ };
+ 
+ struct RX_BA_ENTRY {
++	/* Recent standalone MSDUs delivered in this peer/TID agreement. */
++	uint16_t delivered_sn[16];
++	unsigned long delivered_at[16];
+ 	u_int8_t fgIsValid;
+ 	struct QUE rReOrderQue;
+ 	uint16_t u2WinStart;
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/nic/que_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/nic/que_mgt.c
+@@ -3862,6 +3862,22 @@
+ 	RX_DIRECT_REORDER_UNLOCK(prAdapter, 0);
+ }
+ 
++static unsigned long ba_retries_suppressed;
++module_param(ba_retries_suppressed, ulong, 0444);
++
++static void qmRememberDelivered(struct RX_BA_ENTRY *ba, struct SW_RFB *rfb)
++{
++	unsigned int i = rfb->u2SSN & 15;
++
++	/* Subframes share an SN. Mark only the end of the aggregate. */
++	if ((rfb->ucPayloadFormat != RX_PAYLOAD_FORMAT_MSDU &&
++	     rfb->ucPayloadFormat != RX_PAYLOAD_FORMAT_LAST_SUB_AMSDU) ||
++	    rfb->eDst == RX_PKT_DESTINATION_NULL)
++		return;
++	ba->delivered_sn[i] = rfb->u2SSN;
++	ba->delivered_at[i] = jiffies;
++}
++
+ void qmInsertReorderPkt(IN struct ADAPTER *prAdapter,
+ 	IN struct SW_RFB *prSwRfb,
+ 	IN struct RX_BA_ENTRY *prReorderQueParm,
+@@ -4004,12 +4020,26 @@
+ 	}
+ 	/* Case 3: Fall behind */
+ 	else {
++		unsigned int i = u4SeqNo & 15;
++
++		/* No-drop exceptions must not reinject already delivered retries. */
++		if (prReorderQueParm->delivered_sn[i] == u4SeqNo &&
++		    time_before(jiffies, prReorderQueParm->delivered_at[i] + HZ) &&
++		    (HAL_RX_STATUS_GET_FRAME_CTL_FIELD(prSwRfb->prRxStatusGroup4)
++		     & MASK_FC_RETRY)) {
++			prSwRfb->eDst = RX_PKT_DESTINATION_NULL;
++			ba_retries_suppressed++;
++			qmPopOutReorderPkt(prAdapter, prSwRfb, prReturnedQue,
++				RX_DATA_REORDER_BEHIND_COUNT);
++			return;
++		}
+ #if CFG_SUPPORT_LOWLATENCY_MODE || CFG_SUPPORT_OSHARE
+ 		if (qmIsNoDropPacket(prAdapter, prSwRfb) ||
+ 			prReorderQueParm->fgNoDrop) {
+ 			DBGLOG(QM, LOUD, "QM: No drop packet:[%d](%d){%d,%d}\n",
+ 				prSwRfb->ucTid, u4SeqNo, u4WinStart, u4WinEnd);
+ 
++			qmRememberDelivered(prReorderQueParm, prSwRfb);
+ 			qmPopOutReorderPkt(prAdapter, prSwRfb,
+ 				prReturnedQue, RX_DATA_REORDER_BEHIND_COUNT);
+ 			return;
+@@ -4020,6 +4050,7 @@
+ 		if (prReorderQueParm->fgIsWaitingForPktWithSsn) {
+ 			DBGLOG(QM, LOUD, "QM:(P)[%u](%u){%u,%u}\n",
+ 				prSwRfb->ucTid, u4SeqNo, u4WinStart, u4WinEnd);
++			qmRememberDelivered(prReorderQueParm, prSwRfb);
+ 			qmPopOutReorderPkt(prAdapter, prSwRfb, prReturnedQue,
+ 				RX_DATA_REORDER_BEHIND_COUNT);
+ 			return;
+@@ -4366,6 +4397,7 @@
+ 				prReorderQueParm->ucTid,
+ 				prReorderedSwRfb->u2PacketLen,
+ 				prReorderedSwRfb->u2SSN);
++			qmRememberDelivered(prReorderQueParm, prReorderedSwRfb);
+ 			qmPopOutReorderPkt(prAdapter, prReorderedSwRfb,
+ 				prReturnedQue, RX_DATA_REORDER_WITHIN_COUNT);
+ 		}
+@@ -4500,6 +4532,7 @@
+ 				       prReorderedSwRfb->u2PacketLen,
+ 				       prReorderedSwRfb->u2SSN);
+ 
++			qmRememberDelivered(prReorderQueParm, prReorderedSwRfb);
+ 			qmPopOutReorderPkt(prAdapter, prReorderedSwRfb,
+ 				prReturnedQue, RX_DATA_REORDER_AHEAD_COUNT);
+ 		}
+@@ -4952,6 +4985,8 @@
+ 	if (prRxBaEntry) {
+ 		prRxBaEntry->ucStaRecIdx = ucStaRecIdx;
+ 		prRxBaEntry->ucTid = ucTid;
++		kalMemSet(prRxBaEntry->delivered_sn, 0xff,
++			  sizeof(prRxBaEntry->delivered_sn));
+ 		prRxBaEntry->u2WinStart = u2WinStart;
+ 		prRxBaEntry->u2WinSize = u2WinSize;
+ 		prRxBaEntry->u2WinEnd = ((u2WinStart + u2WinSize - 1) %

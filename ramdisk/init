@@ -6,9 +6,6 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t configfs configfs /sys/kernel/config
 exec </dev/console >/dev/console 2>&1
-if grep -qw cannon_selftest /proc/cmdline; then
- insmod /dummy.ko && cat /proc/modules && rmmod dummy && echo MODULE_TEST_OK
-fi
 say(){ echo "<5>cannon9: $*" >/dev/kmsg; }
 fail(){
  say "FAIL: $*"; say "blocks: $(ls /sys/class/block)"
@@ -66,7 +63,7 @@ if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
 fi
 if insmod /cannon_keys.ko; then say 'cannon14: keys ready'; else say 'cannon14: keys unavailable, continuing'; fi
 if insmod /cannon_touch.ko; then say 'cannon14: touch ready'; else say 'cannon14: touch unavailable, continuing'; fi
-# v24: preload the #28 drivers before either user space starts.
+# Preload modules matching this kernel.
 load24() {
  [ -d "/sys/module/$1" ] || insmod "$2/$1.ko" || { say "module $1 unavailable"; return 1; }
 }
@@ -113,6 +110,9 @@ if [ "$ubuntu_ok" = 1 ]; then
  rm -rf /newroot/cannon13
  mkdir -p /newroot/cannon13
  cp -a /wifi13/. /newroot/cannon13/ || fail wifi13
+ if [ -d /sys/module/cannon_battery ] && insmod /newroot/cannon13/cannon_charge.ko guard=1; then
+  insmod /v24/cannon_gauge.ko || say "battery extension unavailable"
+ fi
  for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
  if [ -x /newroot/usr/bin/python3 ]; then
   if [ -c /newroot/dev/rtc0 ]; then

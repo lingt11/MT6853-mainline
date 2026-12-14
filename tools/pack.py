@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repack the exact Cannon #28 v21 or the published v24 image."""
+"""Repack the published Cannon #29 v26 image."""
 import argparse
 import gzip
 import hashlib
@@ -11,8 +11,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-V21 = '3f79cd4ec83db146dbafcc25ae6bcafa1674f3935a06b0de7829191da3e86202'
-MODULES = ['cannon_bl', 'cannon_rtc', 'cannon_soc', 'cannon_gpu_temp']
+MODULES = ['cannon_bl', 'cannon_rtc', 'cannon_soc', 'cannon_gpu_temp', 'cannon_gauge']
 OFFSETS = [8, 16, 24, 1632, 1648]
 
 
@@ -59,6 +58,9 @@ def ramdisk(old, modules):
         for name, src in files.items():
             dest = root/name
             shutil.copyfile(ROOT/src, dest)
+            # The released initramfs retained an extra newline on these scripts.
+            if name in ("wifi13/clock", "wifi13/mac"):
+                dest.write_bytes(dest.read_bytes().rstrip(b"\n") + b"\n\n")
             dest.chmod(0o755)
         for name in MODULES:
             dest = root/'v24'/(name+'.ko')
@@ -66,7 +68,7 @@ def ramdisk(old, modules):
                 shutil.copyfile(modules/dest.name, dest)
             check(b'vermagic=7.4.0-rc6 ' in dest.read_bytes(), 'wrong ABI: '+name)
             dest.chmod(0o644)
-        names = ['.'] + sorted(str(p.relative_to(root)) for p in root.rglob('*'))
+        names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
         for n in names:
             path = root/n
             if path.is_dir():
@@ -82,17 +84,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('image', type=Path)
     ap.add_argument('out', type=Path)
-    ap.add_argument('--modules', type=Path, help='four #28 .ko files, required with v21')
+    ap.add_argument('--modules', type=Path, help='five #29 modules for the v24 initramfs directory')
     args = ap.parse_args()
     image = args.image.read_bytes()
     sha = hashlib.sha256(image).hexdigest()
     manifest = ROOT/'release.sha256'
-    allowed = [V21]
+    allowed = []
     if manifest.exists():
         allowed.extend(line.split()[0] for line in manifest.read_text().splitlines()
-                       if line.endswith('  cannon-v24.img'))
+                       if line.endswith('  cannon-v26.img'))
     check(sha in allowed, 'unrecognized input SHA256')
-    check(sha != V21 or args.modules, 'v21 requires --modules')
     parts = split(image)
     start = struct.unpack_from('<I', image, 20)[0]
     check(start == 0x47c80000, 'unexpected ramdisk address')
@@ -116,9 +117,9 @@ def main():
     check(len(result) < 64*1024*1024 and split(result) == parts, 'boot image invalid')
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    check(args.image.resolve() != (out/'cannon-v24.img').resolve(), 'choose a new output directory')
-    files = {'cannon-v24.img': result, 'Image.gz': parts[0], 'ram24.gz': rd,
-             'cannon-linux.dtb': after, 'cannon-linux-v24.dts': src.encode()}
+    check(args.image.resolve() != (out/'cannon-v26.img').resolve(), 'choose a new output directory')
+    files = {'cannon-v26.img': result, 'cannon.config': (ROOT/'kernel/cannon.config').read_bytes(), 'Image.gz': parts[0], 'ram26.gz': rd,
+             'cannon-linux.dtb': after, 'cannon-linux-v26.dts': src.encode()}
     lines = []
     for name, data in files.items():
         (out/name).write_bytes(data)

@@ -3,6 +3,7 @@ set -eu
 src=$(cd "$(dirname "$0")" && pwd)
 # Run from a build directory containing work/kernel12 and patched work/vendor12.
 git -C work/vendor12 apply --reverse --check "$src/port.patch"
+git -C work/vendor12 apply --reverse --check "$src/retry.patch"
 mkdir -p work/wifi12 rebuilt13
 for n in emi pmic; do
   mkdir -p "work/wifi12/$n"

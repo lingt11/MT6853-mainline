@@ -442,7 +442,7 @@ static void touch_poll_work(struct work_struct *w)
 			pr_info("bad touch hdr %02x %02x\n", rx[0], rx[1]);
 		}
 	}
-	schedule_delayed_work(&touch_poll_dw, msecs_to_jiffies(4));
+	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
 }
 
 static int touch_hw_setup(void)
@@ -544,7 +544,7 @@ static int __init cannon_touch_init(void)
 		return ret;
 	}
 
-	schedule_delayed_work(&touch_poll_dw, msecs_to_jiffies(4));
+	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
 	pr_info("FT8719 ready (fw %u bytes)\n", focaltech_fw_len);
 	return 0;
 }

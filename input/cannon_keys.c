@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/workqueue.h>
+#include <linux/suspend.h>
 
 #define KP_BASE		0x10010000
 #define KP_MEM1		0x04
@@ -36,6 +37,41 @@ module_param(debug, bool, 0644);
 
 static struct key_mon keys[3];
 static bool pmic_ok;
+static bool sleeping;
+static unsigned int wake_after = 15;
+module_param(wake_after, uint, 0600);
+MODULE_PARM_DESC(wake_after, "Suspend fallback in seconds, 0 for power key only");
+static void wake_timeout(struct work_struct *w)
+{
+	if (READ_ONCE(sleeping)) {
+		pr_info("suspend timeout wake\n");
+		pm_system_wakeup();
+	}
+}
+static DECLARE_DELAYED_WORK(wake_timer, wake_timeout);
+
+static int key_pm(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	unsigned int seconds = READ_ONCE(wake_after);
+	int v;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		v = pmic_read16(0x2a);
+		if (v < 0 || !(v & BIT(1)))
+			return NOTIFY_BAD;
+		WRITE_ONCE(sleeping, true);
+		if (seconds)
+			schedule_delayed_work(&wake_timer, min(seconds, 86400U) * HZ);
+		break;
+	case PM_POST_SUSPEND:
+		WRITE_ONCE(sleeping, false);
+		cancel_delayed_work_sync(&wake_timer);
+		break;
+	}
+	return NOTIFY_OK;
+}
+static struct notifier_block key_pm_nb = { .notifier_call = key_pm };
 
 static void key_mon_init(struct key_mon *k, int code, const char *name, bool state)
 {
@@ -61,6 +97,10 @@ static void key_mon_update(struct key_mon *k, bool raw)
 		return;
 	k->stable = raw;
 	k->count = 0;
+	if (raw && k->code == KEY_POWER && READ_ONCE(sleeping)) {
+		pr_info("power key wake\n");
+		pm_system_wakeup();
+	}
 	input_report_key(keys_input, k->code, raw);
 	input_sync(keys_input);
 	if (debug)
@@ -69,7 +109,8 @@ static void key_mon_update(struct key_mon *k, bool raw)
 
 static void key_poll_work(struct work_struct *w)
 {
-	u16 mem1 = readw(kp + KP_MEM1);
+	bool suspended = READ_ONCE(sleeping);
+	u16 mem1 = suspended ? 0x3 : readw(kp + KP_MEM1);
 	bool volup = !(mem1 & BIT(0));
 	bool voldn = !(mem1 & BIT(1));
 	bool pwr = false;
@@ -80,10 +121,12 @@ static void key_poll_work(struct work_struct *w)
 		if (v >= 0)
 			pwr = !((v >> 1) & 1);
 	}
-	key_mon_update(&keys[0], volup);
-	key_mon_update(&keys[1], voldn);
+	if (!suspended) {
+		key_mon_update(&keys[0], volup);
+		key_mon_update(&keys[1], voldn);
+	}
 	key_mon_update(&keys[2], pwr);
-	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(10));
+	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(suspended ? 30 : 10));
 }
 
 static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
@@ -144,6 +187,12 @@ static int __init cannon_keys_init(void)
 		iounmap(kp);
 		return -ENOMEM;
 	}
+	if (register_pm_notifier(&key_pm_nb)) {
+		input_unregister_device(keys_input);
+		symbol_put(cannon_pmic_read16);
+		iounmap(kp);
+		return -EINVAL;
+	}
 	schedule_delayed_work(&key_poll_dw, msecs_to_jiffies(10));
 	pr_info("ready (mem1=%04x top=%02x)\n", mem1, v);
 	return 0;
@@ -151,6 +200,8 @@ static int __init cannon_keys_init(void)
 
 static void __exit cannon_keys_exit(void)
 {
+	unregister_pm_notifier(&key_pm_nb);
+	cancel_delayed_work_sync(&wake_timer);
 	cancel_delayed_work_sync(&key_poll_dw);
 	if (keys_input)
 		input_unregister_device(keys_input);
