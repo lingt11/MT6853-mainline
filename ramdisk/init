@@ -20,26 +20,7 @@ fail(){
 }
 mkdir -p /run /home /newroot /lower /volatile
 say "initramfs $(uname -r)"
-(
- set -e
- cd /sys/kernel/config/usb_gadget
- mkdir g1
- cd g1
- echo 0x1d6b >idVendor
- echo 0x0104 >idProduct
- mkdir strings/0x409
- echo cannon-mainline >strings/0x409/serialnumber
- echo Linux >strings/0x409/manufacturer
- echo 'Cannon ACM' >strings/0x409/product
- mkdir configs/c.1 functions/acm.usb0
- ln -s functions/acm.usb0 configs/c.1/
- for u in /sys/class/udc/*; do
-  [ -e "$u" ] || continue
-  echo "${u##*/}" >UDC
-  say "USB bound $u"
-  exit 0
- done
-) || say 'USB setup failed'
+sh /usb-init || say "USB setup failed"
 rootid=7ca3889c-8f19-4d72-93b9-efb992b821b7
 homeid=dc86a99c-4ac7-4d47-8c6c-642a8b5dc80c
 i=0
@@ -85,6 +66,21 @@ if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
 fi
 if insmod /cannon_keys.ko; then say 'cannon14: keys ready'; else say 'cannon14: keys unavailable, continuing'; fi
 if insmod /cannon_touch.ko; then say 'cannon14: touch ready'; else say 'cannon14: touch unavailable, continuing'; fi
+# v24: preload the #28 drivers before either user space starts.
+load24() {
+ [ -d "/sys/module/$1" ] || insmod "$2/$1.ko" || { say "module $1 unavailable"; return 1; }
+}
+if [ -d /sys/module/cannon_battery ]; then
+ load24 cannon_rtc /v24
+ load24 cannon_cpufreq /wifi13
+fi
+if [ ! -d /sys/module/cannon_cpufreq ] || ! load24 cannon_soc /v24; then
+ load24 cannon_soc /wifi13
+fi
+if [ -d /sys/class/devfreq/13000000.gpu ]; then
+ load24 cannon_gpu_temp /v24
+fi
+load24 cannon_bl /v24
 ubuntu_ok=0
 if [ -f /home/ubuntu.use-image ]; then
  if losetup /dev/loop0 /home/ubuntu-root.img 2>/dev/null && mount -t ext4 -o rw /dev/loop0 /newroot; then
@@ -118,6 +114,14 @@ if [ "$ubuntu_ok" = 1 ]; then
  mkdir -p /newroot/cannon13
  cp -a /wifi13/. /newroot/cannon13/ || fail wifi13
  for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
+ if [ -x /newroot/usr/bin/python3 ]; then
+  if [ -c /newroot/dev/rtc0 ]; then
+   chroot /newroot /usr/bin/python3 /cannon13/clock boot || say "RTC fallback"
+  fi
+  if [ -s /newroot/etc/wifi-mac ]; then
+   chroot /newroot /usr/bin/python3 /cannon13/mac config || say "MAC config fallback"
+  fi
+ fi
  say "switch_root to Ubuntu"
  exec switch_root /newroot /usr/local/sbin/cannon-boot
 fi
@@ -130,6 +134,8 @@ mkdir -p /volatile/upper /volatile/work
 mount -t overlay overlay -o lowerdir=/lower,upperdir=/volatile/upper,workdir=/volatile/work /newroot || fail overlay
 mkdir -p /newroot/home /newroot/dev /newroot/sys /newroot/proc /newroot/run
 mount --bind /home /newroot/home || fail home-bind
+mkdir -p /newroot/cannon13
+cp -a /wifi13/. /newroot/cannon13/ || fail wifi13
 cp /cannon-stage2 /newroot/cannon-stage2 || fail stage2
 chmod 755 /newroot/cannon-stage2
 chroot /newroot /bin/busybox sh -c 'test -x /init && /bin/busybox cat /etc/alpine-release' || fail chroot

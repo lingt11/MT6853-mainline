@@ -6,8 +6,6 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs -o size=16m tmpfs /dev/shm
 ip link set lo up
 insmod /cannon13/cannon_display.ko >/run/display-init.log 2>&1 || echo "<4>cannon16: no active LK display" >/dev/kmsg
-insmod /cannon13/cannon_soc.ko >/run/soc-init.log 2>&1 || echo "<4>cannon15: CPU telemetry unavailable" >/dev/kmsg
-insmod /cannon13/cannon_cpufreq.ko >/run/cpufreq-init.log 2>&1 || echo "<4>cannon17: cpufreq unavailable" >/dev/kmsg
 if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
  insmod /cannon13/cannon_charge.ko guard=1 >/run/charge-init.log 2>&1 || echo "<3>cannon14: guard unavailable" >/dev/kmsg
 fi

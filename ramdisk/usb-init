@@ -1,0 +1,36 @@
+#!/bin/sh
+# Keep the original ACM interface numbers. Bind once when both functions exist.
+set -e
+cd /sys/kernel/config/usb_gadget
+mkdir g1
+cd g1
+echo 0x1d6b >idVendor
+echo 0x0104 >idProduct
+mkdir strings/0x409
+echo cannon-mainline >strings/0x409/serialnumber
+echo Linux >strings/0x409/manufacturer
+mkdir configs/c.1 functions/acm.usb0
+ln -s functions/acm.usb0 configs/c.1/
+set -- /sys/class/udc/*
+[ -e "$1" ] || exit 1
+udc=${1##*/}
+audio() {
+    a=functions/uac2.usb0
+    mkdir "$a" || return 1
+    for d in p c; do
+        echo 48000 >"$a/${d}_srate" || return 1
+        echo 3 >"$a/${d}_chmask" || return 1
+        echo 2 >"$a/${d}_ssize" || return 1
+    done
+    echo 'Cannon ACM + UAC2' >strings/0x409/product || return 1
+    ln -s "$a" configs/c.1/ || return 1
+    echo "$udc" >UDC || return 1
+    [ -c /dev/ttyGS0 ] && grep -q UAC2 /proc/asound/cards
+}
+if ! audio; then
+    if [ -n "$(cat UDC)" ]; then echo "" >UDC; fi
+    rm -f configs/c.1/uac2.usb0
+    echo 'Cannon ACM' >strings/0x409/product
+    echo "$udc" >UDC
+    echo '<4>cannon24: UAC2 unavailable, ACM only' >/dev/kmsg
+fi

@@ -96,7 +96,8 @@ static int get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	return hottest(*(int *)thermal_zone_device_priv(tz), temp);
 }
-static const struct thermal_zone_device_ops ops = { .get_temp = get_temp };
+#include "cool.inc"
+static const struct thermal_zone_device_ops ops = { .get_temp = get_temp, .should_bind = match_cluster };
 static int khz(char *buf, const struct kernel_param *kp)
 {
 	int i = *(int *)kp->arg;
@@ -120,6 +121,7 @@ static void cleanup(void)
 	for (i = 0; i < 2; i++)
 		if (!IS_ERR_OR_NULL(zones[i]))
 			thermal_zone_device_unregister(zones[i]);
+	release_limits();
 	while (started) {
 		void __iomem *a = lv + 0x100 * (--started);
 		writel(0, a);
@@ -167,8 +169,11 @@ static int __init start(void)
 		if (ret)
 			goto fail;
 		pr_info("cannon-soc: %s peak=%d mC\n", names[i], t);
-		zones[i] = thermal_tripless_zone_device_register(
-			names[i], &index_tc[i], &ops, NULL);
+		ret = register_limit(i);
+		if (ret)
+			goto fail;
+		zones[i] = thermal_zone_device_register_with_trips(
+			names[i], trips, ARRAY_SIZE(trips), &index_tc[i], &ops, NULL, 250, 1000);
 		if (IS_ERR(zones[i])) {
 			ret = PTR_ERR(zones[i]);
 			goto fail;

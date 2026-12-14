@@ -27,4 +27,4 @@ Details:
   voltage) for debugging.
 - The driver registers the standard cpufreq sysfs interface
   (`/sys/devices/system/cpu/cpufreq/policy0`, `policy6`), and schedutil drives
-  frequency scaling.  No cpuidle/thermal coupling yet.
+  frequency scaling.  v24 binds passive thermal limits through soc/cool.inc.

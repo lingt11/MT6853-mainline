@@ -43,6 +43,9 @@ while [ ! -d /sys/class/net/wlan0 ]; do
  sleep 1
  i=$((i+1))
 done
+if [ -s /etc/wifi-mac ] && [ -x /usr/bin/python3 ]; then
+ /usr/bin/python3 /cannon13/mac pre-up || state 'MAC override failed'
+fi
 ip link set wlan0 up
 state 'associating'
 if ! pidof wpa_supplicant >/dev/null; then
