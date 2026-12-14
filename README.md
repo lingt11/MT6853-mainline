@@ -10,7 +10,11 @@
 
 - v13 真机已启动 Alpine 3.20.3，八核、UFS、Panfrost Mali-G57 MC3、USB ACM 和 Wi-Fi 已运行。底层文件系统只读，根目录使用临时叠加层。
 - UAC2 已在设备端完成播放和采集准备，未验证主机双向传输。Wi-Fi 存在重复包和偶发丢包，EMI 权限尚未独立确认。联网依赖现有系统里的厂商固件、wmtloader、mtk_launcher 和 wpa_supplicant 配置。
-- v16 集成实验性充电管理与 CPU 温度、频率监测。已在 v13 在线验证停充和温度读取，自动恢复充电及完整温控保护未经验证。未启用 CPUFreq、系统休眠。
+- v16 集成实验性充电管理与 CPU 温度、频率监测。已在 v13 在线验证停充和温度读取，自动恢复充电及完整温控保护未经验证。v16 未启用 CPUFreq、系统休眠。
+- 当前仓库新增 CPUFreq 外部模块（[cpufreq/README.md](cpufreq/README.md)）：`kernel/cannon.config` 开启 `CONFIG_CPU_FREQ` 与 schedutil，使用厂商 B24G OPP 表和 MT6359P VPROC/VSRAM 调压；`ramdisk/cannon-stage2` 在电池模块存在时加载它。
+- CPUIdle 由 DT 的 PSCI idle states 提供（cpuoff/clusteroff/mcusysoff/s2idle），ARM PSCI cpuidle 驱动自动注册。
+- GPU devfreq / 动态调频 / 空闲断电：`gpu/cannon_bind.c` 注册 MFG 电源域和可调频 MFG 时钟，配合 DT 中 37 档 OPP 表（390–950 MHz）与 `power-domains`；详见 [gpu/README.md](gpu/README.md)。`ramdisk/init` 先加载 `cannon_battery.ko` 再加载 GPU 模块。
+- 触摸屏与按键：FT8719 触摸（SPI4，SPI mode 1，启动时下载 FocalTech 固件）与音量/电源键（MTK keypad + MT6359P PMIC pwrkey）由 [input/README.md](input/README.md) 中的外部模块提供；`kernel/cannon.config` 开启 `CONFIG_INPUT_EVDEV`，ramdisk 加载 `cannon_keys.ko`、`cannon_touch.ko`。
 
 ## 构建文件
 

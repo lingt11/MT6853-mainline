@@ -1,54 +1,619 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include <linux/module.h>
-#include <linux/io.h>
-#include <linux/of.h>
+/*
+ * Cannon (MT6853) GPU bring-up: MFG power domain, MFGPLL clock with OPP
+ * rates/voltages, and Panfrost platform-device enablement.
+ *
+ * Hardware facts (vendor mt6853 gpufreq/scpsys):
+ *  - GPU clock: MFGPLL (APMIXED 0x1000c000 + 0x268/0x26c), all GPU OPPs use
+ *    POSDIV_POWER_4 (CON1 bits 27:24 = 2). Clock mux TOP_MUX_MFG bit 18 of
+ *    TOPCKGEN CLK_CFG_4 (0x10000000+0x50), SET 0x54, CLR 0x58.
+ *  - GPU voltage: VPROC1 buck (ELR0 0x172e, DBG0 0x1726) and VSRAM_MD LDO
+ *    (ELR 0x1b4a, VOSEL1 0x1f36 shift 8), both 6250 uV steps starting at
+ *    400 mV / 500 mV.
+ *  - GPU power domains: SPM 0x10006000 PWR_CON 0x308 + 4*id for ids
+ *    0,1,2,3,5 (MFG0/1/2/3/5), PWR_STATUS 0x16c / 0x170 bit(id+2).
+ *  - MFGCFG 0x13fbf000: BG3D gate (status bit0, set 0x4, clr 0x8) and
+ *    external CG registers 0x20/0x24/0xb0/0xb4; bus idle poll at
+ *    0xb4/0x170/0x178.
+ *  - FHCTL 0x1000ce00, MFGPLL is PLL id 6. Frequency changes use the FHCTL
+ *    DVFS hopping sequence; posdiv is switched to 4 once at init while the
+ *    GPU clock mux is parked on the reference clock.
+ */
+#include <linux/bits.h>
 #include <linux/clk-provider.h>
 #include <linux/clkdev.h>
+#include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/mutex.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/pm_domain.h>
 #include "gpu.inc"
 
+#define APMIXED_BASE		0x1000c000
+#define MFGPLL_CON0		0x268
+#define MFGPLL_CON1		0x26c
+#define TOPCKGEN_BASE		0x10000000
+#define TOP_CLK_CFG_4		0x50
+#define TOP_CLK_CFG_4_SET	0x54
+#define TOP_CLK_CFG_4_CLR	0x58
+#define TOP_MFG_PLL_SEL		BIT(18)
+#define SPM_BASE		0x10006000
+#define SPM_PWR_STATUS		0x16c
+#define SPM_PWR_STATUS_2ND	0x170
+#define SPM_PWR_CON(id)		(0x308 + 4 * (id))
+#define MFGCFG_BASE		0x13fbf000
+#define FHCTL_BASE		0x1000ce00
+#define FH_BASE_STEP		0x14
+#define FH_CFG(id)		(0x3c + FH_BASE_STEP * (id))
+#define FH_UPDNLMT(id)		(0x40 + FH_BASE_STEP * (id))
+#define FH_DDS(id)		(0x44 + FH_BASE_STEP * (id))
+#define FH_DVFS(id)		(0x48 + FH_BASE_STEP * (id))
+#define FH_MON(id)		(0x4c + FH_BASE_STEP * (id))
+#define FH_HP_EN		0x00
+#define FH_CLK_CON		0x08
+#define FH_RST_CON		0x0c
+#define FH_SLOPE0		0x10
+#define FH_SFSTRX_EN		BIT(2)
+#define FH_FHCTLX_EN		BIT(0)
+#define FH_PLL_DVFS_TRI		BIT(31)
+#define FH_PLL_TGL_ORG		BIT(31)
+#define FH_DDS_MASK		0x3fffff
+#define MFG_FH_ID		6
+
+#define VPROC_BASE		40000
+#define VPROC_STEP		625
+#define VSRAM_BASE		50000
+#define VSRAM_STEP		625
+#define MAX_VPROC_VOLT		100000
+#define MAX_VSRAM_VOLT		100000
+#define VPROC1_ELR0		0x172e
+#define VPROC1_DBG0		0x1726
+#define VSRAM_MD_ELR		0x1b4a
+#define VSRAM_MD_VOSEL1		0x1f36
+
+struct cannon_gpu_opp {
+	u32 khz;
+	u32 vgpu;	/* 10 uV */
+	u32 vsram;	/* 10 uV */
+};
+
+/* Vendor g_opp_table_segment_3 (conservative voltages across segments). */
+static const struct cannon_gpu_opp gpu_opps[] = {
+	{ 950000, 80000, 80000 }, { 941000, 79375, 79375 },
+	{ 932000, 78750, 78750 }, { 923000, 78125, 78125 },
+	{ 915000, 77500, 77500 }, { 906000, 76875, 76875 },
+	{ 897000, 76250, 76250 }, { 888000, 75625, 75625 },
+	{ 880000, 75000, 75000 }, { 865000, 74375, 75000 },
+	{ 850000, 73750, 75000 }, { 835000, 73125, 75000 },
+	{ 820000, 72500, 75000 }, { 805000, 71875, 75000 },
+	{ 790000, 71250, 75000 }, { 775000, 70625, 75000 },
+	{ 760000, 70000, 75000 }, { 745000, 69375, 75000 },
+	{ 730000, 68750, 75000 }, { 715000, 68125, 75000 },
+	{ 700000, 67500, 75000 }, { 685000, 66875, 75000 },
+	{ 670000, 66250, 75000 }, { 655000, 65625, 75000 },
+	{ 640000, 65000, 75000 }, { 619000, 65000, 75000 },
+	{ 598000, 65000, 75000 }, { 577000, 64375, 75000 },
+	{ 556000, 64375, 75000 }, { 535000, 64375, 75000 },
+	{ 515000, 63750, 75000 }, { 494000, 63750, 75000 },
+	{ 473000, 63750, 75000 }, { 452000, 63125, 75000 },
+	{ 431000, 63125, 75000 }, { 410000, 63125, 75000 },
+	{ 390000, 62500, 75000 },
+};
+
+#define NUM_GPU_OPP ARRAY_SIZE(gpu_opps)
+
+static DEFINE_MUTEX(gpu_clk_lock);
+static void __iomem *apmixed, *topckg, *spm, *mfgcfg, *fhctl, *infra, *aux10215;
 static int overlay;
-static struct clk_hw *hw;
 static struct clk_lookup *lookup;
+static struct clk_hw mfg_clk_hw;
+static struct generic_pm_domain mfg_pd;
+static bool pd_off = true;
+module_param(pd_off, bool, 0644);
+
+extern int cannon_pmic_read16(u16 reg);
+extern int cannon_pmic_write16(u16 addr, u16 data);
+static int (*pmic_read16)(u16 reg);
+static int (*pmic_write16)(u16 addr, u16 data);
+
+static int opp_index_by_khz(u32 khz)
+{
+	unsigned int i, best = 0;
+	unsigned int best_diff = UINT_MAX;
+
+	for (i = 0; i < NUM_GPU_OPP; i++) {
+		unsigned int diff = khz > gpu_opps[i].khz ?
+			khz - gpu_opps[i].khz : gpu_opps[i].khz - khz;
+
+		if (diff < best_diff) {
+			best_diff = diff;
+			best = i;
+		}
+	}
+	return best;
+}
+
+static int opp_index_by_hz(unsigned long hz)
+{
+	return opp_index_by_khz((u32)(hz / 1000));
+}
+
+static u32 mfg_dds(u32 khz)
+{
+	u64 v = ((u64)(khz / 100) * 4) << 14;
+
+	return (u32)(((v / 26) + 5) / 10);
+}
+
+static unsigned long mfg_read_hz(void)
+{
+	u32 con1 = readl(apmixed + MFGPLL_CON1);
+	u32 dds = con1 & FH_DDS_MASK;
+	u32 pd = (con1 >> 24) & 7;
+	u64 freq = ((u64)(dds * 10 + 5) * 26) >> 14;
+
+	freq = freq / (1u << pd) * 100;
+	return (unsigned long)gpu_opps[opp_index_by_khz((u32)freq)].khz * 1000;
+}
+
+static int mfg_fh_hop(u32 dds)
+{
+	int i;
+	unsigned long flags;
+	u32 mon = 0;
+
+	local_irq_save(flags);
+	writel((readl(apmixed + MFGPLL_CON1) & FH_DDS_MASK) | FH_PLL_TGL_ORG,
+	       fhctl + FH_DDS(MFG_FH_ID));
+	writel(readl(fhctl + FH_CFG(MFG_FH_ID)) | FH_SFSTRX_EN | FH_FHCTLX_EN,
+	       fhctl + FH_CFG(MFG_FH_ID));
+	writel(0x6003c97, fhctl + FH_SLOPE0);
+	writel(readl(fhctl + FH_HP_EN) | BIT(MFG_FH_ID),
+	       fhctl + FH_HP_EN);
+	mb();
+	writel(dds | FH_PLL_DVFS_TRI, fhctl + FH_DVFS(MFG_FH_ID));
+	for (i = 0; i < 100; i++) {
+		mon = readl(fhctl + FH_MON(MFG_FH_ID)) & FH_DDS_MASK;
+		if (mon == dds)
+			break;
+		udelay(10);
+	}
+	writel((readl(apmixed + MFGPLL_CON1) & ~FH_DDS_MASK) | mon | BIT(31),
+	       apmixed + MFGPLL_CON1);
+	writel(readl(fhctl + FH_HP_EN) & ~BIT(MFG_FH_ID),
+	       fhctl + FH_HP_EN);
+	mb();
+	local_irq_restore(flags);
+	if (mon != dds) {
+		pr_err("cannon-mfg: FHCTL hop timeout target %x mon %x\n",
+		       dds, mon);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static int mfg_vproc_write(u32 volt)
+{
+	u32 sel;
+
+	if (volt < 40000)
+		volt = 40000;
+	if (volt > MAX_VPROC_VOLT)
+		volt = MAX_VPROC_VOLT;
+	sel = (volt - VPROC_BASE + VPROC_STEP - 1) / VPROC_STEP;
+	return pmic_write16(VPROC1_ELR0, sel & 0x7f);
+}
+
+static int mfg_vsram_write(u32 volt)
+{
+	u32 sel;
+
+	if (volt < 50000)
+		volt = 50000;
+	if (volt > MAX_VSRAM_VOLT)
+		volt = MAX_VSRAM_VOLT;
+	sel = (volt - VSRAM_BASE + VSRAM_STEP - 1) / VSRAM_STEP;
+	return pmic_write16(VSRAM_MD_ELR, sel & 0x7f);
+}
+
+static u32 settle_us(bool rising, u32 delta)
+{
+	if (rising)
+		return delta / 1250 + 9;
+	return delta / 500 + 9;
+}
+
+static int mfg_set_volt(u32 vgpu, u32 vsram)
+{
+	int rv = pmic_read16(VPROC1_DBG0);
+	int rs = pmic_read16(VSRAM_MD_VOSEL1);
+	u32 cur_v, cur_s, delay = 0;
+	bool rising;
+
+	if (rv < 0 || rs < 0)
+		return -EIO;
+	cur_v = VPROC_BASE + (rv & 0x7f) * VPROC_STEP;
+	cur_s = VSRAM_BASE + ((rs >> 8) & 0x7f) * VSRAM_STEP;
+	if (cur_v < 40000 || cur_v > 119375 || cur_s < 50000 || cur_s > 110000) {
+		pr_err("cannon-mfg: PMIC readback out of range %u/%u\n",
+		       cur_v, cur_s);
+		return -ERANGE;
+	}
+	rising = vgpu > cur_v;
+	if (vgpu > cur_v) {
+		if (mfg_vsram_write(vsram))
+			return -EIO;
+		if (mfg_vproc_write(vgpu))
+			return -EIO;
+		delay = max(settle_us(true, vsram > cur_s ? vsram - cur_s : 0),
+			    settle_us(true, vgpu - cur_v));
+	} else if (vgpu < cur_v) {
+		if (mfg_vproc_write(vgpu))
+			return -EIO;
+		if (mfg_vsram_write(vsram))
+			return -EIO;
+		delay = max(settle_us(false, cur_s > vsram ? cur_s - vsram : 0),
+			    settle_us(false, cur_v - vgpu));
+	} else if (vsram != cur_s) {
+		if (mfg_vsram_write(vsram))
+			return -EIO;
+		delay = settle_us(vsram > cur_s, vsram > cur_s ?
+				  vsram - cur_s : cur_s - vsram);
+	}
+	(void)rising;
+	if (delay)
+		udelay(delay);
+	return 0;
+}
+
+static int mfg_clk_set_rate(struct clk_hw *hw, unsigned long rate,
+			    unsigned long parent_rate)
+{
+	int idx = opp_index_by_hz(rate);
+	const struct cannon_gpu_opp *o = &gpu_opps[idx];
+	unsigned long cur_hz;
+	int ret = 0;
+
+	mutex_lock(&gpu_clk_lock);
+	cur_hz = mfg_read_hz();
+	if (cur_hz < o->khz * 1000UL) {
+		ret = mfg_set_volt(o->vgpu, o->vsram);
+		if (!ret)
+			ret = mfg_fh_hop(mfg_dds(o->khz));
+	} else if (cur_hz > o->khz * 1000UL) {
+		ret = mfg_fh_hop(mfg_dds(o->khz));
+		if (!ret)
+			ret = mfg_set_volt(o->vgpu, o->vsram);
+	} else {
+		ret = mfg_set_volt(o->vgpu, o->vsram);
+	}
+	mutex_unlock(&gpu_clk_lock);
+	pr_debug("cannon-mfg: set_rate %lu -> %u kHz cur %lu ret %d\n",
+		 rate, o->khz, cur_hz, ret);
+	return ret;
+}
+
+static unsigned long mfg_clk_recalc_rate(struct clk_hw *hw,
+					 unsigned long parent_rate)
+{
+	return mfg_read_hz();
+}
+
+static int mfg_clk_determine_rate(struct clk_hw *hw,
+				  struct clk_rate_request *req)
+{
+	int idx = opp_index_by_hz(req->rate);
+
+	req->rate = (unsigned long)gpu_opps[idx].khz * 1000UL;
+	return 0;
+}
+
+static const struct clk_ops mfg_clk_ops = {
+	.recalc_rate = mfg_clk_recalc_rate,
+	.determine_rate = mfg_clk_determine_rate,
+	.set_rate = mfg_clk_set_rate,
+};
+
+/* ---- MFG power domains ---- */
+
+static int mfg_domain_on(int id)
+{
+	void __iomem *r = spm + SPM_PWR_CON(id);
+	u32 bit = BIT(id + 2), v;
+
+	writel(readl(r) | BIT(2), r);
+	writel(readl(r) | BIT(3), r);
+	if (readl_poll_timeout(spm + SPM_PWR_STATUS, v, (v & bit) == bit,
+			       10, 10000))
+		return -ETIMEDOUT;
+	if (readl_poll_timeout(spm + SPM_PWR_STATUS_2ND, v, (v & bit) == bit,
+			       10, 10000))
+		return -ETIMEDOUT;
+	writel(readl(r) & ~BIT(4), r);
+	writel(readl(r) & ~BIT(1), r);
+	writel(readl(r) | BIT(0), r);
+	writel(readl(r) & ~BIT(8), r);
+	if (readl_poll_timeout(r, v, !(v & BIT(12)), 10, 10000))
+		return -ETIMEDOUT;
+	if (id == 1) {
+		if ((readl(aux10215 + 0x4c) & 0x1800) != 0x1800)
+			return -EIO;
+		writel(0x600000, infra + 0x2a4);
+		writel(0x80, infra + 0x718);
+		writel(0x200000, infra + 0x2ac);
+		writel(0x60, infra + 0x718);
+		if (readl_poll_timeout(infra + 0x724, v, !(v & 0xe0), 10, 10000) ||
+		    readl_poll_timeout(infra + 0x228, v, !(v & 0x600000),
+				       10, 10000) ||
+		    readl_poll_timeout(infra + 0x258, v, !(v & 0x200000),
+				       10, 10000))
+			return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static int mfg_domain_off(int id)
+{
+	void __iomem *r = spm + SPM_PWR_CON(id);
+	u32 bit = BIT(id + 2), v;
+
+	writel(readl(r) | BIT(8), r);
+	udelay(5);
+	writel(readl(r) | BIT(1), r);
+	writel(readl(r) & ~BIT(0), r);
+	writel(readl(r) | BIT(4), r);
+	writel(readl(r) & ~BIT(2), r);
+	writel(readl(r) & ~BIT(3), r);
+	if (readl_poll_timeout(spm + SPM_PWR_STATUS, v, !(v & bit), 10, 10000) ||
+	    readl_poll_timeout(spm + SPM_PWR_STATUS_2ND, v, !(v & bit),
+			       10, 10000))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+static void mfg_external_cg(void)
+{
+	u32 v;
+
+	v = readl(mfgcfg + 0x20);
+	v |= GENMASK(25, 22);
+	writel(v, mfgcfg + 0x20);
+
+	v = readl(mfgcfg + 0xb0);
+	v &= ~(BIT(10) | BIT(9) | BIT(19) | BIT(8));
+	writel(v, mfgcfg + 0xb0);
+
+	v = readl(mfgcfg + 0xb4);
+	v |= BIT(4);
+	writel(v, mfgcfg + 0xb4);
+
+	v = readl(mfgcfg + 0x24);
+	v |= BIT(0);
+	writel(v, mfgcfg + 0x24);
+}
+
+static int mfg_pd_power_on(struct generic_pm_domain *pd)
+{
+	static const int ids[] = { 0, 1, 2, 3, 5 };
+	u32 v;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		ret = mfg_domain_on(ids[i]);
+		if (ret) {
+			pr_err("cannon-mfg: domain %d on failed %d\n",
+			       ids[i], ret);
+			return ret;
+		}
+	}
+	writel(TOP_MFG_PLL_SEL, topckg + TOP_CLK_CFG_4_SET);
+	if (readl_poll_timeout(topckg + TOP_CLK_CFG_4, v,
+			       v & TOP_MFG_PLL_SEL, 10, 1000))
+		return -ETIMEDOUT;
+	mfg_external_cg();
+	/* enable BG3D clock gate (set clr bit, status bit0 goes 0) */
+	writel(1, mfgcfg + 8);
+	if (readl_poll_timeout(mfgcfg, v, !(v & 1), 10, 1000))
+		return -ETIMEDOUT;
+	pr_debug("cannon-mfg: power on\n");
+	return 0;
+}
+
+static int mfg_pd_power_off(struct generic_pm_domain *pd)
+{
+	static const int ids[] = { 5, 3, 2, 1, 0 };
+	u32 v;
+	int i, ret;
+
+	if (!pd_off) {
+		pr_debug("cannon-mfg: power off disabled\n");
+		return 0;
+	}
+	/* wait for the MFG bus to become idle */
+	writel(1, mfgcfg + 0xb4);
+	writel(3, mfgcfg + 0x170);
+	if (readl_poll_timeout(mfgcfg + 0x178, v, (v & 4) == 4, 10, 10000)) {
+		pr_err("cannon-mfg: bus not idle, canceling power off\n");
+		return -EBUSY;
+	}
+	/* disable BG3D clock gate (set bit, status bit0 goes 1) */
+	writel(1, mfgcfg + 4);
+	if (readl_poll_timeout(mfgcfg, v, v & 1, 10, 1000)) {
+		pr_err("cannon-mfg: BG3D gate off timeout\n");
+		return -ETIMEDOUT;
+	}
+	for (i = 0; i < ARRAY_SIZE(ids); i++) {
+		ret = mfg_domain_off(ids[i]);
+		if (ret) {
+			pr_err("cannon-mfg: domain %d off failed %d\n",
+			       ids[i], ret);
+			return ret;
+		}
+	}
+	pr_debug("cannon-mfg: power off\n");
+	return 0;
+}
+
 static int __init bind_gpu(void)
 {
- struct device_node *np;
- void __iomem *r;
- int err;
- u32 v;
- if(!of_machine_is_compatible("xiaomi,cannon")||!of_machine_is_compatible("mediatek,mt6853")) return -ENODEV;
- np=of_find_node_by_path("/gpu@13000000");
- if(!np) return -ENODEV;
- err=of_device_is_available(np)?-EBUSY:0;
- of_node_put(np);
- if(err) return err;
- r=ioremap(0x10006000,4096);
- if(!r) return -ENOMEM;
- v=readl(r+0x16c)&readl(r+0x170);
- iounmap(r);
- if((v&0xbc)!=0xbc) return -EHOSTDOWN;
- r=ioremap(0x13fbf000,4096);
- if(!r) return -ENOMEM;
- v=readl(r);
- iounmap(r);
- if(v&1) return -EHOSTDOWN;
- r=ioremap(0x13000000,4096);
- if(!r) return -ENOMEM;
- v=readl(r);
- iounmap(r);
- if(v!=0x90930000) return -ENODEV;
- hw=clk_hw_register_fixed_rate(NULL,"cannon-mfg390",NULL,0,390000000);
- if(IS_ERR(hw)) return PTR_ERR(hw);
- lookup=clkdev_hw_create(hw,NULL,"13000000.gpu");
- if(!lookup){clk_hw_unregister_fixed_rate(hw);return -ENOMEM;}
- err=of_overlay_fdt_apply(gpu_dtbo,sizeof(gpu_dtbo),&overlay,NULL);
- if(err){
-  if(overlay && of_overlay_remove(&overlay)) return 0;
-  clkdev_drop(lookup);
-  clk_hw_unregister_fixed_rate(hw);
- }
- return err;
+	struct device_node *np, *pd_node;
+	int err;
+	u32 v;
+	void __iomem *r;
+
+	if (!of_machine_is_compatible("xiaomi,cannon") ||
+	    !of_machine_is_compatible("mediatek,mt6853"))
+		return -ENODEV;
+	np = of_find_node_by_path("/gpu@13000000");
+	if (!np)
+		return -ENODEV;
+	err = of_device_is_available(np) ? -EBUSY : 0;
+	of_node_put(np);
+	if (err)
+		return err;
+
+	spm = ioremap(SPM_BASE, 0x1000);
+	mfgcfg = ioremap(MFGCFG_BASE, 0x1000);
+	if (!spm || !mfgcfg) {
+		err = -ENOMEM;
+		goto err_unmap;
+	}
+	v = readl(spm + SPM_PWR_STATUS) & readl(spm + SPM_PWR_STATUS_2ND);
+	if ((v & 0xbc) != 0xbc) {
+		err = -EHOSTDOWN;
+		goto err_unmap;
+	}
+	v = readl(mfgcfg);
+	if (v & 1) {
+		err = -EHOSTDOWN;
+		goto err_unmap;
+	}
+	r = ioremap(0x13000000, 0x1000);
+	if (!r) {
+		err = -ENOMEM;
+		goto err_unmap;
+	}
+	v = readl(r);
+	iounmap(r);
+	if (v != 0x90930000) {
+		err = -ENODEV;
+		goto err_unmap;
+	}
+
+	pmic_read16 = symbol_get(cannon_pmic_read16);
+	pmic_write16 = symbol_get(cannon_pmic_write16);
+	if (!pmic_read16 || !pmic_write16) {
+		pr_err("cannon-mfg: cannon_battery PMIC exports missing\n");
+		err = -EPROBE_DEFER;
+		goto err_sym;
+	}
+
+	apmixed = ioremap(APMIXED_BASE, 0x1000);
+	topckg = ioremap(TOPCKGEN_BASE, 0x1000);
+	fhctl = ioremap(FHCTL_BASE, 0x200);
+	infra = ioremap(0x10001000, 0x1000);
+	aux10215 = ioremap(0x10215000, 0x1000);
+	if (!apmixed || !topckg || !fhctl || !infra || !aux10215) {
+		err = -ENOMEM;
+		goto err_sym;
+	}
+
+	/* Initialise FHCTL for the MFGPLL (id 6). */
+	writel(readl(fhctl + FH_CLK_CON) | BIT(MFG_FH_ID), fhctl + FH_CLK_CON);
+	writel(readl(fhctl + FH_RST_CON) & ~BIT(MFG_FH_ID), fhctl + FH_RST_CON);
+	writel(readl(fhctl + FH_RST_CON) | BIT(MFG_FH_ID), fhctl + FH_RST_CON);
+	writel(0, fhctl + FH_CFG(MFG_FH_ID));
+	writel(0, fhctl + FH_UPDNLMT(MFG_FH_ID));
+	writel(0, fhctl + FH_DDS(MFG_FH_ID));
+
+	/* Switch MFGPLL to posdiv 4 at 390 MHz while parked on the ref clock. */
+	writel(TOP_MFG_PLL_SEL, topckg + TOP_CLK_CFG_4_CLR);
+	mb();
+	udelay(5);
+	writel(BIT(31) | (2u << 24) | mfg_dds(390000), apmixed + MFGPLL_CON1);
+	udelay(20);
+	writel(TOP_MFG_PLL_SEL, topckg + TOP_CLK_CFG_4_SET);
+	if (readl_poll_timeout(topckg + TOP_CLK_CFG_4, v,
+			       v & TOP_MFG_PLL_SEL, 10, 1000)) {
+		pr_err("cannon-mfg: mux main timeout\n");
+		err = -ETIMEDOUT;
+		goto err_sym;
+	}
+	if (readl(apmixed + MFGPLL_CON0) & 1) {
+		/* MFGPLL stays enabled; nothing else to do */
+	}
+	pr_info("cannon-mfg: MFGPLL now %lu Hz\n", mfg_read_hz());
+
+	/* Register MFG power domain provider. */
+	pd_node = of_find_compatible_node(NULL, NULL, "cannon,mfg-pd");
+	if (!pd_node) {
+		pr_err("cannon-mfg: mfg-pd DT node missing\n");
+		err = -ENODEV;
+		goto err_sym;
+	}
+	memset(&mfg_pd, 0, sizeof(mfg_pd));
+	mfg_pd.name = "cannon-mfg";
+	mfg_pd.power_on = mfg_pd_power_on;
+	mfg_pd.power_off = mfg_pd_power_off;
+	mfg_pd.flags = GENPD_FLAG_NO_STAY_ON | GENPD_FLAG_NO_SYNC_STATE;
+	err = pm_genpd_init(&mfg_pd, NULL, false);
+	if (err) {
+		pr_err("cannon-mfg: pm_genpd_init failed %d\n", err);
+		of_node_put(pd_node);
+		goto err_sym;
+	}
+	err = of_genpd_add_provider_simple(pd_node, &mfg_pd);
+	of_node_put(pd_node);
+	if (err) {
+		pr_err("cannon-mfg: add genpd provider failed %d\n", err);
+		goto err_sym;
+	}
+
+	/* Register rate-capable GPU clock. */
+	{
+		static struct clk_init_data clk_init = {
+			.name = "cannon-mfg",
+			.ops = &mfg_clk_ops,
+			.flags = 0,
+		};
+
+		mfg_clk_hw.init = &clk_init;
+		err = clk_hw_register(NULL, &mfg_clk_hw);
+		if (err) {
+			pr_err("cannon-mfg: clk_hw_register failed %d\n", err);
+			goto err_sym;
+		}
+	}
+	lookup = clkdev_hw_create(&mfg_clk_hw, NULL, "13000000.gpu");
+	if (!lookup) {
+		err = -ENOMEM;
+		goto err_sym;
+	}
+	err = of_overlay_fdt_apply(gpu_dtbo, sizeof(gpu_dtbo), &overlay, NULL);
+	if (err) {
+		pr_err("cannon-mfg: overlay failed %d\n", err);
+		if (overlay && of_overlay_remove(&overlay))
+			return 0;
+		clkdev_drop(lookup);
+		clk_hw_unregister(&mfg_clk_hw);
+	}
+	return err;
+
+err_sym:
+	if (pmic_write16)
+		symbol_put(cannon_pmic_write16);
+	if (pmic_read16)
+		symbol_put(cannon_pmic_read16);
+err_unmap:
+	if (spm)
+		iounmap(spm);
+	if (mfgcfg)
+		iounmap(mfgcfg);
+	return err;
 }
-/* Keep the clock and overlay alive until reboot. */
+/* Keep clock, genpd and overlay alive until reboot. */
 module_init(bind_gpu);
-MODULE_DESCRIPTION("Cannon MT6853 G57 Panfrost binding");
+MODULE_DESCRIPTION("Cannon MT6853 G57 Panfrost binding, MFG devfreq and power domain");
 MODULE_LICENSE("GPL");
