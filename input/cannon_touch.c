@@ -516,7 +516,7 @@ static int __init cannon_touch_init(void)
 	touch_input = input_allocate_device();
 	if (!touch_input)
 		return -ENOMEM;
-	touch_input->name = "cannon-touch";
+	touch_input->name = "cannon-touch-raw";
 	touch_input->phys = "input/ts";
 	touch_input->id.bustype = BUS_SPI;
 	__set_bit(EV_SYN, touch_input->evbit);
