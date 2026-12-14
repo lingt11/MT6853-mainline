@@ -10,7 +10,7 @@
  chosen: chosen {
   bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 panic=15 clk_ignore_unused pd_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
   linux,initrd-start = <0 0x47c80000>;
-  linux,initrd-end = <0 0x47ed2152>;
+  linux,initrd-end = <0 0x47ed252a>;
 
  };
  memory@40000000 { device_type = "memory"; reg = <0 0x40000000 0 0x0ce00000>; };
