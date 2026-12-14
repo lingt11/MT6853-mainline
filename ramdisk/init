@@ -18,21 +18,20 @@ fail(){
  fi
  while :; do sleep 60; done
 }
-mkdir -p /run /lower /volatile /newroot
+mkdir -p /run /home /newroot /lower /volatile
 say "initramfs $(uname -r)"
 (
  set -e
  cd /sys/kernel/config/usb_gadget
- mkdir cannon
- cd cannon
+ mkdir g1
+ cd g1
  echo 0x1d6b >idVendor
  echo 0x0104 >idProduct
  mkdir strings/0x409
  echo cannon-mainline >strings/0x409/serialnumber
  echo Linux >strings/0x409/manufacturer
- echo 'Cannon UAC2 + ACM' >strings/0x409/product
- mkdir configs/c.1 functions/uac2.usb0 functions/acm.usb0
- ln -s functions/uac2.usb0 configs/c.1/
+ echo 'Cannon ACM' >strings/0x409/product
+ mkdir configs/c.1 functions/acm.usb0
  ln -s functions/acm.usb0 configs/c.1/
  for u in /sys/class/udc/*; do
   [ -e "$u" ] || continue
@@ -60,22 +59,20 @@ done
 [ -n "$rootdev" ] || fail 'root UUID missing'
 say "root=$rootdev home=$homedev"
 for volume in "$rootdev" "$homedev"; do
- [ -n "$volume" ] || continue
- blockdev --setro "$volume" || fail "blockdev $volume"
- [ "$(blockdev --getro "$volume")" = 1 ] || fail "read-only check $volume"
- say "read-only block device $volume"
+ [ -b "$volume" ] || fail "block device $volume missing"
 done
-mount -t ext4 -o ro,noload "$rootdev" /lower || fail ext4
-[ -x /lower/bin/busybox ] && [ -f /lower/etc/alpine-release ] && [ -x /lower/init ] || fail identity
-mount -t tmpfs -o size=48m tmpfs /volatile || fail tmpfs
-mkdir /volatile/upper /volatile/work
-mount -t overlay overlay -o lowerdir=/lower,upperdir=/volatile/upper,workdir=/volatile/work /newroot || fail overlay
-mkdir -p /newroot/home /newroot/dev /newroot/sys /newroot/proc /newroot/run
-if [ -n "$homedev" ]; then
- mount -t ext4 -o ro,noload,nosuid,nodev "$homedev" /newroot/home || fail home
+mount -t ext4 -o rw,nosuid,nodev "$homedev" /home || fail home
+# 可选的根分区安装步骤：把 /home/ubuntu-root.img 原样写入 root 分区
+if [ -f /home/ubuntu.do-install ]; then
+ say "installing /home/ubuntu-root.img -> $rootdev"
+ dd if=/home/ubuntu-root.img of="$rootdev" bs=1M 2>/dev/null || fail dd
+ sync
+ mv /home/ubuntu.do-install /home/ubuntu.installed || fail marker
+ say "Ubuntu image installed"
 fi
+# 加载基础模块（Ubuntu 与 Alpine 回退都使用）
 if insmod /cannon_battery.ko publish=1; then
- say "cannon12: battery uV=$(cat /sys/class/power_supply/battery/voltage_now)"
+ say "cannon12: battery uV=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
 else
  say "cannon12: telemetry unavailable, continuing"
 fi
@@ -83,27 +80,59 @@ if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
  if insmod /cannon_power.ko enable=1 && insmod /cannon_bind.ko && [ -c /dev/dri/renderD128 ]; then
   say 'cannon11: Panfrost renderD128 ready'
  else
-  say 'cannon11: GPU unavailable, continuing Alpine'
+  say 'cannon11: GPU unavailable, continuing'
  fi
 fi
-if insmod /cannon_keys.ko; then
- say 'cannon14: keys ready'
+if insmod /cannon_keys.ko; then say 'cannon14: keys ready'; else say 'cannon14: keys unavailable, continuing'; fi
+if insmod /cannon_touch.ko; then say 'cannon14: touch ready'; else say 'cannon14: touch unavailable, continuing'; fi
+ubuntu_ok=0
+if [ -f /home/ubuntu.use-image ]; then
+ if losetup /dev/loop0 /home/ubuntu-root.img 2>/dev/null && mount -t ext4 -o rw /dev/loop0 /newroot; then
+  if [ -x /newroot/bin/bash ] && [ -x /newroot/usr/local/sbin/cannon-boot ] && grep -q '^ID=ubuntu' /newroot/etc/os-release 2>/dev/null; then
+   ubuntu_ok=1
+  else
+   say 'image is not Ubuntu, unmounting'
+   umount /newroot; losetup -d /dev/loop0 2>/dev/null
+  fi
+ else
+  say 'mount Ubuntu image failed'
+  umount /newroot 2>/dev/null
+  losetup -d /dev/loop0 2>/dev/null
+ fi
 else
- say 'cannon14: keys unavailable, continuing'
+ if mount -t ext4 -o rw "$rootdev" /newroot; then
+  if [ -x /newroot/bin/bash ] && [ -x /newroot/usr/local/sbin/cannon-boot ] && grep -q '^ID=ubuntu' /newroot/etc/os-release 2>/dev/null; then
+   ubuntu_ok=1
+  else
+   say 'root filesystem is not Ubuntu, unmounting'
+   umount /newroot
+  fi
+ else
+  say "mount $rootdev failed"
+ fi
 fi
-if insmod /cannon_touch.ko; then
- say 'cannon14: touch ready'
-else
- say 'cannon14: touch unavailable, continuing'
+if [ "$ubuntu_ok" = 1 ]; then
+ mkdir -p /newroot/home
+ mount --move /home /newroot/home || mount --bind /home /newroot/home || fail home-move
+ rm -rf /newroot/cannon13
+ mkdir -p /newroot/cannon13
+ cp -a /wifi13/. /newroot/cannon13/ || fail wifi13
+ for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
+ say "switch_root to Ubuntu"
+ exec switch_root /newroot /usr/local/sbin/cannon-boot
 fi
-if mkdir /newroot/cannon13 && cp /wifi13/* /newroot/cannon13/; then
- say 'v13 wireless files ready'
-else
- say 'v13 wireless files missing, continuing to USB SSH'
-fi
+# 回退：沿用 v20 的 Alpine overlay 启动
+say 'falling back to Alpine root'
+mount -t ext4 -o ro,noload "$rootdev" /lower || fail ext4
+[ -x /lower/bin/busybox ] && [ -f /lower/etc/alpine-release ] && [ -x /lower/init ] || fail identity
+mount -t tmpfs -o size=48m tmpfs /volatile || fail tmpfs
+mkdir -p /volatile/upper /volatile/work
+mount -t overlay overlay -o lowerdir=/lower,upperdir=/volatile/upper,workdir=/volatile/work /newroot || fail overlay
+mkdir -p /newroot/home /newroot/dev /newroot/sys /newroot/proc /newroot/run
+mount --bind /home /newroot/home || fail home-bind
 cp /cannon-stage2 /newroot/cannon-stage2 || fail stage2
 chmod 755 /newroot/cannon-stage2
 chroot /newroot /bin/busybox sh -c 'test -x /init && /bin/busybox cat /etc/alpine-release' || fail chroot
-say 'switch_root to Alpine'
+say 'switch_root to Alpine fallback'
 for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
 exec switch_root /newroot /bin/busybox sh /cannon-stage2
