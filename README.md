@@ -1,8 +1,15 @@
 # Redmi Note 9 5G · MT6853 mainline
 
-[下载 v26 预发布构建](https://github.com/lingt11/MT6853-mainline/releases/tag/v26) · Xiaomi cannon · arm64 · Linux 7.4.0-rc6 #29
+[下载 v26 预发布构建](https://github.com/lingt11/MT6853-mainline/releases/tag/v26) · Xiaomi cannon · arm64 · Linux 7.4.0-rc6 #35
 
-**仅供原测试机使用。v26 尚未刷机。** 本版重新编译内核和 23 个模块。Wi-Fi 去重与电池只读扩展在 #28 上分别热加载验证。#29 启动、休眠唤醒、离线校时和固定 MAC 跨重启保持均待验证。[上一版 v24](https://github.com/lingt11/MT6853-mainline/releases/tag/v24)
+**v27 本地整合构建（尚未发布）已刷入测试机并验证启动、内置扬声器和蓝牙配对/A2DP Sink。** [上一版 v26](https://github.com/lingt11/MT6853-mainline/releases/tag/v26)
+
+## v27 变更
+
+- 集成 MT8192 AFE 时钟和电源域、MT6359 codec 以及 MT6359 audio MFD / machine card，内置扬声器经 LINEOUT L 驱动 AW87519。
+- 移植 vendor 的 MT6359 HPSPK（LoudSPK Playback）路径，并补齐 MTKAIF 校准、VAUD18（MT6359P `0x1c9a`）和 ADDA 混音开关。
+- 启用 BlueZ HCI/蓝牙核心支持，验证与主机配对；BlueALSA 提供 A2DP Sink，主机音频可经蓝牙输出到手机扬声器。
+- 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 > 镜像依赖测试机的分区 UUID、LVTS 校准值、PMIC 和开机显示布局。需要已有 Ubuntu 根文件系统及可执行的 /usr/local/sbin/cannon-boot。请先保存原 boot 和数据备份。继承自 v21 的 /home/ubuntu.do-install 标志会在启动时用 /home/ubuntu-root.img 覆写根分区，正常启动前务必确认该标志不存在。/home/ubuntu.use-image 用于选择 loop 镜像。
 
@@ -22,6 +29,8 @@
 | RTC | MT6359P 通过电池驱动共享 PMIC 访问。#29 未开启 RTC_CLASS，/dev/rtc0 提供读写时间 ioctl。已校准本机 RTC，启动时用 UTC 恢复未初始化的系统时间。 |
 | Wi-Fi | 在启动驱动前读取本机 /etc/wifi-mac 配置 Gen4m，在关联前再次核对。实测重新关联、DHCP 和 SSH 通过。未打包个人网络配置。EMI 权限返回 -4 仍待查。 |
 | 显示与输入 | [Panfrost 与 SimpleDRM](display/README.md) 支持内屏 1080×2340，[触摸和按键](input/README.md) 已验证。曾有扫描欠载和黑条，重启后恢复，原因未定。 |
+| 音频 | v27 集成 MT8192 AFE + MT6359 + AW87519，扬声器已实机确认；3.5mm 耳机未单独实测。用户态模块和启动脚本见 [audio/README.md](audio/README.md)。 |
+| 蓝牙 | BlueZ 5.72/HCI 开机自启；与主机配对已验证；BlueALSA A2DP Sink（host→phone）已验证。典型 phone→蓝牙耳机 A2DP Source 未单独实测。 |
 
 [CPUFreq](cpufreq/README.md) 使用 schedutil，[GPU](gpu/README.md) 使用 simple_ondemand。CPUIdle 已开启，系统休眠待测。充电管理仍为实验实现。Ubuntu 的 Chromium GPU 面板需要独立的用户态组件，见 [Ubuntu 配套说明](ubuntu/README.md)。
 

@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-2.0
+// Minimal AW87519 bring-up over bit-banged I2C6 GPIOs for Cannon.
+#include <linux/module.h>
+#include <linux/io.h>
+#include <linux/delay.h>
+
+#define PIN_BASE 0x10005000
+#define AW87519_ADDR 0x58
+#define AW87359_ADDR 0x59
+#define PIN_SCL 109
+#define PIN_SDA 110
+#define PIN_RST 140
+#define VAUD18_CON0 0x1c9a
+
+extern int cannon_pmic_read16(u16 reg);
+extern int cannon_pmic_write16(u16 addr, u16 data);
+
+static void __iomem *pio;
+static u32 dir_reg, dout_reg, din_reg;
+
+static void pin_mode(int pin, int group_off, int group_base, int shift)
+{
+    u32 v = readl(pio + group_off);
+    v &= ~(0xfU << shift);
+    v |= (u32)group_base << shift;
+    writel(v, pio + group_off);
+}
+
+static void set_dir(int pin, int out)
+{
+    u32 off = (pin / 32) * 0x10;
+    u32 bit = pin % 32;
+    u32 v = readl(pio + off);
+    if (out) v |= BIT(bit); else v &= ~BIT(bit);
+    writel(v, pio + off);
+}
+
+static void set_out(int pin, int val)
+{
+    u32 off = 0x100 + (pin / 32) * 0x10;
+    u32 bit = pin % 32;
+    u32 v = readl(pio + off);
+    if (val) v |= BIT(bit); else v &= ~BIT(bit);
+    writel(v, pio + off);
+}
+
+static void i2c_delay(void) { udelay(5); }
+
+static void scl(int high)
+{
+    if (high) set_dir(PIN_SCL, 0);
+    else { set_out(PIN_SCL, 0); set_dir(PIN_SCL, 1); }
+    i2c_delay();
+}
+
+static void sda(int high)
+{
+    if (high) set_dir(PIN_SDA, 0);
+    else { set_out(PIN_SDA, 0); set_dir(PIN_SDA, 1); }
+    i2c_delay();
+}
+
+static int sda_val(void)
+{
+    u32 off = 0x200 + (PIN_SDA / 32) * 0x10;
+    return !!(readl(pio + off) & BIT(PIN_SDA % 32));
+}
+
+static void i2c_start(void)
+{
+    sda(1); scl(1); sda(0); scl(0);
+}
+
+static void i2c_stop(void)
+{
+    sda(0); scl(1); sda(1);
+}
+
+static int i2c_write_byte(u8 val)
+{
+    int i, nack;
+    for (i = 7; i >= 0; i--) {
+        sda((val >> i) & 1);
+        scl(1); scl(0);
+    }
+    sda(1);
+    scl(1);
+    nack = sda_val();
+    scl(0);
+    return nack;
+}
+
+static int i2c_read_byte(u8 *val)
+{
+    int i, nack;
+    u8 b = 0;
+    sda(1);
+    for (i = 0; i < 8; i++) {
+        scl(1);
+        if (sda_val()) b |= BIT(7 - i);
+        scl(0);
+    }
+    sda(0);
+    scl(1); nack = sda_val(); scl(0);
+    sda(1);
+    *val = b;
+    return nack;
+}
+
+static int aw_write_addr(u8 addr, u8 reg, u8 val)
+{
+    int try, ret = 0;
+    for (try = 0; try < 5; try++) {
+        ret = 0;
+        i2c_start();
+        ret |= i2c_write_byte(addr << 1);
+        ret |= i2c_write_byte(reg);
+        ret |= i2c_write_byte(val);
+        i2c_stop();
+        if (!ret) return 0;
+        msleep(2);
+    }
+    return -EIO;
+}
+
+static int aw_write(u8 reg, u8 val)
+{
+    return aw_write_addr(AW87519_ADDR, reg, val);
+}
+
+static int aw_read_addr(u8 addr, u8 reg, u8 *val)
+{
+    int ret = 0;
+    i2c_start();
+    ret |= i2c_write_byte(addr << 1);
+    ret |= i2c_write_byte(reg);
+    i2c_start();
+    ret |= i2c_write_byte((addr << 1) | 1);
+    ret |= i2c_read_byte(val);
+    i2c_stop();
+    return ret ? -EIO : 0;
+}
+
+static int aw_read(u8 reg, u8 *val)
+{
+    return aw_read_addr(AW87519_ADDR, reg, val);
+}
+
+static const u8 aw87359_dspk_cfg[] = {
+    0x70, 0x80, 0x01, 0x00, 0x01, 0x00, 0x02, 0x0C,
+    0x03, 0x08, 0x04, 0x05, 0x05, 0x10, 0x06, 0x07,
+    0x07, 0x4E, 0x08, 0x06, 0x09, 0x08, 0x0A, 0x4A,
+    0x61, 0xBB, 0x62, 0x80, 0x63, 0x29, 0x64, 0x58,
+    0x65, 0xCD, 0x66, 0x3C, 0x67, 0x2F, 0x68, 0x07,
+    0x69, 0xDB, 0x01, 0x0D,
+};
+
+static const u8 aw87519_kspk_cfg[] = {
+    0x69, 0x80, 0x69, 0xB7, 0x01, 0xF0, 0x02, 0x09,
+    0x03, 0xE8, 0x04, 0x11, 0x05, 0x10, 0x06, 0x43,
+    0x07, 0x4E, 0x08, 0x03, 0x09, 0x08, 0x0A, 0x4A,
+    0x60, 0x16, 0x61, 0x20, 0x62, 0x01, 0x63, 0x0B,
+    0x64, 0xC5, 0x65, 0xA4, 0x66, 0x78, 0x67, 0xC4,
+    0x68, 0x90,
+};
+
+static int __init cannon_amp_init(void)
+{
+    int i, ret = 0;
+    int (*pmic_r)(u16) = NULL;
+    int (*pmic_w)(u16, u16) = NULL;
+    int v, retw;
+    u8 id = 0;
+
+    pmic_r = symbol_get(cannon_pmic_read16);
+    pmic_w = symbol_get(cannon_pmic_write16);
+    if (pmic_r && pmic_w) {
+        pr_info("cannon_amp: pmic id=%04x hwcid=%04x\n", pmic_r(0x0000), pmic_r(0x0008));
+        v = pmic_r(VAUD18_CON0);
+        pr_info("cannon_amp: VAUD18_CON0=%04x\n", v);
+        retw = pmic_w(VAUD18_CON0, (u16)((v < 0 ? 0 : v) | 1));
+        v = pmic_r(VAUD18_CON0);
+        pr_info("cannon_amp: VAUD18 write=%d now %04x\n", retw, v);
+    }
+
+    pio = ioremap(PIN_BASE, 0x1000);
+    if (!pio) return -ENOMEM;
+
+    /* I2C6 pins 109/110 -> GPIO mode; reset pin 140 -> GPIO out */
+    pin_mode(PIN_SCL, 0x3d0, 0, 4 * (PIN_SCL - 104));
+    pin_mode(PIN_SDA, 0x3d0, 0, 4 * (PIN_SDA - 104));
+    pin_mode(PIN_RST, 0x410, 0, 4 * (PIN_RST - 136));
+
+    set_dir(PIN_SCL, 0); set_out(PIN_SCL, 0);
+    set_dir(PIN_SDA, 0); set_out(PIN_SDA, 0);
+    set_dir(PIN_RST, 1);
+
+    set_out(PIN_RST, 0); msleep(5);
+    set_out(PIN_RST, 1); msleep(5);
+
+    if (aw_write(0x64, 0x2c))
+        pr_err("cannon_amp: i2c wake write failed\n");
+    msleep(2);
+    if (!aw_read(0x00, &id))
+        pr_info("cannon_amp: AW87519 chip id 0x%02x\n", id);
+    else
+        pr_err("cannon_amp: AW87519 probe failed\n");
+
+    for (i = 0; i < ARRAY_SIZE(aw87519_kspk_cfg); i += 2) {
+        if (aw_write(aw87519_kspk_cfg[i], aw87519_kspk_cfg[i + 1])) {
+            pr_err("cannon_amp: write 0x%02x=0x%02x failed\n", aw87519_kspk_cfg[i], aw87519_kspk_cfg[i + 1]);
+            ret = -EIO;
+            break;
+        }
+    }
+    pr_info("cannon_amp: AW87519 speaker config %s\n", ret ? "failed" : "done");
+
+    if (!aw_read_addr(AW87359_ADDR, 0x00, &id))
+        pr_info("cannon_amp: AW87359 chip id 0x%02x\n", id);
+    for (i = 0; i < ARRAY_SIZE(aw87359_dspk_cfg); i += 2) {
+        if (aw_write_addr(AW87359_ADDR, aw87359_dspk_cfg[i], aw87359_dspk_cfg[i + 1]))
+            break;
+    }
+    pr_info("cannon_amp: AW87359 dspk config done\n");
+    {
+        u8 r1 = 0, r2 = 0, r6 = 0, r9 = 0, r64 = 0, r69 = 0;
+        aw_read(0x01, &r1); aw_read(0x02, &r2); aw_read(0x06, &r6);
+        aw_read(0x09, &r9); aw_read(0x64, &r64); aw_read(0x69, &r69);
+        pr_info("cannon_amp: regs 01=%02x 02=%02x 06=%02x 09=%02x 64=%02x 69=%02x\n",
+                r1, r2, r6, r9, r64, r69);
+    }
+    return 0;
+}
+
+static void __exit cannon_amp_exit(void)
+{
+    if (pio) {
+        set_out(PIN_RST, 0);
+        iounmap(pio);
+    }
+}
+
+module_init(cannon_amp_init);
+module_exit(cannon_amp_exit);
+MODULE_DESCRIPTION("Cannon AW87519 speaker amp bring-up");
+MODULE_LICENSE("GPL");
