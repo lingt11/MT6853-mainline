@@ -11,14 +11,25 @@
 - 启用 BlueZ HCI/蓝牙核心支持，验证与主机配对；BlueALSA 提供 A2DP Sink，主机音频可经蓝牙输出到手机扬声器。
 - 内屏改由主线 `CONFIG_DRM_MEDIATEK`（`mediatek-drm`）接管，替代 SimpleDRM + `cannon_display.ko`：新增 mmsys/mutex、`clk-mt6853-mm`、OVL/RDMA、DSI、MIPI D-PHY（含 lane 控制）、j22_43_03_0b_vdo 面板驱动与显示 DTS 节点；已在本机实测进入桌面。
 - 显示底层补齐：MT6853 SMI common/LARB、M4U IOMMU 与显示 `iommus`、DIS 电源域（含 `DISP_SEL`/SMI 时钟）、`pinctrl-mt6853`、面板 reset/bias 控制与 LM36273 bias 导出、MT6853 视频模式 VM-command 与面板 DCS 初始化；实测电源键灭屏/唤醒后桌面正常恢复。
-- 修复 UFS 热重启与资源清理：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 的 UFSHCI/UniPro/UFSCPT 软件复位；UFS DTS 补上 `ufs-clk`/`ufs-unipro-clk`/`ufs-mp-clk`/`ufs-crypto-clk` 并删除 probe 里的 raw 门控 hack，`reboot` 与 `fastboot reboot` 后可正常挂载 rootfs/home 进入 Ubuntu，不再需要断电冷启动。
+- 修复 UFS 热重启与资源清理：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 的 UFSHCI/UniPro/UFSCPT 软件复位；UFS DTS 补上 `ufs-clk`/`ufs-unipro-clk`/`ufs-mp-clk`/`ufs-crypto-clk` 并删除 probe 里的 raw 门控 hack；UFS 节点的 `vdd-hba/vcc/vccq/vccq2` 供电用 `regulator-fixed` 建模（3.0V/1.2V/1.8V，always-on），`reboot` 与 `fastboot reboot` 后可正常挂载 rootfs/home 进入 Ubuntu，不再需要断电冷启动。
 - 修复外置模块加载异常：`CONFIG_MODVERSIONS` 下启用 `CONFIG_DMA_CMA=y` 会改变 `struct device` 结构布局，旧模块会 CRC 不匹配或按旧偏移 Oops；已重新编译全部外置模块并同步 ramdisk 模块树。
 - 重编并同步树内 sound/bluetooth 模块及 audio/bt 外置模块；Bluetooth 启动脚本改为直接 `modprobe` 当前模块且不再依赖 wlan0。
 - USB 的 `mtu3` 节点显式引用并启用 CCF 时钟（`infracfg` SSUSB/XHCI、`topckgen` USB mux），避免仅靠 raw 门控写；`pd_ignore_unused` 已从 bootargs 移除并验证，Wi-Fi/connsys 等仍有未认领时钟，因此当前仍保留 `clk_ignore_unused`。
-- 面板增加 ESD 周期检测（每 5 秒读 DCS `0x0A`，期望 `0x9C`），异常时重新上电/复位并重发初始化序列。
+- 面板 ESD 周期检测代码保留但**已关闭**（原实现每 5 秒停视频读 DCS `0x0A`，避免周期性中断视频；如需可恢复）。
 - GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 已恢复完整 390–950 MHz 表，simple_ondemand 调频；950 MHz 下 2 分钟 GLES 压力测试无 GPU fault/timeout。运行时自动断电默认关闭（`pd_off=false`），避免空闲后 MFG 域重新上电导致 `AS_ACTIVE bit stuck` / 长时间运行后黑屏，上电前的强制复位仍保留。
 - 温控：启用 `CONFIG_DEVFREQ_THERMAL`，GPU 节点加 `#cooling-cells`，Panfrost 注册标准 devfreq cooling device 并绑定到 `cannon-gpu` 温区（75/85/95°C 分别限制 700/515/390 MHz）；移除外置重复的 `cannon-mali` cooling；`consys` 增加 `#thermal-sensor-cells` 和 `wifi-thermal` 温区，WMT 热区注册成功。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
+
+## 已知未完成项
+
+- UFS 仍有 `dme-set: attr-id 0x15d4 val 0x3 failed` 的无害告警；标准 reset/PHY/MPHY 和 runtime PM/clk gating/crypto/FDE/WB/MCQ 未补全。
+- 启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时仍有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay，无实际泄漏）。
+- `clk_ignore_unused` 仍保留；connsys/Wi‑Fi 使用 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动、connectivity DTS 主线化未完成。
+- Wi‑Fi 仍有 `WMT_SOC.cfg` 缺可选字段 (`coex_wmt_antsel_invert_support`、`coex_wmt_epa_elna`、`wifi_config`) 的解析报错和 `cannon-emi region 26 -> -4` 日志；实际连接正常。
+- 电池温区只有温度上报，没有 trip/cooling；充电/电池热策略仍为实验实现。
+- 系统 suspend/s2idle 在显示/GPU/UFS 改动后未验证（按当前阶段约定暂缓）。
+- 摄像头、调制解调器等外设未移植；3.5mm 耳机和手机→蓝牙耳机 A2DP Source 未验证。
+- GPU 950MHz 只做了约 2 分钟压力测试，尚未验证数小时高温/游戏场景；真实 `HW_ISSUE_TTRX_3076` fault 下的 reset 恢复未做真实故障验证。
 
 > 镜像依赖测试机的分区 UUID、LVTS 校准值、PMIC 和开机显示布局。需要已有 Ubuntu 根文件系统及可执行的 /usr/local/sbin/cannon-boot。请先保存原 boot 和数据备份。继承自 v21 的 /home/ubuntu.do-install 标志会在启动时用 /home/ubuntu-root.img 覆写根分区，正常启动前务必确认该标志不存在。/home/ubuntu.use-image 用于选择 loop 镜像。
 

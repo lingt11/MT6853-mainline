@@ -17,7 +17,7 @@
  chosen: chosen {
   bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 cma=512M panic=15 clk_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
   linux,initrd-start = <0 0x47c80000>;
-  linux,initrd-end = <0 0x4810a6b5>;
+  linux,initrd-end = <0 0x4810a7b9>;
 
  };
 
@@ -66,6 +66,34 @@
   #power-domain-cells = <0>;
  };
  memory@40000000 { device_type = "memory"; reg = <0 0x40000000 0 0x0ce00000>; };
+ ufs_vdd_hba: regulator-ufs-vdd-hba {
+  compatible = "regulator-fixed";
+  regulator-name = "ufs-vdd-hba";
+  regulator-min-microvolt = <1800000>;
+  regulator-max-microvolt = <1800000>;
+  regulator-always-on;
+ };
+ ufs_vcc: regulator-ufs-vcc {
+  compatible = "regulator-fixed";
+  regulator-name = "ufs-vcc";
+  regulator-min-microvolt = <3000000>;
+  regulator-max-microvolt = <3000000>;
+  regulator-always-on;
+ };
+ ufs_vccq: regulator-ufs-vccq {
+  compatible = "regulator-fixed";
+  regulator-name = "ufs-vccq";
+  regulator-min-microvolt = <1200000>;
+  regulator-max-microvolt = <1200000>;
+  regulator-always-on;
+ };
+ ufs_vccq2: regulator-ufs-vccq2 {
+  compatible = "regulator-fixed";
+  regulator-name = "ufs-vccq2";
+  regulator-min-microvolt = <1800000>;
+  regulator-max-microvolt = <1800000>;
+  regulator-always-on;
+ };
  psci { compatible = "arm,psci-1.0"; method = "smc"; };
  cpus {
   #address-cells = <1>;
@@ -189,11 +217,19 @@
   compatible = "mediatek,mt6853-ufshci";
   reg = <0 0x11270000 0 0x2300>;
   interrupts = <0 105 4>;
-  clocks = <&infracfg 79>, <&infracfg 64>, <&infracfg 66>, <&infracfg 80>;
-  clock-names = "ufs-clk", "ufs-unipro-clk", "ufs-mp-clk",
-                "ufs-crypto-clk";
-  freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>;
-  lanes-per-direction = <2>;
+ clocks = <&infracfg 79>, <&infracfg 64>, <&infracfg 66>, <&infracfg 80>;
+ clock-names = "ufs-clk", "ufs-unipro-clk", "ufs-mp-clk",
+               "ufs-crypto-clk";
+ freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>;
+ vdd-hba-supply = <&ufs_vdd_hba>;
+ vcc-supply = <&ufs_vcc>;
+ vccq-supply = <&ufs_vccq>;
+ vccq2-supply = <&ufs_vccq2>;
+ vdd-hba-max-microamp = <0>;
+ vcc-max-microamp = <0>;
+ vccq-max-microamp = <0>;
+ vccq2-max-microamp = <0>;
+ lanes-per-direction = <2>;
   mediatek,ufs-disable-mcq;
  };
  gpu@13000000 {

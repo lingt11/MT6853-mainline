@@ -7020,8 +7020,8 @@
 +		return ret;
 +
 +	ctx->enabled = true;
-+	ctx->esd_enabled = true;
-+	schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(5000));
++	/* ESD polling disabled by user request: it stops video every 5s. */
++	ctx->esd_enabled = false;
  	return 0;
  }
  

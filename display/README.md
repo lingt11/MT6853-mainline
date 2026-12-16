@@ -16,7 +16,7 @@
 - DSI 链路固定 1200 Mbps（对应 vendor 面板参数 `pll_clk = 600`），避免按像素时钟推导的 1107 Mbps 导致水平消隐不足。
 - MT6853 VM-command 路径：视频模式下通过 `DSI_VM_CMD_CON`/`DSI_VM_CMD_DATA*` 发送命令，清除 `VM_CMD_DONE` 后触发 `VM_CMD_START`，等待完成位回到 0 再清 `VM_CMD_START`（与 vendor host-transfer/GCE2 顺序一致）。
 - 面板首次启动由驱动自行初始化（不再依赖 LK）：`prepare` 配置并开启 LM36273 bias、执行 reset 时序，`enable` 发送面板 DCS 初始化（`0xFF 0x10` 等 >=0xB0 命令用 `mipi_dsi_generic_write`，其余用 DCS write）；灭屏 `unprepare` 发送 sleep-in 并关闭 bias，唤醒重新走同一初始化路径。
-- 面板 ESD 检测：每 5 秒通过 `mipi_dsi_dcs_read` 读 DCS `0x0A`，期望 `0x9C`；读到异常（如注入 sleep-in 后为 `0x0C`）时自动执行 power-off、bias/reset 与 DCS 初始化恢复。
+- 面板 ESD 检测代码保留但当前关闭（原实现每 5 秒通过 `mipi_dsi_dcs_read` 读 DCS `0x0A`，异常时执行 power-off/重置初始化；停视频读取会周期性打断视频，故按用户要求禁用）。
 - SMI/IOMMU：MT6853 SMI common + LARB0/LARB1、`mediatek,mt6853-m4u`；显示缓冲通过 IOMMU IOVA 访问，不再依赖物理连续 CMA。
 - 电源域：`disp_pm` 提供 MT6853 DIS 域（5 步 vendor bus-protect 掩码）；power-domain 节点必须列出 `DISP_SEL`、`SMI_INFRA`、`SMI_COMMON`、`SMI_GALS`、`SMI_IOMMU` 时钟，否则 SMI 设备 runtime suspend 会关闭显示总线时钟导致黑屏。
 - pinctrl：vendor `pinctrl-mt6853` 适配主线 paris API，提供 212 个 GPIO；面板 reset/bias 引脚（GPIO86/137/138）在 DTS 中设置为 GPIO 功能。
@@ -25,7 +25,7 @@
 
 ## 已知限制
 
-- ESD 读回在检查时会短暂切换 DSI 到命令模式再恢复视频输出（每 5 秒一次），异常时执行完整面板重置初始化。已验证视频模式 VM-command FIFO 路径不支持可靠的读回（直接读返回旧 RX 值，等待忙/LPRX 会超时或扰动视频，vendor 的 ESD 读路径同样会停 VDO），因此保留 vendor 等价的停视频读取路径。
+- ESD 检查当前已关闭；视频模式 VM-command FIFO 路径经实测不支持可靠读回（直接读返回旧 RX 值，等待忙/LPRX 会超时或扰动视频），vendor 的 ESD 读路径同样会停 VDO。
 - 启动早期 mtk-drm 接管前，LK framebuffer 的旧 larb0 扫描会在 0.235s 左右产生约 10 条 IOMMU fault；不影响显示，安全地从根上消除需要更早停 LK 显示或预映射旧 IOVA，暂未处理。
 - `pinctrl-mt6853` 的 `output-high`/`output-low` 经 `PIN_CONFIG_LEVEL` 已可工作；未实现 vendor 的 race-free/EH 等高级 pinconf 特性。
 - GPU 频率使用完整 390–950 MHz OPP 表与 simple_ondemand 调频；950 MHz 下 2 分钟 GLES 压力测试稳定。`cannon_bind` 会关闭默认的运行时自动断电（`pd_off=false`）以避免空闲后重新上电卡死，并保留上电前复位与 `HW_ISSUE_TTRX_3076` GPU fault reset。
