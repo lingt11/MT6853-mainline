@@ -62,3 +62,5 @@ python3 tools/pack.py /path/to/cannon-v26.img out --modules modules26
 ```
 
 基础内核来自 Linux 7.4-rc6，使用 kernel/cannon.patch、kernel/cannon.config 和源码根目录的 cannon-linux.dtb，构建参数 ARCH=arm64 LLVM=1。修改 `kernel/cannon.config`（尤其是会改变结构体布局的选项，如 `CONFIG_DMA_CMA`）后，必须 clean 重编全部外置模块并同步 ramdisk 模块树，否则 `CONFIG_MODVERSIONS` 会拒绝加载或旧结构偏移导致 kernel Oops。无线移植基于 [AOSP-on-Cannon 5750945](https://github.com/AOSP-on-Cannon/kernel_xiaomi_cannon/tree/575094594b964272449ad3f33b56359f574426ce) 和按顺序应用的 wifi/port.patch、wifi/retry.patch。完整上游源码、厂商树、Ubuntu 系统和 Wi-Fi 固件需另备。打包工具复用基底镜像里的旧驱动和 BusyBox，不提供从空目录构建完整发行版的流程。
+
+在本地 workspace（同时含 `codex/work/kernel12`、`codex/work/vendor12` 和本仓库）中，可用 `tools/rebuild-all.sh` 一次完成：编译 DTB、clean 重建 Image.gz 和树内模块、`modules_install`、clean 重编全部外置/音频/蓝牙/Wi-Fi 模块并同步 staging 与 ramdisk 模块树、depmod。该脚本会覆盖 `kernel/cannon-linux.dtb` 和 staging 模块树；不要在校验过的镜像上直接重跑，除非准备重新打包刷机。

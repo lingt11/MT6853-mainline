@@ -25,7 +25,9 @@
 
 ## 已知限制
 
-- ESD 读回在检查时会短暂切换 DSI 到命令模式再恢复视频输出（每 5 秒一次），异常时执行完整面板重置初始化。
+- ESD 读回在检查时会短暂切换 DSI 到命令模式再恢复视频输出（每 5 秒一次），异常时执行完整面板重置初始化。已验证视频模式 VM-command FIFO 路径不支持可靠的读回（直接读返回旧 RX 值，等待忙/LPRX 会超时或扰动视频，vendor 的 ESD 读路径同样会停 VDO），因此保留 vendor 等价的停视频读取路径。
+- 启动早期 mtk-drm 接管前，LK framebuffer 的旧 larb0 扫描会在 0.235s 左右产生约 10 条 IOMMU fault；不影响显示，安全地从根上消除需要更早停 LK 显示或预映射旧 IOVA，暂未处理。
+- `pinctrl-mt6853` 的 `output-high`/`output-low` 经 `PIN_CONFIG_LEVEL` 已可工作；未实现 vendor 的 race-free/EH 等高级 pinconf 特性。
 - GPU 频率当前固定在 390 MHz；Panfrost 的 DVFS 稳定性仍在验证，`cannon_bind` 会在上电前做 MFG 域下电/上电复位，并在 `HW_ISSUE_TTRX_3076` GPU fault 时调度 reset。
 
 ## 旧文件
