@@ -23,7 +23,42 @@
 
  gpu_opp_table: opp-table-gpu {
   compatible = "operating-points-v2";
-  /* Keep the GPU at the bootloader-programmed 390 MHz until DVFS is stable. */
+  opp-950000000 { opp-hz = /bits/ 64 <950000000>; };
+  opp-941000000 { opp-hz = /bits/ 64 <941000000>; };
+  opp-932000000 { opp-hz = /bits/ 64 <932000000>; };
+  opp-923000000 { opp-hz = /bits/ 64 <923000000>; };
+  opp-915000000 { opp-hz = /bits/ 64 <915000000>; };
+  opp-906000000 { opp-hz = /bits/ 64 <906000000>; };
+  opp-897000000 { opp-hz = /bits/ 64 <897000000>; };
+  opp-888000000 { opp-hz = /bits/ 64 <888000000>; };
+  opp-880000000 { opp-hz = /bits/ 64 <880000000>; };
+  opp-865000000 { opp-hz = /bits/ 64 <865000000>; };
+  opp-850000000 { opp-hz = /bits/ 64 <850000000>; };
+  opp-835000000 { opp-hz = /bits/ 64 <835000000>; };
+  opp-820000000 { opp-hz = /bits/ 64 <820000000>; };
+  opp-805000000 { opp-hz = /bits/ 64 <805000000>; };
+  opp-790000000 { opp-hz = /bits/ 64 <790000000>; };
+  opp-775000000 { opp-hz = /bits/ 64 <775000000>; };
+  opp-760000000 { opp-hz = /bits/ 64 <760000000>; };
+  opp-745000000 { opp-hz = /bits/ 64 <745000000>; };
+  opp-730000000 { opp-hz = /bits/ 64 <730000000>; };
+  opp-715000000 { opp-hz = /bits/ 64 <715000000>; };
+  opp-700000000 { opp-hz = /bits/ 64 <700000000>; };
+  opp-685000000 { opp-hz = /bits/ 64 <685000000>; };
+  opp-670000000 { opp-hz = /bits/ 64 <670000000>; };
+  opp-655000000 { opp-hz = /bits/ 64 <655000000>; };
+  opp-640000000 { opp-hz = /bits/ 64 <640000000>; };
+  opp-619000000 { opp-hz = /bits/ 64 <619000000>; };
+  opp-598000000 { opp-hz = /bits/ 64 <598000000>; };
+  opp-577000000 { opp-hz = /bits/ 64 <577000000>; };
+  opp-556000000 { opp-hz = /bits/ 64 <556000000>; };
+  opp-535000000 { opp-hz = /bits/ 64 <535000000>; };
+  opp-515000000 { opp-hz = /bits/ 64 <515000000>; };
+  opp-494000000 { opp-hz = /bits/ 64 <494000000>; };
+  opp-473000000 { opp-hz = /bits/ 64 <473000000>; };
+  opp-452000000 { opp-hz = /bits/ 64 <452000000>; };
+  opp-431000000 { opp-hz = /bits/ 64 <431000000>; };
+  opp-410000000 { opp-hz = /bits/ 64 <410000000>; };
   opp-390000000 { opp-hz = /bits/ 64 <390000000>; };
  };
  mfg_pd: mfg-pd {
