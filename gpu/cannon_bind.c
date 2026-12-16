@@ -546,6 +546,20 @@ static int __init bind_gpu(void)
 	}
 	pr_info("cannon-mfg: MFGPLL now %lu Hz\n", mfg_read_hz());
 
+	/*
+	 * Power-cycle the MFG domains before handing the GPU to Panfrost.  If
+	 * the bootloader or a previous kernel left the GPU powered, its MMU and
+	 * queues can still hold stale state; a full domain off/on applies the
+	 * hardware reset sequence and gives Panfrost a clean GPU.
+	 */
+	{
+		int off_ret = mfg_pd_power_off(&mfg_pd);
+		int on_ret = mfg_pd_power_on(&mfg_pd);
+
+		pr_info("cannon-mfg: GPU power cycle off=%d on=%d\n",
+			off_ret, on_ret);
+	}
+
 	/* Register MFG power domain provider. */
 	pd_node = of_find_compatible_node(NULL, NULL, "cannon,mfg-pd");
 	if (!pd_node) {

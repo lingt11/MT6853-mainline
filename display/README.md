@@ -15,7 +15,8 @@
 
 - DSI 链路固定 1200 Mbps（对应 vendor 面板参数 `pll_clk = 600`），避免按像素时钟推导的 1107 Mbps 导致水平消隐不足。
 - MT6853 VM-command 路径：视频模式下通过 `DSI_VM_CMD_CON`/`DSI_VM_CMD_DATA*` 发送命令，清除 `VM_CMD_DONE` 后触发 `VM_CMD_START`，等待完成位回到 0 再清 `VM_CMD_START`（与 vendor host-transfer/GCE2 顺序一致）。
-- 面板首次启动沿用 LK 已初始化状态（probe 时 `prepared/enabled=true`，reset GPIO 初始为高）；灭屏 `unprepare` 发送 sleep-in 并关闭 LM36273 bias，唤醒 `prepare` 重新配置并开启 bias、执行 reset 时序，`enable` 发送面板 DCS 初始化（`0xFF 0x10` 等 >=0xB0 命令用 `mipi_dsi_generic_write`，其余用 DCS write）。
+- 面板首次启动由驱动自行初始化（不再依赖 LK）：`prepare` 配置并开启 LM36273 bias、执行 reset 时序，`enable` 发送面板 DCS 初始化（`0xFF 0x10` 等 >=0xB0 命令用 `mipi_dsi_generic_write`，其余用 DCS write）；灭屏 `unprepare` 发送 sleep-in 并关闭 bias，唤醒重新走同一初始化路径。
+- 面板 ESD 检测：每 5 秒通过 `mipi_dsi_dcs_read` 读 DCS `0x0A`，期望 `0x9C`；读到异常（如注入 sleep-in 后为 `0x0C`）时自动执行 power-off、bias/reset 与 DCS 初始化恢复。
 - SMI/IOMMU：MT6853 SMI common + LARB0/LARB1、`mediatek,mt6853-m4u`；显示缓冲通过 IOMMU IOVA 访问，不再依赖物理连续 CMA。
 - 电源域：`disp_pm` 提供 MT6853 DIS 域（5 步 vendor bus-protect 掩码）；power-domain 节点必须列出 `DISP_SEL`、`SMI_INFRA`、`SMI_COMMON`、`SMI_GALS`、`SMI_IOMMU` 时钟，否则 SMI 设备 runtime suspend 会关闭显示总线时钟导致黑屏。
 - pinctrl：vendor `pinctrl-mt6853` 适配主线 paris API，提供 212 个 GPIO；面板 reset/bias 引脚（GPIO86/137/138）在 DTS 中设置为 GPIO 功能。
@@ -24,8 +25,8 @@
 
 ## 已知限制
 
-- 面板首次初始化依赖 LK 已点亮的 panel；ESD 读回/自恢复未实现（当前只验证了灭屏/唤醒的 reset、bias 与 DCS 初始化路径）。
-- 热重启（`reboot`/`fastboot reboot`）后 UFS 未重新初始化，会卡在 initramfs，需要断电冷启动；这是 UFS 移植问题，与显示链路无关。
+- ESD 读回在检查时会短暂切换 DSI 到命令模式再恢复视频输出（每 5 秒一次），异常时执行完整面板重置初始化。
+- GPU 频率当前固定在 390 MHz；Panfrost 的 DVFS 稳定性仍在验证，`cannon_bind` 会在上电前做 MFG 域下电/上电复位，并在 `HW_ISSUE_TTRX_3076` GPU fault 时调度 reset。
 
 ## 旧文件
 

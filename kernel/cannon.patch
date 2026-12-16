@@ -6860,6 +6860,15 @@
  	if (dsi_mode & MODE) {
  		mtk_dsi_stop(dsi);
  		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+@@ -1209,7 +1304,7 @@
+ 	if (recv_cnt)
+ 		memcpy(msg->rx_buf, src_addr, recv_cnt);
+ 
+-	drm_info(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
++	drm_dbg(drm, "dsi get %zd byte data from the panel address(0x%x)\n",
+ 		 recv_cnt, *((u8 *)(msg->tx_buf)));
+ 
+ restore_dsi_mode:
 @@ -1354,6 +1449,7 @@
  	.skip_hstx_ckl_wc = true,
  	.no_eot_packet_ctl = true,
@@ -6870,11 +6879,12 @@
  	 * (vendor pll_clk = 600 -> data_rate = pll_clk * 2).  The generic
 --- a/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
 +++ b/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
-@@ -19,15 +19,23 @@
+@@ -19,17 +19,31 @@
  #include <linux/module.h>
  #include <linux/delay.h>
  #include <linux/of.h>
 +#include <linux/gpio/consumer.h>
++#include <linux/workqueue.h>
  
  #include <drm/drm_mipi_dsi.h>
  #include <drm/drm_modes.h>
@@ -6891,10 +6901,17 @@
 +	struct gpio_desc *reset_gpio;
 +	bool prepared;
 +	bool enabled;
++	bool esd_enabled;
++	bool esd_logged;
++	struct delayed_work esd_work;
  };
  
++static void j22_43_03_0b_esd_work(struct work_struct *work);
++
  static inline struct j22_43_03_0b *
-@@ -60,19 +68,105 @@
+ to_j22_43_03_0b(struct drm_panel *panel)
+ {
+@@ -60,19 +74,107 @@
  
  static int j22_43_03_0b_prepare(struct drm_panel *panel)
  {
@@ -6917,10 +6934,16 @@
 +	if (bias_enable)
 +		symbol_put(cannon_lm36273_bias_enable);
 +
-+	/*
+ 	/*
+-	 * LK has already powered and initialized the panel with display on.
+-	 * Do not send DCS commands here yet: the mainline DSI host switches
+-	 * the controller to command mode while video output is active, which
+-	 * times out waiting for VM_DONE on MT6853. The panel init sequence
+-	 * will be replayed through the vendor VM-command path once the
+-	 * mainline DSI driver grows MT6853 support for it.
 +	 * Reset the panel; the LM36273 bias supply is kept enabled by LK /
 +	 * the boot chain for now.  Delays mirror the vendor driver.
-+	 */
+ 	 */
 +	if (ctx->reset_gpio) {
 +		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 +		usleep_range(3000, 3100);
@@ -6937,21 +6960,15 @@
 +}
 +
 +static int j22_43_03_0b_dcs_write(struct j22_43_03_0b *ctx,
-+				  const u8 *buf, size_t len)
++                                  const u8 *buf, size_t len)
 +{
 +	ssize_t ret;
 +
- 	/*
--	 * LK has already powered and initialized the panel with display on.
--	 * Do not send DCS commands here yet: the mainline DSI host switches
--	 * the controller to command mode while video output is active, which
--	 * times out waiting for VM_DONE on MT6853. The panel init sequence
--	 * will be replayed through the vendor VM-command path once the
--	 * mainline DSI driver grows MT6853 support for it.
++	/*
 +	 * Match the vendor panel driver: DCS commands start below 0xB0 and are
 +	 * sent with mipi_dsi_dcs_write_buffer(); manufacturer/page commands
 +	 * (0xFF, 0xF7, ...) are sent as generic writes.
- 	 */
++	 */
 +	if (buf[0] < 0xB0)
 +		ret = mipi_dsi_dcs_write_buffer(ctx->dsi, buf, len);
 +	else
@@ -7003,14 +7020,17 @@
 +		return ret;
 +
 +	ctx->enabled = true;
++	ctx->esd_enabled = true;
++	schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(5000));
  	return 0;
  }
  
-@@ -83,6 +177,33 @@
+@@ -81,8 +183,72 @@
+ 	return 0;
+ }
  
- static int j22_43_03_0b_unprepare(struct drm_panel *panel)
- {
-+	struct j22_43_03_0b *ctx = to_j22_43_03_0b(panel);
++static void j22_43_03_0b_power_off(struct j22_43_03_0b *ctx)
++{
 +	static const u8 display_off[] = { 0x28 };
 +	static const u8 sleep_in[] = { 0x10 };
 +	static const u8 page0[] = { 0x00, 0x00 };
@@ -7018,7 +7038,7 @@
 +	int (*bias_enable)(int, int);
 +
 +	if (!ctx->prepared)
-+		return 0;
++		return;
 +
 +	if (ctx->enabled) {
 +		j22_43_03_0b_dcs_write(ctx, display_off, sizeof(display_off));
@@ -7037,10 +7057,48 @@
 +	}
 +
 +	ctx->prepared = false;
++}
++
++static void j22_43_03_0b_esd_work(struct work_struct *work)
++{
++	struct j22_43_03_0b *ctx = container_of(work, struct j22_43_03_0b,
++						esd_work.work);
++	u8 val = 0;
++	ssize_t ret;
++
++	if (!ctx->esd_enabled || !ctx->enabled)
++		return;
++
++	ret = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &val, 1);
++	if (ret == 1 && val == 0x9c) {
++		if (!ctx->esd_logged) {
++			dev_info(&ctx->dsi->dev, "ESD check OK (0x0a=0x%02x)\n", val);
++			ctx->esd_logged = true;
++		}
++	} else {
++		dev_warn(&ctx->dsi->dev,
++			 "ESD check failed (ret=%zd val=0x%02x), recovering panel\n",
++			 ret, val);
++		j22_43_03_0b_power_off(ctx);
++		if (!j22_43_03_0b_prepare(&ctx->panel))
++			j22_43_03_0b_enable(&ctx->panel);
++	}
++
++	if (ctx->esd_enabled)
++		schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(5000));
++}
++
+ static int j22_43_03_0b_unprepare(struct drm_panel *panel)
+ {
++	struct j22_43_03_0b *ctx = to_j22_43_03_0b(panel);
++
++	ctx->esd_enabled = false;
++	cancel_delayed_work_sync(&ctx->esd_work);
++	j22_43_03_0b_power_off(ctx);
  	return 0;
  }
  
-@@ -109,6 +230,21 @@
+@@ -109,6 +275,15 @@
  	ctx->dsi = dsi;
  	mipi_dsi_set_drvdata(dsi, ctx);
  
@@ -7049,19 +7107,80 @@
 +		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 +				     "failed to get reset GPIO\n");
 +
-+	/*
-+	 * Like the vendor driver, start with the panel already prepared and
-+	 * enabled: the bootloader has left it powered and initialized, and this
-+	 * panel cannot be re-initialized while video is not yet running.  The
-+	 * reset/DCS sequence is used when the panel is unprepared on display
-+	 * power-off and prepared again on wake-up.
-+	 */
-+	ctx->prepared = true;
-+	ctx->enabled = true;
++	INIT_DELAYED_WORK(&ctx->esd_work, j22_43_03_0b_esd_work);
++
++	/* Initialize the panel from scratch on the first modeset. */
 +
  	dsi->lanes = 4;
  	dsi->format = MIPI_DSI_FMT_RGB888;
  	dsi->mode_flags = MIPI_DSI_MODE_VIDEO |
+--- a/drivers/gpu/drm/panfrost/panfrost_gpu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gpu.c
+@@ -45,6 +45,18 @@
+ 		if (state & GPU_IRQ_MULTIPLE_FAULT)
+ 			dev_warn(pfdev->base.dev, "There were multiple GPU faults - some have not been reported\n");
+ 
++		/*
++		 * Mali-G57 (MT6853/MT8188) can report a delayed bus fault
++		 * from an occlusion query write; subsequent fragment jobs then
++		 * hang (HW_ISSUE_TTRX_3076).  Schedule an immediate GPU reset
++		 * instead of letting the faulted GPU stay stuck.
++		 */
++		if (panfrost_has_hw_issue(pfdev, HW_ISSUE_TTRX_3076) &&
++		    pfdev->reset.wq) {
++			dev_warn(pfdev->base.dev, "scheduling GPU reset after fault\n");
++			panfrost_device_schedule_reset(pfdev);
++		}
++
+ 		gpu_write(pfdev, GPU_INT_MASK, 0);
+ 	}
+ 
+--- a/drivers/ufs/host/ufs-mediatek.c
++++ b/drivers/ufs/host/ufs-mediatek.c
+@@ -205,6 +205,8 @@
+ {
+ 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+ 	struct arm_smccc_res res;
++	void __iomem *infra;
++	u32 reg;
+ 
+ 	reset_control_assert(host->hci_reset);
+ 	reset_control_assert(host->crypto_reset);
+@@ -218,6 +220,34 @@
+ 	reset_control_deassert(host->hci_reset);
+ 	reset_control_deassert(host->mphy_reset);
+ 
++	/*
++	 * MT6853 has no reset controller; use the vendor INFRACFG_AO software
++	 * reset bits for the UFS HCI, UniPro and UFSCPT blocks.  Without this
++	 * the controller/link is not re-initialised after a warm reset.
++	 */
++	if (of_device_is_compatible(hba->dev->of_node, "mediatek,mt6853-ufshci")) {
++		infra = ioremap(0x10001000, 0x1000);
++		if (infra) {
++			/* assert: HCI bit15, UniPro bit7, UFSCPT bit21 */
++			reg = readl(infra + 0x130);
++			writel(reg | BIT(15), infra + 0x130);
++			reg = readl(infra + 0x140);
++			writel(reg | BIT(7), infra + 0x140);
++			reg = readl(infra + 0x150);
++			writel(reg | BIT(21), infra + 0x150);
++			udelay(100);
++			/* deassert */
++			reg = readl(infra + 0x144);
++			writel(reg | BIT(7), infra + 0x144);
++			reg = readl(infra + 0x154);
++			writel(reg | BIT(21), infra + 0x154);
++			reg = readl(infra + 0x134);
++			writel(reg | BIT(15), infra + 0x134);
++			udelay(100);
++			iounmap(infra);
++		}
++	}
++
+ 	/* restore mphy setting aftre mphy reset */
+ 	if (host->mphy_reset)
+ 		ufs_mtk_mphy_ctrl(UFS_MPHY_RESTORE, res);
 --- a/drivers/watchdog/mtk_wdt.c
 +++ b/drivers/watchdog/mtk_wdt.c
 @@ -28,6 +28,7 @@

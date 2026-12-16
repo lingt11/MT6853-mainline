@@ -11,6 +11,10 @@
 - 启用 BlueZ HCI/蓝牙核心支持，验证与主机配对；BlueALSA 提供 A2DP Sink，主机音频可经蓝牙输出到手机扬声器。
 - 内屏改由主线 `CONFIG_DRM_MEDIATEK`（`mediatek-drm`）接管，替代 SimpleDRM + `cannon_display.ko`：新增 mmsys/mutex、`clk-mt6853-mm`、OVL/RDMA、DSI、MIPI D-PHY（含 lane 控制）、j22_43_03_0b_vdo 面板驱动与显示 DTS 节点；已在本机实测进入桌面。
 - 显示底层补齐：MT6853 SMI common/LARB、M4U IOMMU 与显示 `iommus`、DIS 电源域（含 `DISP_SEL`/SMI 时钟）、`pinctrl-mt6853`、面板 reset/bias 控制与 LM36273 bias 导出、MT6853 视频模式 VM-command 与面板 DCS 初始化；实测电源键灭屏/唤醒后桌面正常恢复。
+- 修复 UFS 热重启：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 的 UFSHCI/UniPro/UFSCPT 软件复位，`reboot` 与 `fastboot reboot` 后可正常挂载 rootfs/home 进入 Ubuntu，不再需要断电冷启动。
+- 修复外置模块加载异常：`CONFIG_MODVERSIONS` 下启用 `CONFIG_DMA_CMA=y` 会改变 `struct device` 结构布局，旧模块会 CRC 不匹配或按旧偏移 Oops；已重新编译全部外置模块并同步 ramdisk 模块树。
+- 面板增加 ESD 周期检测（每 5 秒读 DCS `0x0A`，期望 `0x9C`），异常时重新上电/复位并重发初始化序列。
+- GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 暂固定为 390 MHz，待 DVFS 验证稳定后再放开。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 > 镜像依赖测试机的分区 UUID、LVTS 校准值、PMIC 和开机显示布局。需要已有 Ubuntu 根文件系统及可执行的 /usr/local/sbin/cannon-boot。请先保存原 boot 和数据备份。继承自 v21 的 /home/ubuntu.do-install 标志会在启动时用 /home/ubuntu-root.img 覆写根分区，正常启动前务必确认该标志不存在。/home/ubuntu.use-image 用于选择 loop 镜像。
@@ -56,4 +60,4 @@ bash tools/build-modules.sh /path/to/kernel12 /path/to/pmic/Module.symvers modul
 python3 tools/pack.py /path/to/cannon-v26.img out --modules modules26
 ```
 
-基础内核来自 Linux 7.4-rc6，使用 kernel/cannon.patch、kernel/cannon.config 和源码根目录的 cannon-linux.dtb，构建参数 ARCH=arm64 LLVM=1。无线移植基于 [AOSP-on-Cannon 5750945](https://github.com/AOSP-on-Cannon/kernel_xiaomi_cannon/tree/575094594b964272449ad3f33b56359f574426ce) 和按顺序应用的 wifi/port.patch、wifi/retry.patch。完整上游源码、厂商树、Ubuntu 系统和 Wi-Fi 固件需另备。打包工具复用基底镜像里的旧驱动和 BusyBox，不提供从空目录构建完整发行版的流程。
+基础内核来自 Linux 7.4-rc6，使用 kernel/cannon.patch、kernel/cannon.config 和源码根目录的 cannon-linux.dtb，构建参数 ARCH=arm64 LLVM=1。修改 `kernel/cannon.config`（尤其是会改变结构体布局的选项，如 `CONFIG_DMA_CMA`）后，必须 clean 重编全部外置模块并同步 ramdisk 模块树，否则 `CONFIG_MODVERSIONS` 会拒绝加载或旧结构偏移导致 kernel Oops。无线移植基于 [AOSP-on-Cannon 5750945](https://github.com/AOSP-on-Cannon/kernel_xiaomi_cannon/tree/575094594b964272449ad3f33b56359f574426ce) 和按顺序应用的 wifi/port.patch、wifi/retry.patch。完整上游源码、厂商树、Ubuntu 系统和 Wi-Fi 固件需另备。打包工具复用基底镜像里的旧驱动和 BusyBox，不提供从空目录构建完整发行版的流程。
