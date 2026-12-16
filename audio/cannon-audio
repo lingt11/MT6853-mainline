@@ -10,7 +10,8 @@ while [ ! -d /sys/module/cannon_battery ] && [ $i -lt 100 ]; do
 done
 
 for m in snd-soc-core snd-soc-mtk-common snd-soc-mt8192-afe snd-soc-mt6359 cannon_mt6359_mfd cannon_snd cannon_audio_pinmux cannon_audio_amp; do
-    [ -r "$MODDIR/$m.ko" ] && insmod "$MODDIR/$m.ko" 2>/dev/null
+    [ -d "/sys/module/$m" ] && continue
+    modprobe "$m" 2>/dev/null || { [ -r "$MODDIR/$m.ko" ] && insmod "$MODDIR/$m.ko" 2>/dev/null; }
 done
 
 i=0

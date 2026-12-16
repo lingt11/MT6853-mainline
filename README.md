@@ -24,7 +24,7 @@
 
 - 开启 suspend-to-idle。默认不自动休眠。电源键通过 PMIC 轮询，触摸轮询随系统冻结。首次手动测试可用 `sh tools/test-suspend.sh`，需在原机 Ubuntu 上用 root 执行。会中断服务并短暂熄屏。定时唤醒默认 15 秒，依赖内核计时和工作队列正常运行，测试时请留人配合恢复。
 - 新增 [电池只读扩展](gauge/cannon_gauge.c)，提供 battery/status 和 battery/capacity。电流绝对值超过 100 mA 时不提供电压估算。保留原充电控制策略，估算值不参与控制。
-- 集成 [Wi-Fi 重传去重](wifi/retry.patch)。原机 #28 在线测试中，手机到网关与电脑到手机分别 150 次 ping 均无丢包和重复，80 组 UDP 双向回显正常。更弱信号环境待测。
+- 集成 [Wi-Fi 重传去重](wifi/retry.patch)。gen4m 必须以 `WIFI_IP_SET=3` 编译，才能匹配本机 `WIFI_RAM_CODE_soc2_0_3c_1.bin` 固件（默认 `1` 会加载错固件并卡在 `wlanSetChipEcoInfo`/`TOP_HVR`）。原机 #28 在线测试中，手机到网关与电脑到手机分别 150 次 ping 均无丢包和重复，80 组 UDP 双向回显正常。更弱信号环境待测。
 
 ## 既有功能及验证范围
 
