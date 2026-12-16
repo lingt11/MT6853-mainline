@@ -25,6 +25,7 @@ static int snapshot(int *t)
 #include <linux/capability.h>
 #include <linux/mutex.h>
 #include <linux/rtc.h>
+#include <linux/reboot.h>
 extern int cannon_pmic_write16(u16 reg, u16 val);
 static DEFINE_MUTEX(rtc_lock);
 static const int masks[7] = { 63, 63, 31, 31, 7, 15, 127 };
@@ -127,15 +128,55 @@ static struct miscdevice dev = { .minor = MISC_DYNAMIC_MINOR,
 				 .name = "rtc0",
 				 .fops = &ops,
 				 .mode = 0600 };
+
+/*
+ * Android/LK reboot-to-fastboot: set the MT6359P RTC_PDN1 bit 13
+ * (fastboot) before reset, matching vendor rtc_mark_fast().  LK checks
+ * this bit in boot_mode_select() to enter fastboot.
+ */
+static int fastboot_notify(struct notifier_block *nb, unsigned long action,
+			   void *data)
+{
+	const char *cmd = data;
+	int i, r, v;
+
+	if (!cmd || strcmp(cmd, "bootloader"))
+		return NOTIFY_DONE;
+
+	v = cannon_pmic_read16(0x5b4);
+	if (v >= 0) {
+		cannon_pmic_write16(0x5b4, v | BIT(13));
+		/* Latch the RTC register write and wait for RTC CBUSY. */
+		cannon_pmic_write16(0x5c2, 1);
+		for (i = 0; i < 500; i++) {
+			r = cannon_pmic_read16(0x588);
+			if (r < 0 || !(r & BIT(6)))
+				break;
+			usleep_range(500, 1000);
+		}
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block fastboot_nb = {
+	.notifier_call = fastboot_notify,
+	.priority = 128,
+};
+
 static int __init start(void)
 {
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    cannon_pmic_read16(8) != 0x5930)
 		return -ENODEV;
-	return misc_register(&dev);
+	if (misc_register(&dev))
+		return -ENODEV;
+	register_reboot_notifier(&fastboot_nb);
+	return 0;
 }
 static void __exit stop(void)
 {
+	unregister_reboot_notifier(&fastboot_nb);
 	misc_deregister(&dev);
 }
 module_init(start);

@@ -6,13 +6,21 @@
  #address-cells = <2>;
  #size-cells = <2>;
  interrupt-parent = <&gic>;
- aliases { serial0 = &uart0; };
+ aliases {
+  serial0 = &uart0;
+  ovl0 = &disp_ovl0;
+  ovl-2l0 = &disp_ovl0_2l;
+  rdma0 = &disp_rdma0;
+  dsi0 = &dsi0;
+  mutex0 = &disp_mutex0;
+ };
  chosen: chosen {
-  bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 panic=15 clk_ignore_unused pd_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
+  bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 cma=512M panic=15 clk_ignore_unused pd_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
   linux,initrd-start = <0 0x47c80000>;
-  linux,initrd-end = <0 0x47ee8447>;
+  linux,initrd-end = <0 0x4810a4aa>;
 
  };
+
  gpu_opp_table: opp-table-gpu {
   compatible = "operating-points-v2";
   opp-950000000 { opp-hz = /bits/ 64 <950000000>; };
@@ -385,7 +393,37 @@
 	};
 
 
- scpsys: syscon@10006000 {
+	pio: pinctrl@10005000 {
+		compatible = "mediatek,mt6853-pinctrl";
+		reg = <0 0x10005000 0 0x1000>,
+		      <0 0x11c30000 0 0x1000>,
+		      <0 0x11c20000 0 0x1000>,
+		      <0 0x11d10000 0 0x1000>,
+		      <0 0x11d30000 0 0x1000>,
+		      <0 0x11d40000 0 0x1000>,
+		      <0 0x11e20000 0 0x1000>,
+		      <0 0x11ea0000 0 0x1000>,
+		      <0 0x11f30000 0 0x1000>,
+		      <0 0x1000b000 0 0x1000>;
+		reg-names = "iocfg0", "iocfg_rb", "iocfg_rm", "iocfg_bm",
+			    "iocfg_bl", "iocfg_br", "iocfg_lm", "iocfg_rt",
+			    "iocfg_tl", "eint";
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pio 0 0 203>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupts = <0 212 4>;
+
+		panel_pins_default: panel-pins-default {
+			pins_cmd {
+				/* MTK_PIN_NO(pin) | func: pin << 8 | function */
+				pinmux = <22016 35072 35328>;
+			};
+		};
+	};
+
+	scpsys: syscon@10006000 {
   compatible = "mediatek,mt8192-scpsys", "syscon", "simple-mfd";
   reg = <0 0x10006000 0 0x1000>;
   spm: power-controller {
@@ -398,9 +436,173 @@
     clocks = <&topckgen 28>, <&infracfg 58>, <&infracfg 47>;
     clock-names = "audio", "audio1", "audio2";
     mediatek,infracfg = <&infracfg>;
-    #power-domain-cells = <0>;
-   };
+   #power-domain-cells = <0>;
+	 };
+	};
+
+  disp_pm: disp-power-controller {
+   compatible = "mediatek,mt6853-power-controller";
+   #address-cells = <1>;
+   #size-cells = <0>;
+   #power-domain-cells = <1>;
+   mediatek,infracfg = <&infracfg>;
+  power-domain@0 {
+   reg = <0>;
+   clocks = <&topckgen 4>, <&mmsys 11>, <&mmsys 17>,
+            <&mmsys 22>, <&mmsys 23>;
+   clock-names = "disp", "disp-0", "disp-1", "disp-2", "disp-3";
+   mediatek,infracfg = <&infracfg>;
+  };
   };
  };
+
+	/*
+	 * Display subsystem.  The mmsys gate clock IDs below are defined in
+	 * include/dt-bindings/clock/mt6853-clk.h and registered by
+	 * clk-mt6853-mm on this node.  Root display muxes and PLLs are still
+	 * provided by the existing topckgen/apmixedsys nodes above (MT8192
+	 * clock IDs: CLK_TOP_DISP_SEL = 4, CLK_TOP_DISP_PWM_SEL = 33,
+	 * CLK_INFRA_DISP_PWM = 56).
+	 */
+	mmsys: syscon@14000000 {
+		compatible = "mediatek,mt6853-mmsys", "syscon";
+		reg = <0 0x14000000 0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	disp_mutex0: mutex@14001000 {
+		compatible = "mediatek,mt6853-disp-mutex";
+		reg = <0 0x14001000 0 0x1000>;
+		interrupts = <0 253 4>;
+		clocks = <&mmsys 0>; /* CLK_MM_DISP_MUTEX0 */
+		power-domains = <&disp_pm 0>;
+	};
+
+	smi_common: smi@14002000 {
+		compatible = "mediatek,mt6853-smi-common";
+		reg = <0 0x14002000 0 0x1000>;
+		clocks = <&mmsys 17>, /* CLK_MM_SMI_COMMON */
+			 <&mmsys 11>, /* CLK_MM_SMI_INFRA */
+			 <&mmsys 22>, /* CLK_MM_SMI_GALS */
+			 <&mmsys 22>;
+		clock-names = "apb", "smi", "gals0", "gals1";
+		power-domains = <&disp_pm 0>;
+	};
+
+	larb0: larb@14003000 {
+		compatible = "mediatek,mt6853-smi-larb";
+		reg = <0 0x14003000 0 0x1000>;
+		mediatek,larb-id = <0>;
+		mediatek,smi = <&smi_common>;
+		clocks = <&clk26m>, <&clk26m>;
+		clock-names = "apb", "smi";
+		power-domains = <&disp_pm 0>;
+	};
+
+	larb1: larb@14004000 {
+		compatible = "mediatek,mt6853-smi-larb";
+		reg = <0 0x14004000 0 0x1000>;
+		mediatek,larb-id = <1>;
+		mediatek,smi = <&smi_common>;
+		clocks = <&clk26m>, <&clk26m>;
+		clock-names = "apb", "smi";
+		power-domains = <&disp_pm 0>;
+	};
+
+	iommu0: m4u@14016000 {
+		compatible = "mediatek,mt6853-m4u";
+		reg = <0 0x14016000 0 0x1000>;
+		mediatek,larbs = <&larb0>, <&larb1>;
+		interrupts = <0 271 4>;
+		clocks = <&mmsys 23>; /* CLK_MM_SMI_IOMMU */
+		clock-names = "bclk";
+		power-domains = <&disp_pm 0>;
+		#iommu-cells = <1>;
+	};
+
+	disp_ovl0: ovl@14005000 {
+		compatible = "mediatek,mt6853-disp-ovl";
+		reg = <0 0x14005000 0 0x1000>;
+		interrupts = <0 255 4>;
+		clocks = <&mmsys 2>; /* CLK_MM_DISP_OVL0 */
+		power-domains = <&disp_pm 0>;
+		iommus = <&iommu0 2>, <&iommu0 1>; /* L0 port2 OVL_RDMA0, port1 HDR */
+	};
+
+	disp_ovl0_2l: ovl@14006000 {
+		compatible = "mediatek,mt6853-disp-ovl-2l";
+		reg = <0 0x14006000 0 0x1000>;
+		interrupts = <0 256 4>;
+		clocks = <&mmsys 4>; /* CLK_MM_DISP_OVL0_2L */
+		power-domains = <&disp_pm 0>;
+		iommus = <&iommu0 33>, <&iommu0 32>; /* L1 port1 OVL_2L_RDMA0, port0 HDR */
+	};
+
+	disp_rdma0: rdma@14007000 {
+		compatible = "mediatek,mt6853-disp-rdma";
+		reg = <0 0x14007000 0 0x1000>;
+		interrupts = <0 257 4>;
+		clocks = <&mmsys 3>; /* CLK_MM_DISP_RDMA0 */
+		power-domains = <&disp_pm 0>;
+		iommus = <&iommu0 34>; /* L1 port2 DISP_RDMA0 */
+		mediatek,rdma-fifo-size = <35840>;
+	};
+
+	mipi_tx0: mipi-tx@11e50000 {
+		compatible = "mediatek,mt6853-mipi-tx";
+		reg = <0 0x11e50000 0 0x1000>;
+		clocks = <&clk26m>;
+		#clock-cells = <0>;
+		#phy-cells = <0>;
+		clock-output-names = "mipi_tx0_pll";
+		power-domains = <&disp_pm 0>;
+	};
+
+	dsi0: dsi@14013000 {
+		compatible = "mediatek,mt6853-dsi";
+		reg = <0 0x14013000 0 0x1000>;
+		interrupts = <0 269 4>;
+		clocks = <&mmsys 19>, /* CLK_MM_DSI0 */
+			 <&mmsys 24>, /* CLK_MM_DSI0_DSI_CK_DOMAIN */
+			 <&mipi_tx0>;
+		clock-names = "engine", "digital", "hs";
+		power-domains = <&disp_pm 0>;
+		phys = <&mipi_tx0>;
+		phy-names = "dphy";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port {
+			dsi_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+
+		panel@0 {
+			compatible = "j22_43_03_0b,vdo";
+			reg = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&panel_pins_default>;
+			reset-gpios = <&pio 86 0>;
+			bias-gpios = <&pio 137 0>, <&pio 138 0>;
+			port {
+				panel_in: endpoint {
+					remote-endpoint = <&dsi_out>;
+				};
+			};
+		};
+	};
+
+	disp_pwm0: pwm@1100e000 {
+		compatible = "mediatek,mt6853-disp-pwm", "mediatek,mt8183-disp-pwm";
+		reg = <0 0x1100e000 0 0x1000>;
+		interrupts = <0 171 4>;
+		#pwm-cells = <2>;
+		clocks = <&topckgen 33>, /* CLK_TOP_DISP_PWM_SEL (MT8192 ID) */
+			 <&infracfg 56>; /* CLK_INFRA_DISP_PWM (MT8192 ID) */
+		clock-names = "main", "mm";
+	};
+
 
 };

@@ -9,6 +9,8 @@
 - 集成 MT8192 AFE 时钟和电源域、MT6359 codec 以及 MT6359 audio MFD / machine card，内置扬声器经 LINEOUT L 驱动 AW87519。
 - 移植 vendor 的 MT6359 HPSPK（LoudSPK Playback）路径，并补齐 MTKAIF 校准、VAUD18（MT6359P `0x1c9a`）和 ADDA 混音开关。
 - 启用 BlueZ HCI/蓝牙核心支持，验证与主机配对；BlueALSA 提供 A2DP Sink，主机音频可经蓝牙输出到手机扬声器。
+- 内屏改由主线 `CONFIG_DRM_MEDIATEK`（`mediatek-drm`）接管，替代 SimpleDRM + `cannon_display.ko`：新增 mmsys/mutex、`clk-mt6853-mm`、OVL/RDMA、DSI、MIPI D-PHY（含 lane 控制）、j22_43_03_0b_vdo 面板驱动与显示 DTS 节点；已在本机实测进入桌面。
+- 显示底层补齐：MT6853 SMI common/LARB、M4U IOMMU 与显示 `iommus`、DIS 电源域（含 `DISP_SEL`/SMI 时钟）、`pinctrl-mt6853`、面板 reset/bias 控制与 LM36273 bias 导出、MT6853 视频模式 VM-command 与面板 DCS 初始化；实测电源键灭屏/唤醒后桌面正常恢复。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 > 镜像依赖测试机的分区 UUID、LVTS 校准值、PMIC 和开机显示布局。需要已有 Ubuntu 根文件系统及可执行的 /usr/local/sbin/cannon-boot。请先保存原 boot 和数据备份。继承自 v21 的 /home/ubuntu.do-install 标志会在启动时用 /home/ubuntu-root.img 覆写根分区，正常启动前务必确认该标志不存在。/home/ubuntu.use-image 用于选择 loop 镜像。
@@ -28,7 +30,7 @@
 | 背光 | I²C7 LM36273，兼容 /sys/class/leds/lcd-backlight/brightness，范围 0–2047。已验证关灯和亮度回读，不切断面板供电。 |
 | RTC | MT6359P 通过电池驱动共享 PMIC 访问。#29 未开启 RTC_CLASS，/dev/rtc0 提供读写时间 ioctl。已校准本机 RTC，启动时用 UTC 恢复未初始化的系统时间。 |
 | Wi-Fi | 在启动驱动前读取本机 /etc/wifi-mac 配置 Gen4m，在关联前再次核对。实测重新关联、DHCP 和 SSH 通过。未打包个人网络配置。EMI 权限返回 -4 仍待查。 |
-| 显示与输入 | [Panfrost 与 SimpleDRM](display/README.md) 支持内屏 1080×2340，[触摸和按键](input/README.md) 已验证。曾有扫描欠载和黑条，重启后恢复，原因未定。 |
+| 显示与输入 | [主线 mtk-drm](display/README.md) 接管内屏 1080×2340（DSI 固定 1200 Mbps，SMI/IOMMU/pm-domain/pinctrl/面板休眠唤醒已补齐），[触摸和按键](input/README.md) 已验证。 |
 | 音频 | v27 集成 MT8192 AFE + MT6359 + AW87519，扬声器已实机确认；3.5mm 耳机未单独实测。用户态模块和启动脚本见 [audio/README.md](audio/README.md)。 |
 | 蓝牙 | BlueZ 5.72/HCI 开机自启；与主机配对已验证；BlueALSA A2DP Sink（host→phone）已验证。典型 phone→蓝牙耳机 A2DP Source 未单独实测。 |
 

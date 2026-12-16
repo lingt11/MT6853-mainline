@@ -25,9 +25,9 @@ gl('GenFramebuffers',None,I,P)(1,c.byref(fb));gl('BindFramebuffer',None,U,U)(0x8
 gl('GenRenderbuffers',None,I,P)(1,c.byref(rb));gl('BindRenderbuffer',None,U,U)(0x8d41,rb)
 import fcntl, time
 assert __debug__, 'run without -O'
-assert open('/sys/class/graphics/fb0/name').read().strip()=='simpledrmdrmfb'
+assert open('/sys/class/graphics/fb0/name').read().strip()=='mediatekdrmfb'
 dr=c.CDLL('libdrm.so.2',use_errno=True)
-kms=os.open('/dev/dri/card1',os.O_RDWR)
+kms=os.open('/dev/dri/card0',os.O_RDWR)
 class Res(c.Structure):
  _fields_=[('nf',I),('fbs',P),('nc',I),('crtcs',c.POINTER(U)),('nn',I),('conns',c.POINTER(U))]
 class Conn(c.Structure):
@@ -83,7 +83,7 @@ def present(f):
 try:
  present(fid)
  assert fn(dr,'drmModeGetCrtc',c.POINTER(U),I,U)(kms,crtc)[1]==fid.value
- print('Panfrost DMA-BUF -> simpledrm',fid.value,'stride',bo[5],flush=True)
+ print('Panfrost DMA-BUF -> mediatekdrmfb',fid.value,'stride',bo[5],flush=True)
  time.sleep(10)
 finally:
  present(old)

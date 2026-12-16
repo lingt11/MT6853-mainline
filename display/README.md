@@ -1,14 +1,32 @@
 # Cannon 内屏接管
 
-在匹配的 Linux 构建树上运行 `make -C "$KERNEL" M="$PWD" ARCH=arm64 LLVM=1 modules`。启动时只加载 cannon_display.ko。cannon_scan.ko 是独立诊断模块，读取寄存器和两个屏幕像素，未打入镜像。
+内屏由主线 `CONFIG_DRM_MEDIATEK`（`mediatek-drm`）直接接管，不再使用 SimpleDRM 和 `cannon_display.ko`。
 
-驱动检查电源、时钟、活动扫描线、前景图层地址和尺寸，并排除与系统 RAM 重叠的区域。仅在匹配本机 LK 显示布局时注册 SimpleDRM。失败时保留 USB 启动路径，检查 /run/display-init.log 和 dmesg。
+- 内核改动在 `kernel/cannon.patch`：mmsys 路由与 mutex、`clk-mt6853-mm` 门控时钟、OVL/OVL_2L/RDMA、DSI（MT6853 VM-command 与 quirks）、MIPI D-PHY `phy-mtk-mipi-dsi-mt6853`、`panel-j22-43-03-0b-vdo` 面板驱动、MT6853 SMI common/LARB、M4U IOMMU、DIS 电源域以及 `pinctrl-mt6853`。
+- 板级 DTS 见 `kernel/cannon-linux-v27.dts`：mmsys/mutex/ovl/rdma/mipi_tx/dsi/panel/disp_pwm、`smi_common`/`larb0`/`larb1`/`iommu0`、`pio`、`disp_pm`（含 `DISP_SEL` 与 SMI 时钟）及显示节点 `iommus`/`power-domains`。
+- 配置见 `kernel/cannon.config`：`CONFIG_DRM_MEDIATEK=y`、`CONFIG_DRM_PANEL_J22_43_03_0B_VDO=y`、`CONFIG_PHY_MTK_MIPI_DSI=y`、`CONFIG_COMMON_CLK_MT6853_MMSYS=y`、`CONFIG_PINCTRL_MT6853=y`、`CONFIG_MTK_IOMMU=y`、`CONFIG_MTK_SMI=y`、`CONFIG_DRM_SIMPLEDRM` 关闭、`CONFIG_DRM_FBDEV_EMULATION=y`。
+- 用户态配套：`backlight/cannon_bl.c` 额外导出 `cannon_lm36273_bias_conf()` / `cannon_lm36273_bias_enable()`；`rtc/cannon_rtc.c` 增加 `reboot bootloader` 的 RTC_PDN1 fastboot 标记。
 
 ## 真机验证
 
-在 v13 上在线加载后，Panfrost 使用 renderD128，SimpleDRM 使用 card1 和 fb0。只在节点匹配且没有其他程序占用 DRM master 时运行测试。需要 Python 3、libdrm、GBM、EGL 和 GLES，使用默认 Python 断言设置。
+在 v27 基线的本地构建上刷入，启动后 `mediatek-drm` 绑定 OVL/OVL_2L/RDMA/DSI，`/dev/dri/card0` 为 `mediatek-drm`，`/proc/fb` 为 `mediatekdrmfb`，connector `DSI-1` 为 1080×2340 enabled，deniald 正常提交并进入桌面。电源键灭屏（DPMS off）后再唤醒，桌面可正常恢复。
 
-- `python3 kms.py` 通过 DMA-BUF 共享线性缓冲，行距 4352 字节，画面为 1080×2340。显示紫底绿三角约 10 秒后恢复原帧。扫描显存实测角落为 0xff290a6b，中心为 0xff2effa1。
-- `python3 show.py` 用 GPU 绘制蓝绿色背景和橙色三角形，再由 CPU 回读并覆盖 fb0。该图已在手机上目视确认。
+实现要点：
 
-应用使用 DMA-BUF 时无需整帧回读。SimpleDRM 仍会复制到 LK 显存。依赖开机时已开启的面板和背光，尚未接管亮度调节、触摸或休眠恢复。
+- DSI 链路固定 1200 Mbps（对应 vendor 面板参数 `pll_clk = 600`），避免按像素时钟推导的 1107 Mbps 导致水平消隐不足。
+- MT6853 VM-command 路径：视频模式下通过 `DSI_VM_CMD_CON`/`DSI_VM_CMD_DATA*` 发送命令，清除 `VM_CMD_DONE` 后触发 `VM_CMD_START`，等待完成位回到 0 再清 `VM_CMD_START`（与 vendor host-transfer/GCE2 顺序一致）。
+- 面板首次启动沿用 LK 已初始化状态（probe 时 `prepared/enabled=true`，reset GPIO 初始为高）；灭屏 `unprepare` 发送 sleep-in 并关闭 LM36273 bias，唤醒 `prepare` 重新配置并开启 bias、执行 reset 时序，`enable` 发送面板 DCS 初始化（`0xFF 0x10` 等 >=0xB0 命令用 `mipi_dsi_generic_write`，其余用 DCS write）。
+- SMI/IOMMU：MT6853 SMI common + LARB0/LARB1、`mediatek,mt6853-m4u`；显示缓冲通过 IOMMU IOVA 访问，不再依赖物理连续 CMA。
+- 电源域：`disp_pm` 提供 MT6853 DIS 域（5 步 vendor bus-protect 掩码）；power-domain 节点必须列出 `DISP_SEL`、`SMI_INFRA`、`SMI_COMMON`、`SMI_GALS`、`SMI_IOMMU` 时钟，否则 SMI 设备 runtime suspend 会关闭显示总线时钟导致黑屏。
+- pinctrl：vendor `pinctrl-mt6853` 适配主线 paris API，提供 212 个 GPIO；面板 reset/bias 引脚（GPIO86/137/138）在 DTS 中设置为 GPIO 功能。
+- PHY 在 lane 控制上清 `SW_CTL_EN` 并配置 `LPTX_PRE_OE`，与 vendor `exit_ulps` 的顺序一致。
+- 软件重启到 fastboot：`mtk_wdt` 在 reboot_notifier 中写 `WDT_NONRST_REG2` bit2，`cannon_rtc` 写 MT6359P `RTC_PDN1` bit13 并触发 `WRTGR(0x5c2)`；`reboot bootloader` 可自动进入 fastboot。
+
+## 已知限制
+
+- 面板首次初始化依赖 LK 已点亮的 panel；ESD 读回/自恢复未实现（当前只验证了灭屏/唤醒的 reset、bias 与 DCS 初始化路径）。
+- 热重启（`reboot`/`fastboot reboot`）后 UFS 未重新初始化，会卡在 initramfs，需要断电冷启动；这是 UFS 移植问题，与显示链路无关。
+
+## 旧文件
+
+`cannon_display.c`（注册 simple-framebuffer 给 simpledrm）和 `cannon_scan.c`（只读寄存器诊断）保留作历史/诊断用途，不再加载。`kms.py`、`show.py` 中的 fb 名称和 KMS 节点已更新为 `mediatekdrmfb` / `card0`。

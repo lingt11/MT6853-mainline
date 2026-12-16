@@ -61,6 +61,67 @@ static int change(int code)
 	bus_close();
 	return ret;
 }
+
+int cannon_lm36273_bias_enable(int enable, int delay_ms)
+{
+	int ret = 0;
+
+	if (delay_ms > 100)
+		delay_ms = 100;
+	mutex_lock(&lock);
+	if (bus_open()) {
+		ret = -EIO;
+		goto out;
+	}
+	if (enable) {
+		/* enable VPOS then VNEG */
+		ret = transfer(0x09, 0x9c);
+		mdelay(delay_ms);
+		if (!ret)
+			ret = transfer(0x09, 0x9e);
+	} else {
+		/* disable VNEG then VPOS, then bias supply */
+		ret = transfer(0x09, 0x9c);
+		mdelay(delay_ms);
+		if (!ret)
+			ret = transfer(0x09, 0x98);
+		if (!ret)
+			ret = transfer(0x09, 0x18);
+	}
+	bus_close();
+out:
+	mutex_unlock(&lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_lm36273_bias_enable);
+
+int cannon_lm36273_bias_conf(void)
+{
+	static const u8 conf[][2] = {
+		{ 0x02, 0x60 }, /* BC1: disable PWM */
+		{ 0x03, 0x85 }, /* BC2: disable dimming */
+		{ 0x0c, 0x24 }, /* bias boost voltage */
+		{ 0x0d, 0x1e }, /* VPOS +5.5V */
+		{ 0x0e, 0x1e }, /* VNEG -5.5V */
+	};
+	int i, ret = 0;
+
+	mutex_lock(&lock);
+	if (bus_open()) {
+		ret = -EIO;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(conf); i++) {
+		ret = transfer(conf[i][0], conf[i][1]);
+		if (ret)
+			break;
+	}
+	bus_close();
+out:
+	mutex_unlock(&lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_lm36273_bias_conf);
 static ssize_t brightness_show(struct device *d, struct device_attribute *a, char *buf)
 {
 	int code;
