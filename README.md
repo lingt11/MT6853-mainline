@@ -16,7 +16,7 @@
 - 重编并同步树内 sound/bluetooth 模块及 audio/bt 外置模块；Bluetooth 启动脚本改为直接 `modprobe` 当前模块且不再依赖 wlan0。
 - USB 的 `mtu3` 节点显式引用并启用 CCF 时钟（`infracfg` SSUSB/XHCI、`topckgen` USB mux），避免仅靠 raw 门控写；`pd_ignore_unused` 已从 bootargs 移除并验证，Wi-Fi/connsys 等仍有未认领时钟，因此当前仍保留 `clk_ignore_unused`。
 - 面板增加 ESD 周期检测（每 5 秒读 DCS `0x0A`，期望 `0x9C`），异常时重新上电/复位并重发初始化序列。
-- GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 暂固定为 390 MHz，待 DVFS 验证稳定后再放开。
+- GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 暂固定为 390 MHz；运行时自动断电默认关闭（`pd_off=false`），避免空闲后 MFG 域重新上电导致 `AS_ACTIVE bit stuck` / 长时间运行后黑屏，上电前的强制复位仍保留。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 > 镜像依赖测试机的分区 UUID、LVTS 校准值、PMIC 和开机显示布局。需要已有 Ubuntu 根文件系统及可执行的 /usr/local/sbin/cannon-boot。请先保存原 boot 和数据备份。继承自 v21 的 /home/ubuntu.do-install 标志会在启动时用 /home/ubuntu-root.img 覆写根分区，正常启动前务必确认该标志不存在。/home/ubuntu.use-image 用于选择 loop 镜像。

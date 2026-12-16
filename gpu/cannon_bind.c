@@ -110,7 +110,7 @@ static int overlay;
 static struct clk_lookup *lookup;
 static struct clk_hw mfg_clk_hw;
 static struct generic_pm_domain mfg_pd;
-static bool pd_off = true;
+static bool pd_off = false;
 module_param(pd_off, bool, 0644);
 
 extern int cannon_pmic_read16(u16 reg);
@@ -421,16 +421,12 @@ static int mfg_pd_power_on(struct generic_pm_domain *pd)
 	return 0;
 }
 
-static int mfg_pd_power_off(struct generic_pm_domain *pd)
+static int mfg_pd_power_off_raw(struct generic_pm_domain *pd)
 {
 	static const int ids[] = { 5, 3, 2, 1, 0 };
 	u32 v;
 	int i, ret;
 
-	if (!pd_off) {
-		pr_debug("cannon-mfg: power off disabled\n");
-		return 0;
-	}
 	/* wait for the MFG bus to become idle */
 	writel(1, mfgcfg + 0xb4);
 	writel(3, mfgcfg + 0x170);
@@ -454,6 +450,15 @@ static int mfg_pd_power_off(struct generic_pm_domain *pd)
 	}
 	pr_debug("cannon-mfg: power off\n");
 	return 0;
+}
+
+static int mfg_pd_power_off(struct generic_pm_domain *pd)
+{
+	if (!pd_off) {
+		pr_debug("cannon-mfg: runtime power off disabled\n");
+		return 0;
+	}
+	return mfg_pd_power_off_raw(pd);
 }
 
 static int __init bind_gpu(void)
@@ -553,7 +558,7 @@ static int __init bind_gpu(void)
 	 * hardware reset sequence and gives Panfrost a clean GPU.
 	 */
 	{
-		int off_ret = mfg_pd_power_off(&mfg_pd);
+		int off_ret = mfg_pd_power_off_raw(&mfg_pd);
 		int on_ret = mfg_pd_power_on(&mfg_pd);
 
 		pr_info("cannon-mfg: GPU power cycle off=%d on=%d\n",
