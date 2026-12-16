@@ -1,8 +1,8 @@
 # Redmi Note 9 5G · MT6853 mainline
 
-[下载 v26 预发布构建](https://github.com/lingt11/MT6853-mainline/releases/tag/v26) · Xiaomi cannon · arm64 · Linux 7.4.0-rc6 #35
+Xiaomi cannon · arm64 · Linux 7.4.0-rc6 #35
 
-**v27 本地整合构建（尚未发布）已刷入测试机并验证启动、内置扬声器和蓝牙配对/A2DP Sink。** [上一版 v26](https://github.com/lingt11/MT6853-mainline/releases/tag/v26)
+**v27 本地整合构建已刷入测试机并验证启动、内置扬声器和蓝牙配对/A2DP Sink。**
 
 ## v27 变更
 
@@ -69,25 +69,7 @@
 
 [CPUFreq](cpufreq/README.md) 使用 schedutil，[GPU](gpu/README.md) 使用 simple_ondemand。CPUIdle 已开启，系统休眠待测。充电管理仍为实验实现。Ubuntu 的 Chromium GPU 面板需要独立的用户态组件，见 [Ubuntu 配套说明](ubuntu/README.md)。
 
-## 下载和复核
-
-将 Release 的七个附件放在同一目录，运行 `sha256sum -c SHA256SUMS`。cannon-v26.img 是完整 boot 镜像，Image.gz、ram26.gz 和两份设备树文件供单独检查。用本版本的 `python3 extract.py /path/to/cannon-v26.img` 可校验并提取前两项，会覆盖当前目录的同名文件。旧镜像使用对应 tag 的提取工具。
-
-## 重打包
-
-复现本次构建使用 Python 3.14、GNU cpio 和 dtc。使用已发布的 v26 作为基底，不依赖本地私有目录。工具校验输入、替换启动脚本、更新 linux,initrd-end 和内嵌 DTB，保留原有 Android DT 表并重新计算 boot 摘要。
-
-```sh
-python3 tools/pack.py /path/to/cannon-v26.img out
-(cd out && sha256sum -c SHA256SUMS)
-```
-
-使用匹配的 Linux #29 构建树和电池模块符号表，可以重新编译并替换本版五个驱动。构建树需包含完整 Module.symvers。不同工具链可能改变产物哈希。
-
-```sh
-bash tools/build-modules.sh /path/to/kernel12 /path/to/pmic/Module.symvers modules26
-python3 tools/pack.py /path/to/cannon-v26.img out --modules modules26
-```
+## 构建说明
 
 基础内核来自 Linux 7.4-rc6，使用 kernel/cannon.patch、kernel/cannon.config 和源码根目录的 cannon-linux.dtb，构建参数 ARCH=arm64 LLVM=1。修改 `kernel/cannon.config`（尤其是会改变结构体布局的选项，如 `CONFIG_DMA_CMA`）后，必须 clean 重编全部外置模块并同步 ramdisk 模块树，否则 `CONFIG_MODVERSIONS` 会拒绝加载或旧结构偏移导致 kernel Oops。无线移植基于 [AOSP-on-Cannon 5750945](https://github.com/AOSP-on-Cannon/kernel_xiaomi_cannon/tree/575094594b964272449ad3f33b56359f574426ce) 和按顺序应用的 wifi/port.patch、wifi/retry.patch。完整上游源码、厂商树、Ubuntu 系统和 Wi-Fi 固件需另备。打包工具复用基底镜像里的旧驱动和 BusyBox，不提供从空目录构建完整发行版的流程。
 
