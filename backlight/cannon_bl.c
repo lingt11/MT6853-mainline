@@ -65,6 +65,17 @@ static int change(int code)
 	return ret;
 }
 
+int cannon_lm36273_backlight_set(int on)
+{
+	int ret;
+
+	mutex_lock(&lock);
+	ret = change(on ? curve[last] : 0);
+	mutex_unlock(&lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_lm36273_backlight_set);
+
 int cannon_lm36273_bias_enable(int enable, int delay_ms)
 {
 	int ret = 0;
