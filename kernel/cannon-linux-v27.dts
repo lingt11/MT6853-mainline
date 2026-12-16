@@ -17,7 +17,7 @@
  chosen: chosen {
   bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 cma=512M panic=15 clk_ignore_unused pd_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
   linux,initrd-start = <0 0x47c80000>;
-  linux,initrd-end = <0 0x4810adff>;
+  linux,initrd-end = <0 0x4810ae0e>;
 
  };
 
@@ -152,6 +152,10 @@
   compatible = "mediatek,mt6853-ufshci";
   reg = <0 0x11270000 0 0x2300>;
   interrupts = <0 105 4>;
+  clocks = <&infracfg 79>, <&infracfg 64>, <&infracfg 66>, <&infracfg 80>;
+  clock-names = "ufs-clk", "ufs-unipro-clk", "ufs-mp-clk",
+                "ufs-crypto-clk";
+  freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>;
   lanes-per-direction = <2>;
   mediatek,ufs-disable-mcq;
  };

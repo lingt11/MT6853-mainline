@@ -7181,6 +7181,64 @@
  	/* restore mphy setting aftre mphy reset */
  	if (host->mphy_reset)
  		ufs_mtk_mphy_ctrl(UFS_MPHY_RESTORE, res);
+@@ -239,6 +269,12 @@
+ {
+ 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+ 
++	/* MT6853 has no reset controller; ufs_mtk_host_reset() uses the
++	 * INFRACFG_AO software reset bits directly.
++	 */
++	if (of_device_is_compatible(hba->dev->of_node, "mediatek,mt6853-ufshci"))
++		return;
++
+ 	ufs_mtk_init_reset_control(hba, &host->hci_reset,
+ 				   "hci_rst");
+ 	ufs_mtk_init_reset_control(hba, &host->unipro_reset,
+@@ -2417,25 +2453,17 @@
+ 	struct ufs_hba *hba;
+ 	struct ufs_mtk_host *host;
+ 
+-	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
+-		void __iomem *infra = devm_ioremap(dev, 0x10001000, 0x1000);
+-		const u32 mask = BIT(11) | BIT(13) | BIT(28);
+-		if (!infra)
+-			return -ENOMEM;
+-		/* LK already configured the MPHY, voltage rails and PLL. */
+-		dev_info(dev, "cannon UFS gates: %08x\n", readl(infra + 0xac));
+-		writel(mask, infra + 0xa8);
+-		udelay(10);
+-		if (readl(infra + 0xac) & mask)
+-			return dev_err_probe(dev, -EIO, "UFS clocks gated\n");
+-	}
+-
+-	reset_node = of_find_compatible_node(NULL, NULL,
+-					     "ti,syscon-reset");
+-	if (!reset_node) {
+-		dev_notice(dev, "find ti,syscon-reset fail\n");
+-		goto skip_reset;
++	reset_node = NULL;
++	if (!of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
++		reset_node = of_find_compatible_node(NULL, NULL,
++						     "ti,syscon-reset");
++		if (!reset_node) {
++			dev_notice(dev, "find ti,syscon-reset fail\n");
++			goto skip_reset;
++		}
+ 	}
++	if (!reset_node)
++		goto skip_reset;
+ 	reset_pdev = of_find_device_by_node(reset_node);
+ 	if (!reset_pdev) {
+ 		dev_notice(dev, "find reset_pdev fail\n");
+@@ -2470,7 +2498,7 @@
+ 
+ 		put_device(phy_dev);
+ 		dev_info(dev, "phys node found\n");
+-	} else {
++	} else if (!of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
+ 		dev_notice(dev, "phys node not found\n");
+ 	}
+ 
 --- a/drivers/watchdog/mtk_wdt.c
 +++ b/drivers/watchdog/mtk_wdt.c
 @@ -28,6 +28,7 @@
