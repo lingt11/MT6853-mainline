@@ -7114,6 +7114,53 @@
  	dsi->lanes = 4;
  	dsi->format = MIPI_DSI_FMT_RGB888;
  	dsi->mode_flags = MIPI_DSI_MODE_VIDEO |
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -5,6 +5,7 @@
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ 
+@@ -140,13 +141,19 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_opp_set_regulators(dev, pfdev->comp->supply_names);
+-	if (ret) {
+-		/* Continue if the optional regulator is missing */
+-		if (ret != -ENODEV) {
+-			if (ret != -EPROBE_DEFER)
+-				DRM_DEV_ERROR(dev, "Couldn't set OPP regulators\n");
+-			return ret;
++	if (pfdev->comp->num_supplies > 0) {
++		char supply[32];
++
++		snprintf(supply, sizeof(supply), "%s-supply",
++			 pfdev->comp->supply_names[0]);
++		if (of_find_property(dev->of_node, supply, NULL)) {
++			ret = devm_pm_opp_set_regulators(dev,
++							 pfdev->comp->supply_names);
++			if (ret) {
++				if (ret != -EPROBE_DEFER)
++					DRM_DEV_ERROR(dev, "Couldn't set OPP regulators\n");
++				return ret;
++			}
+ 		}
+ 	}
+ 
+@@ -216,7 +223,8 @@
+ 
+ 	cooling = devfreq_cooling_em_register(devfreq, NULL);
+ 	if (IS_ERR(cooling))
+-		DRM_DEV_INFO(dev, "Failed to register cooling device\n");
++		DRM_DEV_INFO(dev, "Failed to register cooling device (%ld)\n",
++			     PTR_ERR(cooling));
+ 	else
+ 		pfdevfreq->cooling = cooling;
+ 
 --- a/drivers/gpu/drm/panfrost/panfrost_gpu.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_gpu.c
 @@ -45,6 +45,18 @@

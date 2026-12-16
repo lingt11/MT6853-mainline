@@ -17,7 +17,7 @@
  chosen: chosen {
   bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 cma=512M panic=15 clk_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
   linux,initrd-start = <0 0x47c80000>;
-  linux,initrd-end = <0 0x4810ae10>;
+  linux,initrd-end = <0 0x4810a6b5>;
 
  };
 
@@ -199,11 +199,12 @@
  gpu@13000000 {
   compatible = "mediatek,mt6853-mali", "arm,mali-valhall-jm";
   reg = <0 0x13000000 0 0x4000>;
-  interrupts = <0 364 4>, <0 365 4>, <0 366 4>;
-  interrupt-names = "gpu", "mmu", "job";
-  operating-points-v2 = <&gpu_opp_table>;
-  power-domains = <&mfg_pd>;
-  status = "disabled";
+ interrupts = <0 364 4>, <0 365 4>, <0 366 4>;
+ interrupt-names = "gpu", "mmu", "job";
+ operating-points-v2 = <&gpu_opp_table>;
+ #cooling-cells = <2>;
+ power-domains = <&mfg_pd>;
+ status = "disabled";
  };
  /* Resources extracted from this phone's LK tree. Drivers pending. */
  wifi@18000000 {
@@ -213,7 +214,7 @@
   memory-region = <&wifi_dma>;
   status = "disabled";
  };
- consys@18002000 {
+ consys: consys@18002000 {
   compatible = "mediatek,mt6853-consys";
   reg = <0 0x18002000 0 0x1000>, <0 0x10007000 0 0x100>,
         <0 0x10001000 0 0x1000>, <0 0x10006000 0 0x1000>,
@@ -221,9 +222,24 @@
         <0 0x180a3000 0 0x1000>, <0 0x180a5000 0 0x800>,
         <0 0x180c1000 0 0x1000>, <0 0x18004000 0 0x1000>,
         <0 0x1024c000 0 0x40>, <0 0x10003000 0 0x1000>;
-  interrupts = <0 378 4>, <0 79 4>, <0 379 4>;
-  memory-region = <&consys_dma>;
-  status = "disabled";
+ interrupts = <0 378 4>, <0 79 4>, <0 379 4>;
+ memory-region = <&consys_dma>;
+ #thermal-sensor-cells = <0>;
+ status = "disabled";
+ };
+ thermal-zones {
+  wifi-thermal {
+   polling-delay-passive = <0>;
+   polling-delay = <0>;
+   thermal-sensors = <&consys>;
+   trips {
+    wifi-trip0 {
+     temperature = <105000>;
+     hysteresis = <5000>;
+     type = "passive";
+    };
+   };
+  };
  };
  reserved_memory: reserved-memory {
   #address-cells = <2>;

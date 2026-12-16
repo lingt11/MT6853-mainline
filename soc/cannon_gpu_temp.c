@@ -7,7 +7,7 @@
 #include <linux/thermal.h>
 #include <linux/delay.h>
 #include <linux/platform_device.h>
-#include <linux/pm_qos.h>
+#include <linux/string.h>
 /* LVTS3-0 only. Cannon devinfo[193] and [206], golden 60. */
 static void __iomem *infra, *lv;
 static const u32 counts[1][1] = {{35120}};
@@ -15,11 +15,6 @@ static const u32 reference[] = {2848};
 static int index_tc[] = { 0 };
 static const unsigned int n[] = { 1 };
 static struct thermal_zone_device *zone;
-static struct thermal_cooling_device *cool;
-static struct device *gpu;
-static struct dev_pm_qos_request req;
-static unsigned long state;
-static const int caps[] = { PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE, 700000, 515000, 390000 };
 static int started;
 static const int offsets[] = { 4, 8, 0x38, 0x40, 0x48, 0x54, 0x58, 0x5c, 0x60 };
 static u32 saved[1][ARRAY_SIZE(offsets)];
@@ -107,47 +102,22 @@ static const struct thermal_trip trips[] = {
 	{ .temperature = 85000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
 	{ .temperature = 95000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
 };
-static int max_level(struct thermal_cooling_device *c, unsigned long *v)
-{
-	*v = ARRAY_SIZE(trips);
-	return 0;
-}
-static int get_level(struct thermal_cooling_device *c, unsigned long *v)
-{
-
-
-	*v = READ_ONCE(state);
-	return 0;
-}
-static int set_level(struct thermal_cooling_device *c, unsigned long v)
-{
-
-	int err;
-
-	if (v >= ARRAY_SIZE(caps))
-		return -EINVAL;
-	err = dev_pm_qos_update_request(&req, caps[v]);
-	if (err < 0)
-		return err;
-	WRITE_ONCE(state, v);
-	return 0;
-}
-static const struct thermal_cooling_device_ops cool_ops = {
-	.get_max_state = max_level,
-	.get_cur_state = get_level,
-	.set_cur_state = set_level,
-};
+/*
+ * Panfrost registers a standard devfreq cooling device (state 0 is the
+ * fastest OPP).  For the 390-950MHz table these are the indices that cap
+ * the GPU at 700MHz / 515MHz / 390MHz for the three passive trips.
+ */
+static const int cool_states[] = { 20, 30, 36 };
 static bool match_cluster(struct thermal_zone_device *tz, const struct thermal_trip *t,
 			  struct thermal_cooling_device *c, struct cooling_spec *spec)
 {
-
 	int i;
 
-	if (c != cool)
+	if (strcmp(c->type, "devfreq-13000000.gpu"))
 		return false;
 	for (i = 0; i < ARRAY_SIZE(trips); i++)
 		if (t->temperature == trips[i].temperature) {
-			spec->lower = spec->upper = i + 1;
+			spec->lower = spec->upper = cool_states[i];
 			return true;
 		}
 	return false;
@@ -161,12 +131,6 @@ static void cleanup(void)
 
 	if (!IS_ERR_OR_NULL(zone))
 		thermal_zone_device_unregister(zone);
-	if (!IS_ERR_OR_NULL(cool))
-		thermal_cooling_device_unregister(cool);
-	if (dev_pm_qos_request_active(&req))
-		dev_pm_qos_remove_request(&req);
-	if (gpu)
-		put_device(gpu);
 	if (started) {
 		writel(0, lv);
 		usleep_range(2000, 3000);
@@ -190,9 +154,6 @@ static int __init start(void)
 		return -ENODEV;
 	if (!request_mem_region(0x1100b000, 0x100, "cannon-gpu-lvts"))
 		return -EBUSY;
-	gpu = bus_find_device_by_name(&platform_bus_type, NULL, "13000000.gpu");
-	if (!gpu)
-		goto fail;
 	infra = ioremap(0x10001000, 4096);
 	lv = ioremap(0x1100b000, 0x100);
 	if (!infra || !lv || (readl(infra + 0x90) & BIT(10)))
@@ -205,14 +166,6 @@ static int __init start(void)
 	if (err)
 		goto fail;
 	pr_info("cannon-gpu: LVTS3-0 %d mC\n", t);
-	err = dev_pm_qos_add_request(gpu, &req, DEV_PM_QOS_MAX_FREQUENCY, caps[0]);
-	if (err < 0)
-		goto fail;
-	cool = thermal_cooling_device_register("cannon-mali", NULL, &cool_ops);
-	if (IS_ERR(cool)) {
-		err = PTR_ERR(cool);
-		goto fail;
-	}
 	zone = thermal_zone_device_register_with_trips("cannon-gpu", trips,
 		ARRAY_SIZE(trips), &index_tc[0], &ops, NULL, 250, 1000);
 	if (IS_ERR(zone)) {

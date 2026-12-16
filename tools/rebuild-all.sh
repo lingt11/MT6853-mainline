@@ -18,6 +18,7 @@ WR=${WIFI_STAGE:-$codex/rebuilt13}
 E=$STAGE/lib/modules/7.4.0-rc6/extra
 test -d "$K" && test -d "$V" || { echo "missing codex/work/kernel12 or vendor12" >&2; exit 1; }
 mkdir -p "$B/bat12" "$B/repo" "$B/audio" "$E" "$WR"
+cd "$codex"
 
 echo '[1/6] compile DTB and clean kernel'
 dtb=$(mktemp)
