@@ -18,6 +18,7 @@
 - 面板 ESD 周期检测代码保留但**已关闭**（原实现每 5 秒停视频读 DCS `0x0A`，避免周期性中断视频；如需可恢复）。
 - GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 已恢复完整 390–950 MHz 表，simple_ondemand 调频；950 MHz 下 2 分钟 GLES 压力测试无 GPU fault/timeout。运行时自动断电默认关闭（`pd_off=false`），避免空闲后 MFG 域重新上电导致 `AS_ACTIVE bit stuck` / 长时间运行后黑屏，上电前的强制复位仍保留。
 - 温控：启用 `CONFIG_DEVFREQ_THERMAL`，GPU 节点加 `#cooling-cells`，Panfrost 注册标准 devfreq cooling device 并绑定到 `cannon-gpu` 温区（75/85/95°C 分别限制 700/515/390 MHz）；移除外置重复的 `cannon-mali` cooling；`consys` 增加 `#thermal-sensor-cells` 和 `wifi-thermal` 温区，WMT 热区注册成功。
+- Wi‑Fi 校准恢复：设备原始校准在 `nvdata` 分区（`/dev/sdc10`）的 `/APCFG/APRDEB/WIFI`；Ubuntu 的 initramfs `wifi-start` 在加载 `wlan_drv_gen4m` 后、加载 `cannon_wifion` 触发 `wlanProbe` 前，通过 `/dev/wmtWifi` 的 `WR-BUF:NVRAM` 写入本机校准文件，恢复 TX/RX 功率、国家码和 MAC 等参数；校准文件按设备保存在 ramdisk，不进入仓库。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 ## 已知未完成项
