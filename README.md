@@ -14,6 +14,7 @@
 - 修复 UFS 热重启与资源清理：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 的 UFSHCI/UniPro/UFSCPT 软件复位；UFS DTS 补上 `ufs-clk`/`ufs-unipro-clk`/`ufs-mp-clk`/`ufs-crypto-clk` 并删除 probe 里的 raw 门控 hack，`reboot` 与 `fastboot reboot` 后可正常挂载 rootfs/home 进入 Ubuntu，不再需要断电冷启动。
 - 修复外置模块加载异常：`CONFIG_MODVERSIONS` 下启用 `CONFIG_DMA_CMA=y` 会改变 `struct device` 结构布局，旧模块会 CRC 不匹配或按旧偏移 Oops；已重新编译全部外置模块并同步 ramdisk 模块树。
 - 重编并同步树内 sound/bluetooth 模块及 audio/bt 外置模块；Bluetooth 启动脚本改为直接 `modprobe` 当前模块且不再依赖 wlan0。
+- USB 的 `mtu3` 节点显式引用并启用 CCF 时钟（`infracfg` SSUSB/XHCI、`topckgen` USB mux），避免仅靠 raw 门控写；当前启动参数仍保留 `clk_ignore_unused pd_ignore_unused`，因为 Wi-Fi/connsys 等仍有未认领时钟。
 - 面板增加 ESD 周期检测（每 5 秒读 DCS `0x0A`，期望 `0x9C`），异常时重新上电/复位并重发初始化序列。
 - GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 暂固定为 390 MHz，待 DVFS 验证稳定后再放开。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。

@@ -7239,6 +7239,33 @@
  		dev_notice(dev, "phys node not found\n");
  	}
  
+--- a/drivers/usb/mtu3/mtu3_plat.c
++++ b/drivers/usb/mtu3/mtu3_plat.c
+@@ -327,8 +327,24 @@
+ /* MT6853 bring-up only. Preserve firmware's clock parents and rates. */
+ static int cannon_usb_clocks(struct device *dev)
+ {
++	static const char * const names[] = {
++		"ssusb", "ssusb_xhci", "usb_top_sel", "ssusb_xhci_sel"
++	};
+ 	void __iomem *infra, *pll;
+ 	u32 val;
++	int i;
++
++	/* Claim the gates through the clock framework so clk_disable_unused
++	 * cannot re-gate them after the raw PLL/gate setup below.
++	 */
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		struct clk *clk = devm_clk_get(dev, names[i]);
++
++		if (IS_ERR(clk))
++			return PTR_ERR(clk);
++		if (clk_prepare_enable(clk))
++			return -EIO;
++	}
+ 
+ 	infra = devm_ioremap(dev, 0x10001000, 0x1000);
+ 	pll = devm_ioremap(dev, 0x1000c3cc, 4);
 --- a/drivers/watchdog/mtk_wdt.c
 +++ b/drivers/watchdog/mtk_wdt.c
 @@ -28,6 +28,7 @@

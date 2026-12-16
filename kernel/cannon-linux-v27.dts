@@ -139,6 +139,8 @@
   reg-names = "mac", "ippc";
   interrupts = <0 96 4>;
   interrupt-names = "device";
+  clocks = <&infracfg 55>, <&infracfg 82>, <&topckgen 34>, <&topckgen 35>;
+  clock-names = "ssusb", "ssusb_xhci", "usb_top_sel", "ssusb_xhci_sel";
   phys = <&usb2phy 3>;
   dr_mode = "peripheral";
   maximum-speed = "high-speed";
