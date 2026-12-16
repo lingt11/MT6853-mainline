@@ -21,18 +21,30 @@
 - Wi‑Fi 校准恢复：设备原始校准在 `nvdata` 分区（`/dev/sdc10`）的 `/APCFG/APRDEB/WIFI`；Ubuntu 的 initramfs `wifi-start` 在加载 `wlan_drv_gen4m` 后、加载 `cannon_wifion` 触发 `wlanProbe` 前，通过 `/dev/wmtWifi` 的 `WR-BUF:NVRAM` 写入本机校准文件，恢复 TX/RX 功率、国家码和 MAC 等参数；校准文件按设备保存在 ramdisk，不进入仓库。
 - 自动锁屏背光：`cannon_bl` 在保留 LED 兼容接口的同时注册标准 backlight 设备 `/sys/class/backlight/cannon-bl` 并关联 GPU 设备；`mtk_dsi` 在 bridge atomic disable/enable 时调用 `cannon_lm36273_backlight_set(0/1)`，DPMS 熄屏/唤醒会在内核显示路径同步关/开背光；`cannon-init.sh` 的 `backlight_guard` 仍作为回退。Denial 启动日志确认 `Denial brightness registered the kernel backlight provider outputs=1`。
 - USB 复合设备：`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`，`usb-mode.sh disk` 现在以 `acm.usb0 + mass_storage.0` 复合方式提供 USB 磁盘并保留 ACM 串口；USB 耳机模式由 `usb-audio-bridge` 把 UAC2 capture 路由到 cannonmt6359 扬声器。
+- 用户态网络/音频：WiFi 改由 NetworkManager + 标准 `wpa_supplicant.service` 管理，只保留硬件、NVRAM 校准和 MAC 上电脚本；root 会话的 PipeWire/WirePlumber/pipewire-pulse 在 Denial 启动前拉起，修复 Denial 音频输出设备不可用。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 ## 已知未完成项
 
-- UFS 仍有 `dme-set: attr-id 0x15d4 val 0x3 failed` 的无害告警；标准 reset/PHY/MPHY 和 runtime PM/clk gating/crypto/FDE/WB/MCQ 未补全。
-- 启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时仍有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay，无实际泄漏）。
-- `clk_ignore_unused` 仍保留；connsys/Wi‑Fi 使用 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动、connectivity DTS 主线化未完成。
-- Wi‑Fi 仍有 `WMT_SOC.cfg` 缺可选字段 (`coex_wmt_antsel_invert_support`、`coex_wmt_epa_elna`、`wifi_config`) 的解析报错和 `cannon-emi region 26 -> -4` 日志；实际连接正常。
-- 电池温区只有温度上报，没有 trip/cooling；充电/电池热策略仍为实验实现。
-- 系统 suspend/s2idle 在显示/GPU/UFS 改动后未验证（按当前阶段约定暂缓）。
-- 摄像头、调制解调器等外设未移植；3.5mm 耳机和手机→蓝牙耳机 A2DP Source 未验证。
-- GPU 950MHz 只做了约 2 分钟压力测试，尚未验证数小时高温/游戏场景；真实 `HW_ISSUE_TTRX_3076` fault 下的 reset 恢复未做真实故障验证。
+### 内核/硬件
+
+- **Android 应用兼容（Droidloom）**：内核未启用 `CONFIG_ANDROID_BINDER_IPC` 和 `CONFIG_ANDROID_BINDERFS`（无 `/dev/binderfs`）；当前也未启用 `CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS`。Droidloom 官方预览包只有 Ubuntu/Debian/Fedora x86_64 和 Arch Linux ARM aarch64，本机 Ubuntu aarch64 未安装；Denial Mobile 官方设备列表也暂无 `cannon`。
+- **麦克风/录音**：MT6359 的 ADC/DMIC 只有 mixer 控件，尚未注册 capture PCM，内置麦克风无法录音；手机麦克风→主机的 UAC2 反向桥接也未实现。
+- **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
+- **USB 网络（RNDIS）**：内核配置和 USB 网络模式脚本已就绪，但尚未做主机端端到端实测；USB 磁盘和 UAC2 耳机已验证。
+- **Wi‑Fi/连接性**：2.4G 连接正常；5G 频段校准后信号仍偏弱（约 -83 dBm），稳定性未解决。`WMT_SOC.cfg` 缺可选字段（`coex_wmt_antsel_invert_support`、`coex_wmt_epa_elna`、`wifi_config`）的解析报错和 `cannon-emi region 26 -> -4` 日志仍在。
+- **UFS**：仍有 `dme-set: attr-id 0x15d4 val 0x3 failed` 的无害告警；标准 reset/PHY/MPHY 和 runtime PM/clk gating/crypto/FDE/WB/MCQ 未补全。
+- **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；connsys/Wi‑Fi 使用 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动、connectivity DTS 主线化未完成。
+- **显示**：启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时仍有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay，无实际泄漏）。面板 ESD 周期检测关闭。
+- **电池/充电**：电池温区只有温度上报，没有 trip/cooling；充电/电池热策略仍为实验实现。
+- **系统休眠**：suspend/s2idle 在显示/GPU/UFS 改动后未验证。
+- **GPU/热**：950MHz 只做了约 2 分钟压力测试，尚未验证数小时高温/游戏场景；真实 `HW_ISSUE_TTRX_3076` fault 下的 reset 恢复未做真实故障验证。
+- **存储**：`/dev/sdc59` (userdata) 启动时有 ext4 `bad block bitmap checksum` 警告，当前读写正常，尚未执行文件系统检查/修复。
+
+### 音频/外设验证缺口
+
+- 3.5mm 耳机未单独实测。
+- 手机→蓝牙耳机 A2DP Source 未单独实测（A2DP Sink 已验证）。
 
 > 镜像依赖测试机的分区 UUID、LVTS 校准值、PMIC 和开机显示布局。需要已有 Ubuntu 根文件系统及可执行的 /usr/local/sbin/cannon-boot。请先保存原 boot 和数据备份。继承自 v21 的 /home/ubuntu.do-install 标志会在启动时用 /home/ubuntu-root.img 覆写根分区，正常启动前务必确认该标志不存在。/home/ubuntu.use-image 用于选择 loop 镜像。
 
