@@ -1,8 +1,0 @@
---- a/opt/kiosk/kiosk.sh
-+++ b/opt/kiosk/kiosk.sh
-@@ -44 +44 @@
--		DISPLAY=:0 setsid chromium \
-+		DISPLAY=:0 LD_LIBRARY_PATH=/opt/kiosk/mali22${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} setsid chromium \
-@@ -46 +46 @@
--		--no-sandbox --disable-gpu --disable-dev-shm-usage \
-+		--no-sandbox --use-gl=angle --use-angle=gles-egl --enable-gpu-rasterization --ignore-gpu-blocklist --disable-dev-shm-usage \

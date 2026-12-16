@@ -23,7 +23,7 @@ cd "$codex"
 echo '[1/6] compile DTB and clean kernel'
 dtb=$(mktemp)
 if [ ! -x "$K/scripts/dtc/dtc" ]; then make -C "$K" ARCH=arm64 LLVM=1 -j"$(nproc)" scripts >/dev/null; fi
-"$K/scripts/dtc/dtc" -I dts -O dtb -o "$dtb" "$root/kernel/cannon-linux-v27.dts"
+"$K/scripts/dtc/dtc" -I dts -O dtb -o "$dtb" "$root/kernel/cannon-linux.dts"
 make -C "$K" ARCH=arm64 LLVM=1 clean >/dev/null
 cp "$dtb" "$K/cannon-linux.dtb"
 rm -f "$dtb"
