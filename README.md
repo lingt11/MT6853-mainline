@@ -42,6 +42,8 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
 基础内核来自 Linux 7.4-rc6，使用 `kernel/cannon.patch`、`kernel/cannon.config` 和 `kernel/cannon-linux.dtb`，构建参数 `ARCH=arm64 LLVM=1`。无线移植基于 AOSP-on-Cannon 5750945，并依次应用 `wifi/port.patch`、`wifi/retry.patch`。
 
-在包含 `codex/work/kernel12`、`codex/work/vendor12` 和本仓库的 workspace 中，可用 `tools/rebuild-all.sh` 一次完成 DTB 编译、clean 重建 Image.gz/树内模块、安装模块、clean 重编全部外置/音频/蓝牙/Wi‑Fi 模块并同步 staging 与 ramdisk 模块树、depmod。该脚本会覆盖 `kernel/cannon-linux.dtb` 和 staging 模块树。
+将 `kernel/cannon.patch` 应用到 Linux 7.4-rc6 对应源码树，使用 `kernel/cannon.config` 作为配置，并编译 `kernel/cannon-linux.dts` 生成 DTB；按 `ARCH=arm64 LLVM=1` 构建 Image.gz 和树内模块。
 
-完整上游源码、厂商树、Ubuntu 根文件系统和 Wi‑Fi 固件需另行准备；本仓库不维护用户态启动脚本和发布镜像。
+外置模块目录内附各自 Makefile，可针对同一内核构建树执行 `make ARCH=arm64 LLVM=1 M=<模块目录> modules`；带符号依赖的模块按各目录 Makefile 传入 `KBUILD_EXTRA_SYMBOLS`。修改 `kernel/cannon.config` 后必须 clean 重编全部树内/外置模块并同步 ramdisk 模块树，否则可能出现 `CONFIG_MODVERSIONS` 不匹配或结构布局不一致。
+
+无线移植基于 AOSP-on-Cannon 5750945，并依次应用 `wifi/port.patch`、`wifi/retry.patch`。厂商 Wi‑Fi 驱动、固件、完整上游源码、厂商树和手机根文件系统需自行准备；本仓库不包含用户态启动脚本和发布镜像。
