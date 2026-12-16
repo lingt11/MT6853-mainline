@@ -2,11 +2,14 @@
 /* Cannon-only I2C7 LM36273. No writes to panel bias or HBM. */
 #include "bus.inc"
 #include <linux/device.h>
+#include <linux/backlight.h>
 #include <linux/mutex.h>
+#include <linux/platform_device.h>
 #include "curve.inc"
 static DEFINE_MUTEX(lock);
 static struct class *leds;
 static struct device *dev;
+static struct backlight_device *bdev;
 static int last = 208, original;
 static int read_code(void)
 {
@@ -165,6 +168,43 @@ static DEVICE_ATTR_RO(resume_brightness);
 static struct attribute *bl_attrs[] = { &dev_attr_brightness.attr,
 	&dev_attr_max_brightness.attr, &dev_attr_resume_brightness.attr, NULL };
 ATTRIBUTE_GROUPS(bl);
+
+static int bl_get_brightness(struct backlight_device *bd)
+{
+	int code, v;
+
+	mutex_lock(&lock);
+	code = bus_open();
+	if (!code)
+		code = read_code();
+	bus_close();
+	if (code < 0)
+		v = bd->props.brightness;
+	else
+		v = code && code == curve[last] ? last : level(code);
+	mutex_unlock(&lock);
+	return v;
+}
+
+static int bl_update_status(struct backlight_device *bd)
+{
+	unsigned int v = bd->props.brightness;
+	int ret;
+
+	if (v >= ARRAY_SIZE(curve))
+		return -EINVAL;
+	mutex_lock(&lock);
+	ret = change(curve[v]);
+	if (!ret && v)
+		last = v;
+	mutex_unlock(&lock);
+	return ret;
+}
+
+static const struct backlight_ops bl_ops = {
+	.get_brightness = bl_get_brightness,
+	.update_status = bl_update_status,
+};
 static void release(void)
 {
 	if (bus) iounmap(bus);
@@ -217,6 +257,27 @@ static int __init start(void)
 		class_destroy(leds);
 		goto fail;
 	}
+	{
+		struct device *gpu = bus_find_device_by_name(&platform_bus_type, NULL,
+							      "13000000.gpu");
+		struct backlight_properties props = {
+			.type = BACKLIGHT_RAW,
+			.max_brightness = 2047,
+			.brightness = last,
+		};
+
+		bdev = backlight_device_register("cannon-bl", gpu, NULL,
+						 &bl_ops, &props);
+		if (gpu)
+			put_device(gpu);
+		if (IS_ERR(bdev)) {
+			ret = PTR_ERR(bdev);
+			bdev = NULL;
+			device_unregister(dev);
+			class_destroy(leds);
+			goto fail;
+		}
+	}
 	return 0;
 fail:
 	release();
@@ -224,6 +285,8 @@ fail:
 }
 static void __exit stop(void)
 {
+	if (bdev)
+		backlight_device_unregister(bdev);
 	device_unregister(dev);
 	class_destroy(leds);
 	change(original);

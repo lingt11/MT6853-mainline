@@ -19,6 +19,7 @@
 - GPU 稳定性：Panfrost 上电前对 MFG 域执行下电/上电复位；检测到 Mali-G57 的 `HW_ISSUE_TTRX_3076` GPU fault 时立即调度 GPU reset。GPU OPP 已恢复完整 390–950 MHz 表，simple_ondemand 调频；950 MHz 下 2 分钟 GLES 压力测试无 GPU fault/timeout。运行时自动断电默认关闭（`pd_off=false`），避免空闲后 MFG 域重新上电导致 `AS_ACTIVE bit stuck` / 长时间运行后黑屏，上电前的强制复位仍保留。
 - 温控：启用 `CONFIG_DEVFREQ_THERMAL`，GPU 节点加 `#cooling-cells`，Panfrost 注册标准 devfreq cooling device 并绑定到 `cannon-gpu` 温区（75/85/95°C 分别限制 700/515/390 MHz）；移除外置重复的 `cannon-mali` cooling；`consys` 增加 `#thermal-sensor-cells` 和 `wifi-thermal` 温区，WMT 热区注册成功。
 - Wi‑Fi 校准恢复：设备原始校准在 `nvdata` 分区（`/dev/sdc10`）的 `/APCFG/APRDEB/WIFI`；Ubuntu 的 initramfs `wifi-start` 在加载 `wlan_drv_gen4m` 后、加载 `cannon_wifion` 触发 `wlanProbe` 前，通过 `/dev/wmtWifi` 的 `WR-BUF:NVRAM` 写入本机校准文件，恢复 TX/RX 功率、国家码和 MAC 等参数；校准文件按设备保存在 ramdisk，不进入仓库。
+- 自动锁屏背光：`cannon_bl` 在保留 LED 兼容接口的同时注册标准 backlight 设备 `/sys/class/backlight/cannon-bl` 并关联 GPU 设备；Denial 启动日志确认 `Denial brightness registered the kernel backlight provider outputs=1`，自动锁屏/DPMS 现在能把背光关到 0，唤醒后恢复。
 - 详见 [audio/README.md](audio/README.md)。3.5mm 耳机未单独实测；典型手机→蓝牙耳机 A2DP Source 未单独实测。
 
 ## 已知未完成项
@@ -46,7 +47,7 @@
 |---|---|
 | USB ACM + UAC2 | 同时提供串口和 48 kHz、双声道、16 bit 音频。手机与电脑双向实传约 4 秒，测试序列匹配。v26 在首次绑定时配置，初始化失败尝试回退 ACM。 |
 | CPU 和 GPU 温控 | 先加载 CPUFreq，再加载带热降频的 cannon_soc，失败保留旧温度监测。GPU 使用 LVTS3-0 和 devfreq QoS。三档上限和恢复已验证，没有进行高温触发测试。 |
-| 背光 | I²C7 LM36273，兼容 /sys/class/leds/lcd-backlight/brightness，范围 0–2047。已验证关灯和亮度回读，不切断面板供电。 |
+| 背光 | I²C7 LM36273，兼容 /sys/class/leds/lcd-backlight/brightness，同时注册标准 /sys/class/backlight/cannon-bl（parent=13000000.gpu），范围 0–2047。`CONFIG_BACKLIGHT_CLASS_DEVICE=y`，Denial 亮度 provider 可识别（outputs=1），锁屏/DPMS 可控制背光；已验证关灯和亮度回读，不切断面板供电。 |
 | RTC | MT6359P 通过电池驱动共享 PMIC 访问。#29 未开启 RTC_CLASS，/dev/rtc0 提供读写时间 ioctl。已校准本机 RTC，启动时用 UTC 恢复未初始化的系统时间。 |
 | Wi-Fi | 在启动驱动前读取本机 /etc/wifi-mac 配置 Gen4m，在关联前再次核对。实测重新关联、DHCP 和 SSH 通过。未打包个人网络配置。EMI 权限返回 -4 仍待查。 |
 | 显示与输入 | [主线 mtk-drm](display/README.md) 接管内屏 1080×2340（DSI 固定 1200 Mbps，SMI/IOMMU/pm-domain/pinctrl/面板休眠唤醒已补齐），[触摸和按键](input/README.md) 已验证。 |
