@@ -431,6 +431,12 @@
 
 	mt6359_audio: mt6359-audio {
 		compatible = "cannon,mt6359-audio";
+		audio-codec {
+			mediatek,dmic-mode = <0>;
+			mediatek,mic-type-0 = <1>;
+			mediatek,mic-type-1 = <1>;
+			mediatek,mic-type-2 = <1>;
+		};
 	};
 
 	sound_card: sound {
