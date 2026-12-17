@@ -15,7 +15,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
 - **显示**：`CONFIG_DRM_MEDIATEK` 接管内屏 1080×2340，补齐 mmsys/mutex、OVL/RDMA、DSI、MIPI D-PHY、SMI/LARB、M4U IOMMU、DIS 电源域、pinctrl 和 `j22_43_03_0b_vdo` 面板驱动；面板 ESD 周期检测已关闭。
 - **背光/DPMS**：LM36273 注册标准 `/sys/class/backlight/cannon-bl`（parent 指向 GPU 设备）；J22 面板在 prepare/reset 前先关背光，DCS 点亮成功后开背光，并在 disable/unprepare 先关背光；DSI VM 命令增加 FIFO 长度边界检查。实机验证启动、锁屏 DPMS 关/开（`actual_brightness` 2047→0→2047）。
-- **音频内核**：MT8192 AFE 时钟/电源域、MT6359 codec、MT6359 audio MFD / machine card、AW87519 扬声器 LINKOUT 路径和 MTKAIF 校准。
+- **音频内核**：MT8192 AFE 时钟/电源域、MT6359 codec、MT6359 audio MFD / machine card、AW87519 扬声器 LINKOUT 路径和 MTKAIF 校准；内置麦克风（AIN3）默认启用 `Capture_1`，自动路由且双声道均可采集。
 - **蓝牙内核**：BlueZ HCI 和 MT6359 蓝牙音频路径；STP TX 组帧、有限重试、关闭/清理和 HCI down/up 已实机验证；A2DP Sink 用户态部分不在本仓库。
 - **Loom 内核 ABI**：启用 Rust Binder（`CONFIG_RUST=y`、`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`CONFIG_ANDROID_BINDER_DEVICES`、`CONFIG_GENDWARFKSYMS=y`、`CONFIG_DEBUG_INFO_DWARF5=y`）；实机启动正常，`mount -t binder binder` 后 binderfs 中 `binder`、`hwbinder`、`vndbinder` 节点均存在。用户态 Android/Droidloom runtime 不在本仓库。
 - **Wi‑Fi/EMI/时钟**：Gen4m 驱动、重传去重补丁；ramdisk 保留 `wifi-start` 的 NVRAM 上传路径（测试机当前由 rootfs 在 NetworkManager 前完成硬件/MAC 初始化）。EMI 区间校验改为核对 bounds/APC；BTIF/CCIF 从 MT8192 infra CCF provider 获取时钟；Wi‑Fi 和蓝牙实机启动正常。
@@ -30,7 +30,6 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 ## 已知未完成项（内核/硬件）
 
 - **其余内核配置**：`CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS` 仍未启用；这些不是当前 Loom 开发 cell 的必要项，后续按需再开。
-- **麦克风/录音**：`cannon_snd` 的 `Capture_1` PCM 默认启用（`capture=0` 可关闭）；实测内置麦接在 **AIN3**。驱动自动配置 AIN3、ADC/PGA、MTKAIF，并把右路 ADC 同时路由到 UL1_CH1/CH2；无需手动 amixer，默认启动即可采集，双声道两路均有信号（peak≈31476）。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
 - **Wi‑Fi/连接性**：2.4G 连接正常（约 -62 dBm）；5G `Redmi_391B_5G` 已能连接，约 -77～-78 dBm、tx 433 Mbit/s、10 次 ping 无丢包但延迟抖动较大，长期稳定性仍待观察。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
