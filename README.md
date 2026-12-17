@@ -39,7 +39,6 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **电池/充电**：`cannon_charge` 默认 `guard=1`；`thermal_guard` 默认开启（`thermal_guard=0` 关闭），注册 `cannon-batt-charge` 温区和 `cannon-chg-inhibit` cooling，并占用热抑制状态；实机已确认温区和 cooling 注册，但未做高温触发验证。充电和电池热策略仍为实验实现。
 - **系统休眠**：DTS 已移除未支持的 MCU/system idle 与 `S2IDLE` 声明；当前只保留 CPU/cluster idle，完整 suspend/s2idle 仍未验证。
 - **GPU/热**：950 MHz 只做了约 2 分钟压力测试，未验证数小时高温/游戏场景；真实 `HW_ISSUE_TTRX_3076` fault 下的 reset 恢复未做真实故障验证。
-- **存储**：`/dev/sdc59` (userdata) 启动时有 ext4 `bad block bitmap checksum` 警告，当前读写正常，尚未执行文件系统检查/修复。
 - **音频外设**：3.5mm 耳机硬件路径尚未单独实测。
 - **ACCDET/耳机检测**：原生 3.5mm 插拔检测和 ACCDET 配置尚未启用/验证；按当前计划暂不处理。
 
