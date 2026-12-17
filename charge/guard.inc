@@ -11,7 +11,7 @@ module_param(samples, int, 0444);
 static bool owned, holding, fault;
 static int paused_by_guard;
 module_param(paused_by_guard, int, 0444);
-static u64 check_at, low_since, last_tick, active_seconds;
+static u64 check_at, low_since, last_tick, active_seconds, last_low_sample;
 static struct power_supply *bat, *usb, *charger;
 static struct device *parent;
 static DEFINE_MUTEX(state_lock);
@@ -87,29 +87,46 @@ static int percent(int mv)
 	}
 	return 0;
 }
+static bool same_path(const struct chip_state *st)
+{
+	return get_reg(0) == 0x53 && get_reg(0x11) == st->path &&
+	       get_reg(0x12) == st->ctrl && get_reg(0xe0) == st->pwr;
+}
+
 static int change_enable(struct chip_state *st, bool on)
 {
 	int target = (st->ctrl & ~1) | on;
+	int expected_ichg = st->ichg;
 	int ret;
-	if ((st->ctrl & 0xa0) || (st->path & 0x0d) || get_reg(0) != 0x53 ||
-	    get_reg(0x12) != st->ctrl)
+	if ((st->ctrl & 0xa0) || (st->path & 0x0d) || !same_path(st))
 		return -EPERM;
 	if (!on && (st->ichg >> 2) > 4) {
 		/* Vendor VSYS overshoot workaround. Never raise the boot current. */
 		int reduced = (st->ichg & 3) | 0x10;
-		if (get_reg(0x17) != st->ichg || transfer(0x17, reduced) ||
+		if (get_reg(0x17) != st->ichg || !same_path(st) ||
+		    transfer(0x17, reduced) ||
 		    get_reg(0x17) != reduced)
 			return -EIO;
 		msleep(((st->ichg >> 2) - 4) * 4);
-		if (get_reg(0x12) != st->ctrl)
-			return -EIO;
+		expected_ichg = reduced;
 	}
+	/* state_lock cannot prevent autonomous charger changes. */
+	if (get_reg(0x17) != expected_ichg || !same_path(st))
+		return -EPERM;
 	ret = transfer(0x12, target);
 	if (ret || get_reg(0x12) != target || get_reg(0x11) != st->path)
 		return -EIO;
 	pr_info("cannon-chg: CHG_EN=%d verified power path unchanged\n", on);
 	return 0;
 }
+static bool low_samples_qualified(u64 now)
+{
+	if (!low_since || now - last_low_sample > 20)
+		low_since = now;
+	last_low_sample = now;
+	return now - low_since >= 60;
+}
+
 static int decide(struct chip_state *s1, u64 now)
 {
 	int uv = 0, temp = 0, in = 0, ua = 0, ret;
@@ -175,12 +192,12 @@ static int decide(struct chip_state *s1, u64 now)
 		low_since = 0;
 		return 0;
 	}
-	if (!low_since)
-		low_since = now;
-	if (holding && now - low_since < 60)
-		return 0;
 	if (temp < 120 || temp >= 410 || uv >= 4150000 || (s1->ichg >> 2) > 4 ||
-	    (s1->ctrl & 0x1e) != 0x1a || (s1->stat >> 6) == 1)
+	    (s1->ctrl & 0x1e) != 0x1a || (s1->stat >> 6) == 1) {
+		low_since = 0;
+		return 0;
+	}
+	if (holding && !low_samples_qualified(ktime_get_seconds()))
 		return 0;
 	ret = change_enable(s1, true);
 	if (!ret) {
@@ -225,6 +242,7 @@ static void monitor(struct work_struct *work)
 		enabled = online = -1;
 		status = POWER_SUPPLY_STATUS_UNKNOWN;
 		fault = true;
+		low_since = 0;
 	}
 	if (ret != error)
 		pr_warn("cannon-chg: guard result=%d\n", ret);
@@ -233,7 +251,7 @@ static void monitor(struct work_struct *work)
 	mutex_unlock(&state_lock);
 	if (previous != status || oldonline != online)
 		power_supply_changed(charger);
-	schedule_delayed_work(&tick, 10 * HZ);
+	queue_delayed_work(system_freezable_wq, &tick, 10 * HZ);
 }
 static void stop_guard(void)
 {
@@ -259,6 +277,6 @@ static int start_guard(void)
 	charger = power_supply_register(parent, &desc, NULL);
 	if (IS_ERR(charger))
 		return PTR_ERR(charger);
-	schedule_delayed_work(&tick, HZ);
+	queue_delayed_work(system_freezable_wq, &tick, HZ);
 	return 0;
 }
