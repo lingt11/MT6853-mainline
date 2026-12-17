@@ -36,7 +36,6 @@ static bool debug;
 module_param(debug, bool, 0644);
 
 static struct key_mon keys[3];
-static bool pmic_ok;
 static bool sleeping;
 static unsigned int wake_after = 15;
 module_param(wake_after, uint, 0600);
@@ -50,6 +49,13 @@ static void wake_timeout(struct work_struct *w)
 }
 static DECLARE_DELAYED_WORK(wake_timer, wake_timeout);
 
+static void keypad_restore(void)
+{
+	if (!(readl(kp + KP_EN) & 1))
+		writel(1, kp + KP_EN);
+	writew(0x400, kp + KP_DEBOUNCE);
+}
+
 static int key_pm(struct notifier_block *nb, unsigned long event, void *unused)
 {
 	unsigned int seconds = READ_ONCE(wake_after);
@@ -57,6 +63,9 @@ static int key_pm(struct notifier_block *nb, unsigned long event, void *unused)
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+		/* Polling and delayed work are not wake sources for suspend-to-RAM. */
+		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+			return notifier_from_errno(-EOPNOTSUPP);
 		v = pmic_read16(0x2a);
 		if (v < 0 || !(v & BIT(1)))
 			return NOTIFY_BAD;
@@ -65,6 +74,8 @@ static int key_pm(struct notifier_block *nb, unsigned long event, void *unused)
 			schedule_delayed_work(&wake_timer, min(seconds, 86400U) * HZ);
 		break;
 	case PM_POST_SUSPEND:
+		if (READ_ONCE(sleeping))
+			keypad_restore();
 		WRITE_ONCE(sleeping, false);
 		cancel_delayed_work_sync(&wake_timer);
 		break;
@@ -113,19 +124,17 @@ static void key_poll_work(struct work_struct *w)
 	u16 mem1 = suspended ? 0x3 : readw(kp + KP_MEM1);
 	bool volup = !(mem1 & BIT(0));
 	bool voldn = !(mem1 & BIT(1));
-	bool pwr = false;
 	int v;
 
-	if (pmic_ok) {
-		v = pmic_read16(0x2a);
-		if (v >= 0)
-			pwr = !((v >> 1) & 1);
-	}
+	v = pmic_read16(0x2a);
 	if (!suspended) {
 		key_mon_update(&keys[0], volup);
 		key_mon_update(&keys[1], voldn);
 	}
-	key_mon_update(&keys[2], pwr);
+	if (v >= 0)
+		key_mon_update(&keys[2], !(v & BIT(1)));
+	else
+		keys[2].count = 0; /* Failed reads break the debounce sequence. */
 	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(suspended ? 30 : 10));
 }
 
@@ -151,11 +160,7 @@ static int __init cannon_keys_init(void)
 		iounmap(kp);
 		return -EPROBE_DEFER;
 	}
-	pmic_ok = true;
-
-	if (!(readl(kp + KP_EN) & 1))
-		writel(1, kp + KP_EN);
-	writew(0x400, kp + KP_DEBOUNCE);
+	keypad_restore();
 
 	keys_input = input_allocate_device();
 	if (!keys_input) {
