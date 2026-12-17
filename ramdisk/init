@@ -78,6 +78,15 @@ if [ -d /sys/class/devfreq/13000000.gpu ]; then
  load24 cannon_gpu_temp /v24
 fi
 load24 cannon_bl /v24
+if [ -r /home/archroot/etc/os-release ] && grep -Eq '^ID=(arch|archarm)' /home/archroot/etc/os-release 2>/dev/null && [ -x /home/archroot/usr/local/sbin/cannon-boot ]; then
+ say 'booting Arch rootfs from /home/archroot'
+ mkdir -p /arch /arch/home /arch/cannon13
+ mount --bind /home/archroot /arch || fail arch-root
+ mount --bind /home /arch/home || fail arch-home
+ cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
+ for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
+ exec switch_root /arch /usr/local/sbin/cannon-boot
+fi
 ubuntu_ok=0
 if [ -f /home/ubuntu.use-image ]; then
  if losetup /dev/loop0 /home/ubuntu-root.img 2>/dev/null && mount -t ext4 -o rw /dev/loop0 /newroot; then
@@ -94,10 +103,10 @@ if [ -f /home/ubuntu.use-image ]; then
  fi
 else
  if mount -t ext4 -o rw "$rootdev" /newroot; then
-  if [ -x /newroot/bin/bash ] && [ -x /newroot/usr/local/sbin/cannon-boot ] && grep -q '^ID=ubuntu' /newroot/etc/os-release 2>/dev/null; then
+  if [ -x /newroot/bin/bash ] && [ -x /newroot/usr/local/sbin/cannon-boot ] && grep -Eq '^ID=(ubuntu|arch|archarm)' /newroot/etc/os-release 2>/dev/null; then
    ubuntu_ok=1
   else
-   say 'root filesystem is not Ubuntu, unmounting'
+   say 'root filesystem is not Ubuntu or Arch, unmounting'
    umount /newroot
   fi
  else
@@ -122,7 +131,7 @@ if [ "$ubuntu_ok" = 1 ]; then
    chroot /newroot /usr/bin/python3 /cannon13/mac config || say "MAC config fallback"
   fi
  fi
- say "switch_root to Ubuntu"
+ say "switch_root to rootfs"
  exec switch_root /newroot /usr/local/sbin/cannon-boot
 fi
 # 回退：沿用 v20 的 Alpine overlay 启动
