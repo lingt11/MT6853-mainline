@@ -331,8 +331,8 @@
  
  	ufs_mtk_init_clocks(hba);
 +	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
-+		hba->caps &= ~(UFSHCD_CAP_RPM_AUTOSUSPEND | UFSHCD_CAP_CLK_GATING |
-+			       UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_CRYPTO | UFSHCD_CAP_WB_EN);
++		hba->caps &= ~(UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_CRYPTO |
++			       UFSHCD_CAP_WB_EN);
 +		host->ref_clk_enabled = true;
 +	}
  
