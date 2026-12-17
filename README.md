@@ -23,6 +23,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **UFS**：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 软件复位，DTS 补 UFS 时钟和固定供电建模；复位寄存器改为 W1S/W1C 按位写，新增 `prepare_hce` 在 HCE/DME 前准备，识别 pre-1.8 UniPro 并在 <=G3 请求时跳过不支持的 `PA_NO_ADAPT`；实机热重启后 root/home 正常挂载，启动日志未再出现 `dme-set: attr-id 0x15d4`。
 - **GPU/热**：Panfrost MFG 强制复位、完整 390–950 MHz OPP、`HW_ISSUE_TTRX_3076` reset 处理；GPU 温区绑定 devfreq cooling（75/85/95°C 限制 700/515/390 MHz）。
 - **电池/RTC**：`cannon_gauge` 只读电量/电流；MT6359P RTC 经 PMIC 共享访问。
+- **CPU idle**：DTS 移除无固件交接证据的 `MCUSYSOFF`/`S2IDLE` 声明；实机只暴露 `WFI`、`cpuoff_l`、`clusteroff_l`，保留正常 CPU/cluster idle。
 
 ## 已知未完成项（内核/硬件）
 
@@ -34,7 +35,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；connsys/Wi‑Fi 使用 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动和 connectivity DTS 主线化未完成。
 - **显示**：启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay）。
 - **电池/充电**：电池温区只有温度上报，没有 trip/cooling；充电和电池热策略仍为实验实现。
-- **系统休眠**：suspend/s2idle 在显示/GPU/UFS 改动后未验证。
+- **系统休眠**：DTS 已移除未支持的 MCU/system idle 与 `S2IDLE` 声明；当前只保留 CPU/cluster idle，完整 suspend/s2idle 仍未验证。
 - **GPU/热**：950 MHz 只做了约 2 分钟压力测试，未验证数小时高温/游戏场景；真实 `HW_ISSUE_TTRX_3076` fault 下的 reset 恢复未做真实故障验证。
 - **存储**：`/dev/sdc59` (userdata) 启动时有 ext4 `bad block bitmap checksum` 警告，当前读写正常，尚未执行文件系统检查/修复。
 - **音频外设**：3.5mm 耳机硬件路径尚未单独实测。

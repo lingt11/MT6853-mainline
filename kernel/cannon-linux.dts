@@ -132,31 +132,18 @@
     exit-latency-us = <250>;
     min-residency-us = <1900>;
    };
-   MCUSYSOFF: mcusysoff {
-    compatible = "mediatek,idle-state", "arm,idle-state";
-    arm,psci-suspend-param = <0x1010002>;
-    local-timer-stop;
-    entry-latency-us = <300>;
-    exit-latency-us = <1200>;
-    min-residency-us = <2600>;
-   };
-   S2IDLE: s2idle {
-    compatible = "mediatek,idle-state", "arm,idle-state";
-    arm,psci-suspend-param = <0x1010100>;
-    local-timer-stop;
-    entry-latency-us = <500>;
-    exit-latency-us = <1400>;
-    min-residency-us = <0xffffffff>;
-   };
+   /* MCU/system idle requires the vendor firmware and IRQ-routing
+    * handoff. Keep the already supported CPU and cluster idle states.
+    */
   };
-  cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x0>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@100 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x100>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@200 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x200>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@300 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x300>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@400 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x400>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@500 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x500>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@600 { device_type = "cpu"; compatible = "arm,cortex-a76"; reg = <0x600>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_B>, <&CLUSTEROFF_B>, <&MCUSYSOFF>, <&S2IDLE>; };
-  cpu@700 { device_type = "cpu"; compatible = "arm,cortex-a76"; reg = <0x700>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_B>, <&CLUSTEROFF_B>, <&MCUSYSOFF>, <&S2IDLE>; };
+  cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x0>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>; };
+  cpu@100 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x100>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>; };
+  cpu@200 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x200>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>; };
+  cpu@300 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x300>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>; };
+  cpu@400 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x400>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>; };
+  cpu@500 { device_type = "cpu"; compatible = "arm,cortex-a55"; reg = <0x500>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_L>, <&CLUSTEROFF_L>; };
+  cpu@600 { device_type = "cpu"; compatible = "arm,cortex-a76"; reg = <0x600>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_B>, <&CLUSTEROFF_B>; };
+  cpu@700 { device_type = "cpu"; compatible = "arm,cortex-a76"; reg = <0x700>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_B>, <&CLUSTEROFF_B>; };
  };
  gic: interrupt-controller@c000000 {
   compatible = "arm,gic-v3";
