@@ -19,7 +19,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **蓝牙内核**：BlueZ HCI 和 MT6359 蓝牙音频路径；STP TX 组帧、有限重试、关闭/清理和 HCI down/up 已实机验证；A2DP Sink 用户态部分不在本仓库。
 - **Loom 内核 ABI**：启用 Rust Binder（`CONFIG_RUST=y`、`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`CONFIG_ANDROID_BINDER_DEVICES`、`CONFIG_GENDWARFKSYMS=y`、`CONFIG_DEBUG_INFO_DWARF5=y`）；实机启动正常，`mount -t binder binder` 后 binderfs 中 `binder`、`hwbinder`、`vndbinder` 节点均存在。用户态 Android/Droidloom runtime 不在本仓库。
 - **Wi‑Fi/EMI/时钟**：Gen4m 驱动、重传去重补丁；ramdisk 保留 `wifi-start` 的 NVRAM 上传路径（测试机当前由 rootfs 在 NetworkManager 前完成硬件/MAC 初始化）。EMI 区间校验改为核对 bounds/APC；BTIF/CCIF 从 MT8192 infra CCF provider 获取时钟；Wi‑Fi 和蓝牙实机启动正常。
-- **USB**：`mtu3` 使用 CCF 时钟；`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`；默认 ACM+UAC2 路径已实机验证，可选 `cannon.usb_rndis=1` 增加 ACM+RNDIS 并保留 ACM 回退。
+- **USB**：`mtu3` 使用 CCF 时钟；`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`；默认 ACM+UAC2 路径已实机验证；通过 DTB bootargs 传 `cannon.usb_rndis=1` 时，ACM+RNDIS 绑定成功，主机 `rndis_host` 创建网卡、手机出现 `usb0`，仍保留 ACM 回退。
 - **UFS**：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 软件复位，DTS 补 UFS 时钟和固定供电建模；复位寄存器改为 W1S/W1C 按位写，新增 `prepare_hce` 在 HCE/DME 前准备，识别 pre-1.8 UniPro 并在 <=G3 请求时跳过不支持的 `PA_NO_ADAPT`；实机热重启后 root/home 正常挂载，启动日志未再出现 `dme-set: attr-id 0x15d4`。
 - **GPU/热**：Panfrost MFG 强制复位、完整 390–950 MHz OPP、`HW_ISSUE_TTRX_3076` reset 处理；GPU 温区绑定 devfreq cooling（75/85/95°C 限制 700/515/390 MHz）；增加 cooling 索引和 `freq_table` 保护，模块加载正常。
 - **电池/RTC/充电**：`cannon_gauge` 只读电量/电流；MT6359P RTC 经 PMIC 共享访问；`cannon_charge` guard 在修改前后复核电源路径与采样，默认启用；可选 `thermal_guard=1` 注册 `cannon-batt-charge`/`cannon-chg-inhibit`，已验证温区注册。
@@ -33,7 +33,6 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **麦克风/录音**：新增可选 `cannon_snd.capture=1` UL1/Capture_1 PCM，默认关闭；实测内置麦接在 **AIN3（右声道）**。`capture=1` 时驱动自动配置 AIN3、ADC/PGA、MTKAIF 和 UL1_CH1/CH2 路由；无需手动 amixer，2 秒采集右声道有信号（peak≈32360），左声道为 0。默认启动仍只有播放 PCM。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
-- **USB RNDIS**：默认 ACM+UAC2 已通过实机验证；可选 `cannon.usb_rndis=1` 的 RNDIS+ACM 路径尚未完成主机端互操作验证（当前 bootloader 不采用 boot image header 的 cmdline）。
 - **Wi‑Fi/连接性**：2.4G 连接正常；5G 频段校准后信号仍偏弱（约 -83 dBm），稳定性未解决。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
 - **UFS**：标准 runtime PM/clk gating/MPHY/crypto/FDE/WB/MCQ 未补全；热重启已通过，长时间和更多重启压力场景仍待观察。
 - **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；BTIF/CCIF 已改为从 MT8192 infra 时钟 provider 获取并注册 lookup，但其余 connsys/Wi‑Fi 仍有 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动和 connectivity DTS 主线化未完成。
