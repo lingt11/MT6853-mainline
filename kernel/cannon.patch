@@ -7449,37 +7449,346 @@
  #include <linux/of.h>
  #include <linux/of_platform.h>
  #include <linux/phy/phy.h>
-@@ -34,6 +35,17 @@
+@@ -153,6 +154,7 @@
+ #define DSI_VM_CMD_DATA10		0x180
+ #define DSI_VM_CMD_DATA20		0x1a0
+ #define DSI_VM_CMD_DATA30		0x1b0
++#define DSI_VM_CMD_FIFO_SIZE		64
  
- #define DSI_START		0x00
+ /* DSI_SHADOW_DEBUG */
+ #define FORCE_COMMIT			BIT(0)
+@@ -859,11 +861,29 @@
+ 	drm_display_mode_to_videomode(adjusted, &dsi->vm);
+ }
  
 +extern int cannon_lm36273_backlight_set(int on);
 +
-+static void cannon_backlight_set(int on)
++static void mtk_dsi_cannon_backlight_set(struct mtk_dsi *dsi, bool on)
 +{
-+	int (*fn)(int) = symbol_get(cannon_lm36273_backlight_set);
++	int (*set)(int on);
 +
-+	if (fn) {
-+		fn(on);
++	if (!of_machine_is_compatible("xiaomi,cannon") ||
++	    !of_device_is_compatible(dsi->host.dev->of_node, "mediatek,mt6853-dsi"))
++		return;
++
++	set = symbol_get(cannon_lm36273_backlight_set);
++	if (set) {
++		set(on);
 +		symbol_put(cannon_lm36273_backlight_set);
 +	}
 +}
- 
- #define DSI_INTEN		0x08
- 
-@@ -865,6 +877,7 @@
++
+ static void mtk_dsi_bridge_atomic_disable(struct drm_bridge *bridge,
+ 					  struct drm_atomic_commit *state)
  {
  	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
  
-+	cannon_backlight_set(0);
++	mtk_dsi_cannon_backlight_set(dsi, false);
  	mtk_output_dsi_disable(dsi);
  }
  
-@@ -877,6 +890,7 @@
+@@ -876,6 +895,7 @@
  		return;
  
  	mtk_output_dsi_enable(dsi);
-+	cannon_backlight_set(1);
++	mtk_dsi_cannon_backlight_set(dsi, true);
  }
  
  static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+@@ -1174,6 +1194,8 @@
+ 
+ 	if (!tx_buf || !msg->tx_len)
+ 		return -EINVAL;
++	if (msg->tx_len > DSI_VM_CMD_FIFO_SIZE)
++		return -EMSGSIZE;
+ 
+ 	if (msg->tx_len > 2) {
+ 		for (i = 0; i < msg->tx_len; i += 4) {
+@@ -1181,7 +1203,7 @@
+ 			int j, n = min_t(int, 4, msg->tx_len - i);
+ 
+ 			for (j = 0; j < n; j++)
+-				v |= tx_buf[i + j] << (j * 8);
++				v |= (u32)tx_buf[i + j] << (j * 8);
+ 
+ 			switch (i / 16) {
+ 			case 0: addr = DSI_VM_CMD_DATA0 + (i % 16); break;
+@@ -1195,7 +1217,7 @@
+ 		con = (msg->tx_len << 16) | (msg->type << 8) |
+ 		      VM_LONG_PACKET | VM_CMD_EN | TS_VFP_EN;
+ 	} else if (msg->tx_len == 2) {
+-		con = (tx_buf[1] << 24) | (tx_buf[0] << 16) |
++		con = ((u32)tx_buf[1] << 24) | ((u32)tx_buf[0] << 16) |
+ 		      (msg->type << 8) | VM_CMD_EN | TS_VFP_EN;
+ 	} else {
+ 		con = (tx_buf[0] << 16) | (msg->type << 8) |
+--- a/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
++++ b/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
+@@ -7,20 +7,15 @@
+  * the Xiaomi Redmi Note 9 5G (cannon), based on the vendor 4.14 driver
+  * panel_j22_43_03_0b_vdo.c.
+  *
+- * Bring-up state: this driver assumes the bootloader (LK) has already
+- * powered and initialized the panel and only describes the video timing and
+- * DSI link parameters. The reset GPIO (pio 86), panel bias GPIOs (pio
+- * 137/138, LM36273) and the bias regulators are intentionally not requested
+- * yet, because mainline has no MT6853 pinctrl or bias/regulator support.
+- * The full reset, bias and DCS initialization sequence can be added once
+- * those dependencies exist.
++ * The normal panel lifecycle handles reset, panel bias and DCS init.
++ * Do not poll DCS status in video mode: this MTK host stops video for reads,
++ * and panel recovery must not race a DRM modeset or power transition.
+  */
+ 
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/of.h>
+ #include <linux/gpio/consumer.h>
+-#include <linux/workqueue.h>
+ 
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_modes.h>
+@@ -37,12 +32,7 @@
+ 	struct gpio_desc *reset_gpio;
+ 	bool prepared;
+ 	bool enabled;
+-	bool esd_enabled;
+-	bool esd_logged;
+-	struct delayed_work esd_work;
+-};
+-
+-static void j22_43_03_0b_esd_work(struct work_struct *work);
++};
+ 
+ static inline struct j22_43_03_0b *
+ to_j22_43_03_0b(struct drm_panel *panel)
+@@ -173,8 +163,6 @@
+ 		return ret;
+ 
+ 	ctx->enabled = true;
+-	/* ESD polling disabled by user request: it stops video every 5s. */
+-	ctx->esd_enabled = false;
+ 	return 0;
+ }
+ 
+@@ -213,41 +201,10 @@
+ 	ctx->prepared = false;
+ }
+ 
+-static void j22_43_03_0b_esd_work(struct work_struct *work)
+-{
+-	struct j22_43_03_0b *ctx = container_of(work, struct j22_43_03_0b,
+-						esd_work.work);
+-	u8 val = 0;
+-	ssize_t ret;
+-
+-	if (!ctx->esd_enabled || !ctx->enabled)
+-		return;
+-
+-	ret = mipi_dsi_dcs_read(ctx->dsi, 0x0a, &val, 1);
+-	if (ret == 1 && val == 0x9c) {
+-		if (!ctx->esd_logged) {
+-			dev_info(&ctx->dsi->dev, "ESD check OK (0x0a=0x%02x)\n", val);
+-			ctx->esd_logged = true;
+-		}
+-	} else {
+-		dev_warn(&ctx->dsi->dev,
+-			 "ESD check failed (ret=%zd val=0x%02x), recovering panel\n",
+-			 ret, val);
+-		j22_43_03_0b_power_off(ctx);
+-		if (!j22_43_03_0b_prepare(&ctx->panel))
+-			j22_43_03_0b_enable(&ctx->panel);
+-	}
+-
+-	if (ctx->esd_enabled)
+-		schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(5000));
+-}
+-
+ static int j22_43_03_0b_unprepare(struct drm_panel *panel)
+ {
+ 	struct j22_43_03_0b *ctx = to_j22_43_03_0b(panel);
+ 
+-	ctx->esd_enabled = false;
+-	cancel_delayed_work_sync(&ctx->esd_work);
+ 	j22_43_03_0b_power_off(ctx);
+ 	return 0;
+ }
+@@ -280,8 +237,6 @@
+ 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
+ 				     "failed to get reset GPIO\n");
+ 
+-	INIT_DELAYED_WORK(&ctx->esd_work, j22_43_03_0b_esd_work);
+-
+ 	/* Initialize the panel from scratch on the first modeset. */
+ 
+ 	dsi->lanes = 4;
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -8,7 +8,6 @@
+ #include <linux/component.h>
+ #include <linux/iopoll.h>
+ #include <linux/irq.h>
+-#include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/phy/phy.h>
+@@ -861,29 +860,11 @@
+ 	drm_display_mode_to_videomode(adjusted, &dsi->vm);
+ }
+ 
+-extern int cannon_lm36273_backlight_set(int on);
+-
+-static void mtk_dsi_cannon_backlight_set(struct mtk_dsi *dsi, bool on)
+-{
+-	int (*set)(int on);
+-
+-	if (!of_machine_is_compatible("xiaomi,cannon") ||
+-	    !of_device_is_compatible(dsi->host.dev->of_node, "mediatek,mt6853-dsi"))
+-		return;
+-
+-	set = symbol_get(cannon_lm36273_backlight_set);
+-	if (set) {
+-		set(on);
+-		symbol_put(cannon_lm36273_backlight_set);
+-	}
+-}
+-
+ static void mtk_dsi_bridge_atomic_disable(struct drm_bridge *bridge,
+ 					  struct drm_atomic_commit *state)
+ {
+ 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+ 
+-	mtk_dsi_cannon_backlight_set(dsi, false);
+ 	mtk_output_dsi_disable(dsi);
+ }
+ 
+@@ -896,7 +877,6 @@
+ 		return;
+ 
+ 	mtk_output_dsi_enable(dsi);
+-	mtk_dsi_cannon_backlight_set(dsi, true);
+ }
+ 
+ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+--- a/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
++++ b/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
+@@ -25,13 +25,14 @@
+ /* Optional helpers exported by the cannon_bl LM36273 module. */
+ extern int cannon_lm36273_bias_enable(int enable, int delay_ms);
+ extern int cannon_lm36273_bias_conf(void);
++extern int cannon_lm36273_backlight_set(int on);
+ 
+ struct j22_43_03_0b {
+ 	struct drm_panel panel;
+ 	struct mipi_dsi_device *dsi;
+ 	struct gpio_desc *reset_gpio;
+ 	bool prepared;
+-	bool enabled;
++	bool enabled; /* DCS DISPLAY_ON completed, independent of DPMS. */
+ };
+ 
+ static inline struct j22_43_03_0b *
+@@ -62,6 +63,24 @@
+ 						    &j22_43_03_0b_mode);
+ }
+ 
++static int j22_43_03_0b_backlight_set(struct j22_43_03_0b *ctx, bool on)
++{
++	int (*set)(int on);
++	int ret;
++
++	set = symbol_get(cannon_lm36273_backlight_set);
++	if (!set)
++		return 0;
++
++	ret = set(on);
++	symbol_put(cannon_lm36273_backlight_set);
++	if (ret)
++		dev_warn_ratelimited(&ctx->dsi->dev,
++				     "failed to switch panel backlight %s: %d\n",
++				     on ? "on" : "off", ret);
++	return ret;
++}
++
+ static int j22_43_03_0b_prepare(struct drm_panel *panel)
+ {
+ 	struct j22_43_03_0b *ctx = to_j22_43_03_0b(panel);
+@@ -70,6 +89,9 @@
+ 
+ 	if (ctx->prepared)
+ 		return 0;
++
++	/* Keep the bootloader's backlight from exposing panel reset/init. */
++	j22_43_03_0b_backlight_set(ctx, false);
+ 
+ 	/* Enable panel bias through LM36273 when the helper module is loaded. */
+ 	bias_conf = symbol_get(cannon_lm36273_bias_conf);
+@@ -137,7 +159,7 @@
+ 	int ret;
+ 
+ 	if (ctx->enabled)
+-		return 0;
++		goto enable_backlight;
+ 
+ 	ret = j22_43_03_0b_dcs_write(ctx, ff10, sizeof(ff10));
+ 	if (ret)
+@@ -163,11 +185,20 @@
+ 		return ret;
+ 
+ 	ctx->enabled = true;
+-	return 0;
++
++enable_backlight:
++	/* The panel, not the upstream DSI bridge, controls when to illuminate. */
++	ret = j22_43_03_0b_backlight_set(ctx, true);
++	if (ret)
++		j22_43_03_0b_backlight_set(ctx, false);
++	return ret;
+ }
+ 
+ static int j22_43_03_0b_disable(struct drm_panel *panel)
+ {
++	struct j22_43_03_0b *ctx = to_j22_43_03_0b(panel);
++
++	j22_43_03_0b_backlight_set(ctx, false);
+ 	return 0;
+ }
+ 
+@@ -182,6 +213,8 @@
+ 	if (!ctx->prepared)
+ 		return;
+ 
++	/* Also cover a failed enable or an unprepare without a prior disable. */
++	j22_43_03_0b_backlight_set(ctx, false);
+ 	if (ctx->enabled) {
+ 		j22_43_03_0b_dcs_write(ctx, display_off, sizeof(display_off));
+ 		j22_43_03_0b_dcs_write(ctx, sleep_in, sizeof(sleep_in));
+--- a/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
++++ b/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
+@@ -86,12 +86,15 @@
+ 	struct j22_43_03_0b *ctx = to_j22_43_03_0b(panel);
+ 	int (*bias_conf)(void);
+ 	int (*bias_enable)(int, int);
++	int ret;
+ 
+ 	if (ctx->prepared)
+ 		return 0;
+ 
+-	/* Keep the bootloader's backlight from exposing panel reset/init. */
+-	j22_43_03_0b_backlight_set(ctx, false);
++	/* Do not begin reset while a controllable backlight cannot be blanked. */
++	ret = j22_43_03_0b_backlight_set(ctx, false);
++	if (ret)
++		return ret;
+ 
+ 	/* Enable panel bias through LM36273 when the helper module is loaded. */
+ 	bias_conf = symbol_get(cannon_lm36273_bias_conf);
+@@ -158,6 +161,8 @@
+ 	static const u8 display_on[] = { 0x29 };
+ 	int ret;
+ 
++	if (!ctx->prepared)
++		return -EPIPE;
+ 	if (ctx->enabled)
+ 		goto enable_backlight;
+ 
