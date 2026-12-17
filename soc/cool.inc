@@ -71,7 +71,7 @@ static int register_limit(int idx)
 	int i, err;
 
 	l->policy = cpufreq_cpu_get(l->cpu);
-	if (!l->policy)
+	if (!l->policy || !l->policy->freq_table)
 		return -ENODEV;
 	for (i = 1; i < ARRAY_SIZE(l->cap); i++) {
 		bool found = false;

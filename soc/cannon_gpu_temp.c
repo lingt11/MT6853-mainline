@@ -111,9 +111,15 @@ static const int cool_states[] = { 20, 30, 36 };
 static bool match_cluster(struct thermal_zone_device *tz, const struct thermal_trip *t,
 			  struct thermal_cooling_device *c, struct cooling_spec *spec)
 {
+	unsigned long max_state;
 	int i;
 
 	if (strcmp(c->type, "devfreq-13000000.gpu"))
+		return false;
+	/* These indices are only valid for the full Cannon OPP table. */
+	if (!c->ops->get_max_state ||
+	    c->ops->get_max_state(c, &max_state) ||
+	    max_state != cool_states[ARRAY_SIZE(cool_states) - 1])
 		return false;
 	for (i = 0; i < ARRAY_SIZE(trips); i++)
 		if (t->temperature == trips[i].temperature) {
