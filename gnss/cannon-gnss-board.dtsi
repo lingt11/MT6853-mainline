@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Optional Xiaomi cannon board wiring, from xiaomi-mt6853-common.dtsi
+ * at vendor commit 575094594b96. Include only in a separate GNSS lab
+ * tree using this baseline's native pinctrl provider. Do not activate
+ * I2C controllers or change the base CONSYS status.
+ */
+#include <dt-bindings/pinctrl/mt6853-pinfunc.h>
+
+&pio {
+
+	cannon_gps_lna_default: gnss-lna-default {
+	};
+
+	cannon_gps_lna_init: gnss-lna-init {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO87__FUNC_GPIO87>;
+			output-low;
+		};
+	};
+
+	cannon_gps_lna_active: gnss-lna-active {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO87__FUNC_GPS_L1_ELNA_EN>;
+		};
+	};
+
+	cannon_gps_lna_off: gnss-lna-off {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO87__FUNC_GPIO87>;
+			output-low;
+		};
+	};
+};
+
+&consys {
+	pinctrl-names = "default", "gps_lna_state_init", "gps_lna_state_oh",
+			"gps_lna_state_ol";
+	pinctrl-0 = <&cannon_gps_lna_default>;
+	pinctrl-1 = <&cannon_gps_lna_init>;
+	pinctrl-2 = <&cannon_gps_lna_active>;
+	pinctrl-3 = <&cannon_gps_lna_off>;
+};
