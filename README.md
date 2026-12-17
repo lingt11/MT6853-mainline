@@ -18,6 +18,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **音频内核**：MT8192 AFE 时钟/电源域、MT6359 codec、MT6359 audio MFD / machine card、AW87519 扬声器 LINKOUT 路径和 MTKAIF 校准；内置麦克风（AIN3）默认启用 `Capture_1`，自动路由且双声道均可采集。
 - **蓝牙内核**：BlueZ HCI 和 MT6359 蓝牙音频路径；STP TX 组帧、有限重试、关闭/清理和 HCI down/up 已实机验证；A2DP Sink 用户态部分不在本仓库。
 - **Loom 内核 ABI**：启用 Rust Binder（`CONFIG_RUST=y`、`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`CONFIG_ANDROID_BINDER_DEVICES`、`CONFIG_GENDWARFKSYMS=y`、`CONFIG_DEBUG_INFO_DWARF5=y`）；实机启动正常，`mount -t binder binder` 后 binderfs 中 `binder`、`hwbinder`、`vndbinder` 节点均存在。用户态 Android/Droidloom runtime 不在本仓库。
+- **内核配置**：已启用 `USER_NS`、`USERFAULTFD`、`FUSE_FS`、`DMABUF_HEAPS`（system/CMA）、`UDMABUF`；保留 Rust Binder、FDE 和 UFS inline crypto 配置。
 - **Wi‑Fi/EMI/时钟**：Gen4m 驱动、重传去重补丁；ramdisk 保留 `wifi-start` 的 NVRAM 上传路径（测试机当前由 rootfs 在 NetworkManager 前完成硬件/MAC 初始化）。EMI 区间校验改为核对 bounds/APC；BTIF/CCIF 从 MT8192 infra CCF provider 获取时钟；Wi‑Fi 和蓝牙实机启动正常。
 - **USB**：`mtu3` 使用 CCF 时钟；`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`；默认 ACM+UAC2 路径已实机验证；通过 DTB bootargs 传 `cannon.usb_rndis=1` 时，ACM+RNDIS 绑定成功，主机 `rndis_host` 创建网卡、手机出现 `usb0`，仍保留 ACM 回退。
 - **UFS**：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 软件复位，DTS 补 UFS 时钟和固定供电建模；复位寄存器改为 W1S/W1C 按位写，新增 `prepare_hce` 在 HCE/DME 前准备，识别 pre-1.8 UniPro 并在 <=G3 请求时跳过不支持的 `PA_NO_ADAPT`；实机热重启后 root/home 正常挂载，启动日志未再出现 `dme-set: attr-id 0x15d4`。
@@ -29,7 +30,6 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
 ## 已知未完成项（内核/硬件）
 
-- **其余内核配置**：`CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS` 仍未启用；这些不是当前 Loom 开发 cell 的必要项，后续按需再开。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
 - **Wi‑Fi/连接性**：2.4G 连接正常（约 -62 dBm）；5G `Redmi_391B_5G` 已能连接，约 -77～-78 dBm、tx 433 Mbit/s、10 次 ping 无丢包但延迟抖动较大，长期稳定性仍待观察。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
