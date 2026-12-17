@@ -204,10 +204,15 @@
   compatible = "mediatek,mt6853-ufshci";
   reg = <0 0x11270000 0 0x2300>;
   interrupts = <0 105 4>;
- clocks = <&infracfg 79>, <&infracfg 64>, <&infracfg 66>, <&infracfg 80>;
+ clocks = <&infracfg 79>, <&infracfg 64>, <&infracfg 66>, <&infracfg 80>,
+          <&topckgen 46>, <&topckgen 72>, <&clk26m>,
+          <&topckgen 45>, <&topckgen 70>, <&clk26m>;
  clock-names = "ufs-clk", "ufs-unipro-clk", "ufs-mp-clk",
-               "ufs-crypto-clk";
- freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>;
+               "ufs-crypto-clk", "ufs_sel", "ufs_sel_max_src",
+               "ufs_sel_min_src", "ufs_fde", "ufs_fde_max_src",
+               "ufs_fde_min_src";
+ freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>,
+                 <0 0>, <0 0>, <0 0>, <0 0>, <0 0>, <0 0>;
  vdd-hba-supply = <&ufs_vdd_hba>;
  vcc-supply = <&ufs_vcc>;
  vccq-supply = <&ufs_vccq>;
