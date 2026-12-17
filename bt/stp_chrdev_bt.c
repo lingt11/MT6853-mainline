@@ -25,6 +25,7 @@
 #include <linux/poll.h>
 #include <linux/time.h>
 #include <linux/delay.h>
+#include <linux/workqueue.h>
 #if WMT_CREATE_NODE_DYNAMIC
 #include <linux/device.h>
 #endif
@@ -35,6 +36,7 @@
 #include "wmt_exp.h"
 
 MODULE_LICENSE("Dual BSD/GPL");
+MODULE_DESCRIPTION("Cannon MediaTek STP Bluetooth HCI transport");
 
 #ifdef MTK_BT_HCI
 #define MTK_BT_DEBUG 0
@@ -82,10 +84,13 @@ static UINT32 gDbgLevel = BT_LOG_INFO;
 #ifdef MTK_BT_HCI
 
 #define   NUM_REASSEMBLY   32
+#define STP_TX_RETRY_MS 10
+#define STP_TX_MAX_RETRIES 20
 struct mtk_hci {
 	struct hci_dev *hdev;
-	struct work_struct work;
+	struct delayed_work work;
 	struct sk_buff_head txq;
+	unsigned int tx_retries;
         struct sk_buff *reassembly[NUM_REASSEMBLY];
 };
 
@@ -324,21 +329,30 @@ mtk_bt_hci_open(struct hci_dev *hdev)
 }
 
 static int
+mtk_bt_hci_flush(struct hci_dev *hdev)
+{
+	struct mtk_hci *info = hci_get_drvdata(hdev);
+
+	cancel_delayed_work_sync(&info->work);
+	skb_queue_purge(&info->txq);
+	info->tx_retries = 0;
+	return 0;
+}
+
+static int
 mtk_bt_hci_close(struct hci_dev *hdev)
 {
-	int err = 0;
+	struct mtk_hci *info = hci_get_drvdata(hdev);
+	unsigned long flags;
 
-#if MTK_BT_DEBUG == 1
-	pr_err("# %s\n", __func__);
-#endif
+	spin_lock_irqsave(&info->txq.lock, flags);
+	clear_bit(HCI_RUNNING, &hdev->flags);
+	spin_unlock_irqrestore(&info->txq.lock, flags);
+	mtk_bt_hci_flush(hdev);
 
 	mtk_wcn_stp_set_bluez(0);
-
-	clear_bit(HCI_RUNNING, &hdev->flags);
-
-	err = mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
-	if (err != MTK_WCN_BOOL_TRUE) {
-		pr_err("%s func off failed with %d\n", __func__, err);
+	if (mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT) != MTK_WCN_BOOL_TRUE) {
+		pr_err("%s func off failed\n", __func__);
 		return -EIO;
 	}
 
@@ -348,30 +362,29 @@ mtk_bt_hci_close(struct hci_dev *hdev)
 static void
 mtk_bt_hci_work(struct work_struct *work)
 {
-	int err;
+	struct mtk_hci *info = container_of(to_delayed_work(work), struct mtk_hci, work);
+	struct hci_dev *hdev = info->hdev;
 	struct sk_buff *skb;
+	int sent;
 
-#if MTK_BT_DEBUG == 1
-	pr_err("# %s\n", __func__);
-#endif
-
-	while ((skb = skb_dequeue(&mtk_hci.txq))) {
-		skb_push(skb, 1);
-		skb->data[0] = bt_cb(skb)->pkt_type;
-
-#if MTK_BT_DEBUG == 1
-		hex_dump(">>", skb->data, skb->len);
-#endif
-
-		err = mtk_wcn_stp_send_data(skb->data, skb->len, BT_TASK_INDX);
-		if (err < 0) {
-			pr_err("%s err=%d\n", __func__, err);
-			mtk_hci.hdev->stat.err_tx++;
-			skb_queue_head(&mtk_hci.txq, skb);
-			break;
+	while (test_bit(HCI_RUNNING, &hdev->flags) && (skb = skb_dequeue(&info->txq))) {
+		sent = mtk_wcn_stp_send_data(skb->data, skb->len, BT_TASK_INDX);
+		if (sent == 0 && info->tx_retries < STP_TX_MAX_RETRIES) {
+			info->tx_retries++;
+			skb_queue_head(&info->txq, skb);
+			mod_delayed_work(system_wq, &info->work,
+					 msecs_to_jiffies(STP_TX_RETRY_MS));
+			return;
 		}
 
-		mtk_hci.hdev->stat.byte_tx += skb->len;
+		if (sent == skb->len) {
+			hdev->stat.byte_tx += skb->len;
+		} else {
+			hdev->stat.err_tx++;
+			pr_warn_ratelimited(PFX "HCI TX dropped: sent %d of %u bytes, retries %u\n",
+					    sent, skb->len, info->tx_retries);
+		}
+		info->tx_retries = 0;
 		kfree_skb(skb);
 	}
 }
@@ -379,60 +392,64 @@ mtk_bt_hci_work(struct work_struct *work)
 static int
 mtk_bt_hci_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
-#if MTK_BT_DEBUG == 1
-	pr_err("# %s\n", __func__);
-#endif
+	struct mtk_hci *info = hci_get_drvdata(hdev);
+	unsigned long flags;
+	u8 type = hci_skb_pkt_type(skb);
 
-	if (mtk_hci.hdev && !test_bit(HCI_RUNNING, &mtk_hci.hdev->flags))
-		return -EBUSY;
-
-	switch (bt_cb(skb)->pkt_type) {
+	switch (type) {
 	case HCI_COMMAND_PKT:
-		mtk_hci.hdev->stat.cmd_tx++;
-		break;
-
 	case HCI_ACLDATA_PKT:
-		mtk_hci.hdev->stat.acl_tx++;
-		break;
-
 	case HCI_SCODATA_PKT:
-		mtk_hci.hdev->stat.sco_tx++;
 		break;
-
 	default:
 		return -EILSEQ;
 	}
 
-	skb_queue_tail(&mtk_hci.txq, skb);
-	schedule_work(&mtk_hci.work);
+	if (skb_linearize(skb) || skb_cow_head(skb, 1))
+		return -ENOMEM;
+	*(u8 *)skb_push(skb, 1) = type;
 
-	return 0;
-}
-
-static int
-mtk_bt_hci_flush(struct hci_dev *hdev)
-{
-	pr_err("%s: todo\n", __func__);
-
+	spin_lock_irqsave(&info->txq.lock, flags);
+	if (!test_bit(HCI_RUNNING, &hdev->flags)) {
+		spin_unlock_irqrestore(&info->txq.lock, flags);
+		return -EBUSY;
+	}
+	switch (type) {
+	case HCI_COMMAND_PKT:
+		hdev->stat.cmd_tx++;
+		break;
+	case HCI_ACLDATA_PKT:
+		hdev->stat.acl_tx++;
+		break;
+	case HCI_SCODATA_PKT:
+		hdev->stat.sco_tx++;
+		break;
+	}
+	__skb_queue_tail(&info->txq, skb);
+	schedule_delayed_work(&info->work, 0);
+	spin_unlock_irqrestore(&info->txq.lock, flags);
 	return 0;
 }
 
 static void
 mtk_bt_hci_receive(const PUINT8 data, INT32 size)
 {
+	struct hci_dev *hdev = READ_ONCE(mtk_hci.hdev);
 	int err;
+
+	if (!hdev || !data || size <= 1)
+		return;
 
 #if MTK_BT_DEBUG == 1
 	pr_err("# %s\n", __func__);
 	hex_dump("<<", data, size);
 #endif
 
-	err = hci_recv_fragment(mtk_hci.hdev, data[0], (void *)&data[1], size - 1);
+	err = hci_recv_fragment(hdev, data[0], (void *)&data[1], size - 1);
 	if (err < 0)
 		pr_err("%s: hci_recv_fragment failed with %d\n", __func__, err);
 
-	if (mtk_hci.hdev)
-		mtk_hci.hdev->stat.byte_rx += size - 1;
+	hdev->stat.byte_rx += size - 1;
 }
 
 static void
@@ -475,7 +492,8 @@ int mtk_bt_hci_init(void)
 
         hci_set_drvdata(mtk_hci.hdev, &mtk_hci);       
 
-	mtk_wcn_stp_register_if_rx(mtk_bt_hci_receive);
+	skb_queue_head_init(&mtk_hci.txq);
+	INIT_DELAYED_WORK(&mtk_hci.work, mtk_bt_hci_work);
 
 	hci_err = hci_register_dev(mtk_hci.hdev);
 	if (hci_err) {
@@ -485,8 +503,7 @@ int mtk_bt_hci_init(void)
 		return hci_err;
 	}
 
-	skb_queue_head_init(&mtk_hci.txq);
-	INIT_WORK(&mtk_hci.work, mtk_bt_hci_work);
+	mtk_wcn_stp_register_if_rx(mtk_bt_hci_receive);
 
 	return 0;
 }
@@ -786,6 +803,7 @@ static int BT_close(struct inode *inode, struct file *file)
 }
 
 const struct file_operations BT_fops = {
+	.owner = THIS_MODULE,
 	.open = BT_open,
 	.release = BT_close,
 	.read = BT_read,
@@ -801,100 +819,61 @@ const struct file_operations BT_fops = {
 static int BT_init(void)
 {
 	dev_t dev = MKDEV(BT_major, 0);
-	INT32 alloc_ret = 0;
-	INT32 cdev_err = 0;
+	int ret;
 
 	/* Static allocate char device */
-	alloc_ret = register_chrdev_region(dev, 1, BT_DRIVER_NAME);
-	if (alloc_ret) {
+	ret = register_chrdev_region(dev, 1, BT_DRIVER_NAME);
+	if (ret) {
 		BT_ERR_FUNC("%s: Failed to register char device\n", __func__);
-		return alloc_ret;
+		return ret;
 	}
 
+	init_waitqueue_head(&inq);
 	cdev_init(&BT_cdev, &BT_fops);
 	BT_cdev.owner = THIS_MODULE;
 
-	cdev_err = cdev_add(&BT_cdev, dev, BT_devs);
-	if (cdev_err)
-		goto error;
+	ret = cdev_add(&BT_cdev, dev, BT_devs);
+	if (ret)
+		goto unregister;
 
 #if WMT_CREATE_NODE_DYNAMIC
 	stpbt_class = class_create("stpbt");
-	if (IS_ERR(stpbt_class))
-		goto error;
+	if (IS_ERR(stpbt_class)) {
+		ret = PTR_ERR(stpbt_class);
+		goto del_cdev;
+	}
 	stpbt_dev = device_create(stpbt_class, NULL, dev, NULL, "stpbt");
-	if (IS_ERR(stpbt_dev))
-		goto error;
+	if (IS_ERR(stpbt_dev)) {
+		ret = PTR_ERR(stpbt_dev);
+		goto destroy_class;
+	}
+#endif
+
+#ifdef MTK_BT_HCI
+	ret = mtk_bt_hci_init();
+	if (ret) {
+#if WMT_CREATE_NODE_DYNAMIC
+		device_destroy(stpbt_class, dev);
+		goto destroy_class;
+#else
+		goto del_cdev;
+#endif
+	}
 #endif
 
 	BT_INFO_FUNC("%s driver(major %d) installed\n", BT_DRIVER_NAME, BT_major);
-
-	/* Init wait queue */
-	init_waitqueue_head(&(inq));
-
-#ifdef MTK_BT_HCI
- 	mtk_bt_hci_init();
-#endif
-
 	return 0;
 
-error:
 #if WMT_CREATE_NODE_DYNAMIC
-	if (!IS_ERR(stpbt_dev))
-		device_destroy(stpbt_class, dev);
-	if (!IS_ERR(stpbt_class)) {
-		class_destroy(stpbt_class);
-		stpbt_class = NULL;
-	}
+destroy_class:
+	class_destroy(stpbt_class);
 #endif
-	if (cdev_err == 0)
-		cdev_del(&BT_cdev);
-
-	if (alloc_ret == 0)
-		unregister_chrdev_region(dev, BT_devs);
-
-	return -1;
-}
-
-static void BT_exit(void)
-{
-	dev_t dev = MKDEV(BT_major, 0);
-
-#if WMT_CREATE_NODE_DYNAMIC
-	if (stpbt_dev) {
-		device_destroy(stpbt_class, dev);
-		stpbt_dev = NULL;
-	}
-	if (stpbt_class) {
-		class_destroy(stpbt_class);
-		stpbt_class = NULL;
-	}
-#endif
-
+del_cdev:
 	cdev_del(&BT_cdev);
+unregister:
 	unregister_chrdev_region(dev, BT_devs);
-
-	BT_INFO_FUNC("%s driver removed\n", BT_DRIVER_NAME);
+	return ret;
 }
 
-#if 0
-//#ifdef MTK_WCN_REMOVE_KERNEL_MODULE
-
-int mtk_wcn_stpbt_drv_init(void)
-{
-	return BT_init();
-}
-EXPORT_SYMBOL(mtk_wcn_stpbt_drv_init);
-
-void mtk_wcn_stpbt_drv_exit(void)
-{
-	return BT_exit();
-}
-EXPORT_SYMBOL(mtk_wcn_stpbt_drv_exit);
-
-#else
-
+/* Vendor RX callback has no synchronous unregistration; keep non-unloadable. */
 module_init(BT_init);
-module_exit(BT_exit);
-
-#endif
