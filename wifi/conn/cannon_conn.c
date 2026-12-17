@@ -25,6 +25,7 @@
 #include <linux/clk.h>
 #include <linux/clkdev.h>
 #include <linux/clk-provider.h>
+#include <dt-bindings/clock/mt8192-clk.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/sizes.h>
@@ -44,11 +45,12 @@ module_param(power, bool, 0400);
 static void __iomem *infra, *spm, *rgu, *id;
 static struct clk_hw hw[2];
 static struct clk_lookup *cl[2];
+static struct clk *ccif_clk;
+static struct clk_lookup *ccif_lookup;
 static struct platform_device *pdev;
 static int overlay, nclk;
 static bool powered, touched;
 
-static bool ccif_gate_on(void) { return !(readl(infra + 0xc8) & BIT(28)); }
 static bool conn_power_on(void)
 {
 	return !!(readl(spm + 0x16c) & readl(spm + 0x170) & BIT(1));
@@ -61,15 +63,12 @@ bool cannon_conn_power_state(void)
 }
 EXPORT_SYMBOL_GPL(cannon_conn_power_state);
 
-static int ccif_prepare(struct clk_hw *h) { return ccif_gate_on() ? 0 : -EHOSTDOWN; }
 static int conn_prepare(struct clk_hw *h) { return conn_power_on() ? 0 : -EHOSTDOWN; }
 static void no_unprepare(struct clk_hw *h) { }
-static int ccif_is_on(struct clk_hw *h) { return ccif_gate_on(); }
 static int conn_is_on(struct clk_hw *h) { return conn_power_on(); }
 
 static const struct clk_ops ops[] = {
 	{ .prepare = conn_prepare, .unprepare = no_unprepare, .is_prepared = conn_is_on },
-	{ .prepare = ccif_prepare, .unprepare = no_unprepare, .is_prepared = ccif_is_on },
 };
 
 static void power_change(u32 set, u32 clear)
@@ -206,6 +205,10 @@ static void cleanup(void)
 		of_overlay_remove(&overlay);
 		overlay = 0;
 	}
+	if (ccif_lookup)
+		clkdev_drop(ccif_lookup);
+	if (ccif_clk)
+		clk_put(ccif_clk);
 	while (nclk) {
 		--nclk;
 		clkdev_drop(cl[nclk]);
@@ -222,10 +225,36 @@ static void cleanup(void)
 	infra = spm = rgu = id = NULL;
 }
 
+/* MT6853/MT8192 infra bank 3 bit 28 (SET/CLR/STA 0xc0/c4/c8). */
+static int register_ccif_clock(void)
+{
+	struct device_node *provider = of_find_node_by_path("/syscon@10001000");
+	struct of_phandle_args args = {
+		.np = provider, .args_count = 1, .args = { CLK_INFRA_CCIF4_AP },
+	};
+	int ret;
+
+	if (!provider)
+		return -ENODEV;
+	if (!of_device_is_compatible(provider, "mediatek,mt8192-infracfg")) {
+		of_node_put(provider);
+		return -ENODEV;
+	}
+	ccif_clk = of_clk_get_from_provider(&args);
+	of_node_put(provider);
+	if (IS_ERR(ccif_clk)) {
+		ret = PTR_ERR(ccif_clk);
+		ccif_clk = NULL;
+		return ret;
+	}
+	ccif_lookup = clkdev_create(ccif_clk, "ccif", CONSYS_DEV);
+	return ccif_lookup ? 0 : -ENOMEM;
+}
+
 static int __init cannon_conn_init(void)
 {
-	static const char *const names[] = { "cannon-conn", "cannon-ccif" };
-	static const char *const ids[] = { "conn", "ccif" };
+	static const char *const names[] = { "cannon-conn" };
+	static const char *const ids[] = { "conn" };
 	struct device_node *np;
 	void *blob;
 	int i, ret;
@@ -243,7 +272,7 @@ static int __init cannon_conn_init(void)
 	ret = -ENOMEM;
 	if (!infra || !spm || !rgu || !id)
 		goto fail;
-	for (i = 0; i < 2; ++i) {
+	for (i = 0; i < ARRAY_SIZE(names); ++i) {
 		struct clk_init_data init = {
 			.name = names[i], .ops = &ops[i], .flags = CLK_IGNORE_UNUSED,
 		};
@@ -259,6 +288,9 @@ static int __init cannon_conn_init(void)
 		}
 		nclk++;
 	}
+	ret = register_ccif_clock();
+	if (ret)
+		goto fail;
 	normalize();
 	/* Drop a device left behind by an earlier attempt before re-applying. */
 	pdev = of_find_device_by_node(np);
@@ -271,7 +303,6 @@ static int __init cannon_conn_init(void)
 		blob = kmemdup(conn_dtbo, sizeof(conn_dtbo), GFP_KERNEL);
 		if (!blob) {
 			ret = -ENOMEM;
-			of_node_put(np);
 			goto fail;
 		}
 		ret = of_overlay_fdt_apply(blob, sizeof(conn_dtbo), &overlay, NULL);
@@ -281,6 +312,7 @@ static int __init cannon_conn_init(void)
 	}
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
+	np = NULL;
 	if (!pdev) {
 		ret = -ENODEV;
 		goto fail;
@@ -295,6 +327,7 @@ static int __init cannon_conn_init(void)
 	}
 	return 0;
 fail:
+	of_node_put(np);
 	pr_err("cannon-conn: bring-up failed %d\n", ret);
 	digital_off();
 	cleanup();

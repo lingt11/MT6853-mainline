@@ -3,6 +3,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/clk-provider.h>
+#include <dt-bindings/clock/mt8192-clk.h>
 #include <linux/clkdev.h>
 #include <linux/clk.h>
 #include <linux/io.h>
@@ -10,18 +11,19 @@
 
 static int overlay;
 static void __iomem *infra;
+static struct clk *btif_leaf;
 struct gate {
 	struct clk_hw hw;
 	unsigned int offset;
 	struct clk_lookup *lookup;
 };
-static struct gate gates[2] = {{.offset=0x90}, {.offset=0xd8}};
+static struct gate gates[2] = { [1] = { .offset = 0xd8 } };
 static int running(struct clk_hw *hw)
 {
 	struct gate *g = container_of(hw, struct gate, hw);
 	return !(readl(infra + g->offset) & BIT(31));
 }
-/* Firmware left both clocks ungated. Never switch the shared AP DMA gate. */
+/* The raw I2C clients do not yet hold the shared AP DMA clock. */
 static int check_gate(struct clk_hw *hw)
 {
 	return running(hw) ? 0 : -EHOSTDOWN;
@@ -33,9 +35,37 @@ static void release_clocks(int count)
 {
 	while (count--) {
 		clkdev_drop(gates[count].lookup);
-		clk_hw_unregister(&gates[count].hw);
+		if (count)
+			clk_hw_unregister(&gates[count].hw);
 	}
+	if (btif_leaf)
+		clk_put(btif_leaf);
 	iounmap(infra);
+}
+/* Native BTIF uses infra bank 0 bit 31, status 0x90. */
+static int register_btif_leaf(void)
+{
+	struct device_node *provider = of_find_node_by_path("/syscon@10001000");
+	struct of_phandle_args args = {
+		.np = provider, .args_count = 1, .args = { CLK_INFRA_BTIF },
+	};
+	int ret;
+
+	if (!provider)
+		return -ENODEV;
+	if (!of_device_is_compatible(provider, "mediatek,mt8192-infracfg")) {
+		of_node_put(provider);
+		return -ENODEV;
+	}
+	btif_leaf = of_clk_get_from_provider(&args);
+	of_node_put(provider);
+	if (IS_ERR(btif_leaf)) {
+		ret = PTR_ERR(btif_leaf);
+		btif_leaf = NULL;
+		return ret;
+	}
+	gates[0].lookup = clkdev_create(btif_leaf, "btifc", "1100c000.btif");
+	return gates[0].lookup ? 0 : -ENOMEM;
 }
 static int __init setup(void)
 {
@@ -62,6 +92,12 @@ static int __init setup(void)
 		};
 		struct gate *g = &gates[i];
 
+		if (!i) {
+			ret = register_btif_leaf();
+			if (ret)
+				goto fail;
+			continue;
+		}
 		ret = check_gate(&g->hw);
 		if (ret)
 			goto fail;
@@ -98,7 +134,7 @@ static int __init setup(void)
 		}
 		clk_put(c);
 	}
-	pr_info("cannon-btif-bind: %s IRQ %d %d %d both gates on\n",
+	pr_info("cannon-btif-bind: %s IRQ %d %d %d clock lookups available\n",
 		dev_name(&pdev->dev), irq[0], irq[1], irq[2]);
 	ret = 0;
 out:
