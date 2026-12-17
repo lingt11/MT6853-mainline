@@ -14,7 +14,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 ## 内核侧已验证内容
 
 - **显示**：`CONFIG_DRM_MEDIATEK` 接管内屏 1080×2340，补齐 mmsys/mutex、OVL/RDMA、DSI、MIPI D-PHY、SMI/LARB、M4U IOMMU、DIS 电源域、pinctrl 和 `j22_43_03_0b_vdo` 面板驱动；面板 ESD 周期检测已关闭。
-- **背光**：LM36273 注册标准 `/sys/class/backlight/cannon-bl`（parent 指向 GPU 设备）；`mtk_dsi` 在 bridge atomic disable/enable 时调用 `cannon_lm36273_backlight_set(0/1)`，由内核显示路径同步控制 DPMS 背光。
+- **背光/DPMS**：LM36273 注册标准 `/sys/class/backlight/cannon-bl`（parent 指向 GPU 设备）；J22 面板在 prepare/reset 前先关背光，DCS 点亮成功后开背光，并在 disable/unprepare 先关背光；DSI VM 命令增加 FIFO 长度边界检查。实机验证启动、锁屏 DPMS 关/开（`actual_brightness` 2047→0→2047）。
 - **音频内核**：MT8192 AFE 时钟/电源域、MT6359 codec、MT6359 audio MFD / machine card、AW87519 扬声器 LINKOUT 路径和 MTKAIF 校准。
 - **蓝牙内核**：BlueZ HCI 和 MT6359 蓝牙音频路径；A2DP Sink 用户态部分不在本仓库。
 - **Loom 内核 ABI**：启用 Rust Binder（`CONFIG_RUST=y`、`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`CONFIG_ANDROID_BINDER_DEVICES`、`CONFIG_GENDWARFKSYMS=y`、`CONFIG_DEBUG_INFO_DWARF5=y`）；实机启动正常，`mount -t binder binder` 后 binderfs 中 `binder`、`hwbinder`、`vndbinder` 节点均存在。用户态 Android/Droidloom runtime 不在本仓库。
