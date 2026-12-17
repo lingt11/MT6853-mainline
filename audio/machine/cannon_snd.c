@@ -5,6 +5,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/of.h>
 #include <sound/soc.h>
+#include <sound/soc-card.h>
 #include <sound/jack.h>
 #include "mt8192-afe-common.h"
 #include "mt8192-afe-clk.h"
@@ -278,7 +279,47 @@ static const struct snd_soc_card cannon_card_template = {
 
 static void cannon_put_node(void *data)
 {
-    of_node_put(data);
+	of_node_put(data);
+}
+
+static int cannon_capture_control(struct snd_soc_card *card, const char *name,
+				  bool is_enum, unsigned int value)
+{
+	struct snd_kcontrol *kctl;
+	struct snd_ctl_elem_value u;
+	int ret;
+
+	kctl = snd_soc_card_get_kcontrol(card, name);
+	if (!kctl)
+		return -ENOENT;
+	memset(&u, 0, sizeof(u));
+	if (is_enum)
+		u.value.enumerated.item[0] = value;
+	else
+		u.value.integer.value[0] = value;
+	ret = kctl->put(kctl, &u);
+	if (ret < 0)
+		dev_warn(card->dev, "capture control %s=%u failed: %d\n",
+			 name, value, ret);
+	return ret;
+}
+
+static void cannon_configure_capture(struct snd_soc_card *card)
+{
+	/* Internal microphone is AIN3; expose a usable route with capture=1. */
+	cannon_capture_control(card, "ADDA_UL_Mux", true, 0);
+	cannon_capture_control(card, "UL_SRC_MUX", true, 0);
+	cannon_capture_control(card, "AIF Out Mux", true, 0);
+	cannon_capture_control(card, "MISO0_MUX", true, 0);
+	cannon_capture_control(card, "MISO1_MUX", true, 1);
+	cannon_capture_control(card, "PGA_L_Mux", true, 1);
+	cannon_capture_control(card, "PGA_R_Mux", true, 2);
+	cannon_capture_control(card, "ADC_L_Mux", true, 2);
+	cannon_capture_control(card, "ADC_R_Mux", true, 2);
+	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH1", false, 1);
+	cannon_capture_control(card, "UL1_CH2 ADDA_UL_CH2", false, 1);
+	cannon_capture_control(card, "PGA1 Volume", false, 3);
+	cannon_capture_control(card, "PGA2 Volume", false, 3);
 }
 
 static int cannon_snd_probe(struct platform_device *pdev)
@@ -315,7 +356,12 @@ static int cannon_snd_probe(struct platform_device *pdev)
         state->card.num_aux_devs = 1;
     }
 
-    return devm_snd_soc_register_card(dev, &state->card);
+	ret = devm_snd_soc_register_card(dev, &state->card);
+	if (ret)
+		return ret;
+	if (enable_capture)
+		cannon_configure_capture(&state->card);
+	return 0;
 }
 
 static const struct of_device_id cannon_snd_of_match[] = {

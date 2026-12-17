@@ -30,7 +30,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 ## 已知未完成项（内核/硬件）
 
 - **其余内核配置**：`CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS` 仍未启用；这些不是当前 Loom 开发 cell 的必要项，后续按需再开。
-- **麦克风/录音**：新增可选 `cannon_snd.capture=1` UL1/Capture_1 PCM，默认关闭；实测内置麦接在 **AIN3（右声道）**，需要手动设置 `PGA_R_Mux=AIN3`、`ADC_R_Mux=Right Preamplifier`、`UL1_CH2 ADDA_UL_CH2` 等路由；关闭 AIN3 时两声道全 0，开启后右声道有信号。自动 DAPM/UCM 采集路由尚未实现，默认启动仍只有播放 PCM。
+- **麦克风/录音**：新增可选 `cannon_snd.capture=1` UL1/Capture_1 PCM，默认关闭；实测内置麦接在 **AIN3（右声道）**。`capture=1` 时驱动自动配置 AIN3、ADC/PGA、MTKAIF 和 UL1_CH1/CH2 路由；无需手动 amixer，2 秒采集右声道有信号（peak≈32360），左声道为 0。默认启动仍只有播放 PCM。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
 - **USB RNDIS**：默认 ACM+UAC2 已通过实机验证；可选 `cannon.usb_rndis=1` 的 RNDIS+ACM 路径尚未完成主机端互操作验证（当前 bootloader 不采用 boot image header 的 cmdline）。
