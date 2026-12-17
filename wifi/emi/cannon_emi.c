@@ -158,9 +158,20 @@ int mtk_emimpu_set_protection(struct emimpu_region_t *r)
 			ret = -EBUSY;
 			goto out;
 		}
-		if (emi_read(MTK_EMIMPU_READ_APC, id, 0) & BIT(31)) {
-			ret = 0;
-			goto out;
+		{
+			u32 group0 = emi_read(MTK_EMIMPU_READ_APC, id, 0);
+
+			if (group0 & BIT(31)) {
+				/* A lock alone does not prove the required bounds/APC. */
+				if (sa == (r->start >> 16) - 0x4000 &&
+				    ea == (r->end >> 16) - 0x4000 &&
+				    (group0 & ~BIT(31)) == apc[0] &&
+				    emi_read(MTK_EMIMPU_READ_APC, id, 1) == apc[1])
+					ret = 0;
+				else
+					ret = -EBUSY;
+				goto out;
+			}
 		}
 	}
 	for (i = 1; i >= 0; --i) {
@@ -171,7 +182,7 @@ int mtk_emimpu_set_protection(struct emimpu_region_t *r)
 			/* A region that the bootloader/ATF already programmed must not
 			 * wedge the driver: report once and treat it as configured.
 			 */
-			pr_warn("cannon-emi: region %u set %d -> %ld (assuming already set)\n",
+			pr_warn("cannon-emi: region %u set %d -> %ld (not firmware-confirmed)\n",
 				id, i, res.a0);
 			continue;
 		}
