@@ -1,6 +1,28 @@
 #!/bin/sh
-# Keep the original ACM interface numbers. Bind once when both functions exist.
-set -e
+# Keep ACM first. Optional RNDIS replaces UAC2 only for this boot.
+set -eu
+log() {
+    printf '%s\n' "cannon USB: $*" >&2
+    if [ -w /dev/kmsg ]; then
+        printf '<5>cannon USB: %s\n' "$*" >/dev/kmsg || :
+    fi
+}
+fail() { log "$*"; exit 1; }
+wait_for() {
+    local n=0
+    until "$@"; do
+        [ "$n" -lt 20 ] || return 1
+        sleep 0.1
+        n=$((n + 1))
+    done
+}
+udc_ready() { set -- /sys/class/udc/*; [ -e "$1" ]; }
+acm_ready() { [ -c /dev/ttyGS0 ]; }
+audio_ready() { acm_ready && grep -q 'UAC2_Gadget' /proc/asound/cards 2>/dev/null; }
+wait_for udc_ready || fail 'controller did not register'
+set -- /sys/class/udc/*
+[ "$#" -eq 1 ] || fail 'more than one USB controller; refusing to select arbitrarily'
+udc=${1##*/}
 cd /sys/kernel/config/usb_gadget
 mkdir g1
 cd g1
@@ -11,9 +33,6 @@ echo cannon-mainline >strings/0x409/serialnumber
 echo Linux >strings/0x409/manufacturer
 mkdir configs/c.1 functions/acm.usb0
 ln -s functions/acm.usb0 configs/c.1/
-set -- /sys/class/udc/*
-[ -e "$1" ] || exit 1
-udc=${1##*/}
 audio() {
     a=functions/uac2.usb0
     mkdir "$a" || return 1
@@ -25,12 +44,39 @@ audio() {
     echo 'Cannon ACM + UAC2' >strings/0x409/product || return 1
     ln -s "$a" configs/c.1/ || return 1
     echo "$udc" >UDC || return 1
-    [ -c /dev/ttyGS0 ] && grep -q UAC2 /proc/asound/cards
+    wait_for audio_ready
 }
-if ! audio; then
-    if [ -n "$(cat UDC)" ]; then echo "" >UDC; fi
-    rm -f configs/c.1/uac2.usb0
-    echo 'Cannon ACM' >strings/0x409/product
-    echo "$udc" >UDC
-    echo '<4>cannon24: UAC2 unavailable, ACM only' >/dev/kmsg
+rndis() {
+    r=functions/rndis.usb0
+    mkdir "$r" || return 1
+    echo 02:00:00:68:53:01 >"$r/dev_addr" || return 1
+    echo 02:00:00:68:53:02 >"$r/host_addr" || return 1
+    echo 'Cannon ACM + RNDIS' >strings/0x409/product || return 1
+    ln -s "$r" configs/c.1/ || return 1
+    echo "$udc" >UDC || return 1
+    wait_for acm_ready
+}
+network_requested() {
+    grep -Eq '(^|[[:space:]])cannon\.usb_rndis=1([[:space:]]|$)' /proc/cmdline
+}
+combined() {
+    if network_requested; then
+        rndis && log 'ACM ready; optional RNDIS bound (host driver not verified)'
+    else
+        audio && log 'ACM and UAC2 ready'
+    fi
+}
+if combined; then
+    :
+else
+    log 'combined gadget setup or readiness failed; retrying ACM only'
+    bound=$(cat UDC) || fail 'cannot read binding state'
+    if [ -n "$bound" ]; then
+        printf '\n' >UDC || fail 'cannot unbind combined gadget'
+    fi
+    rm -f configs/c.1/uac2.usb0 configs/c.1/rndis.usb0 || fail 'cannot unlink optional function'
+    printf '%s\n' 'Cannon ACM' >strings/0x409/product
+    printf '%s\n' "$udc" >UDC || fail 'cannot bind ACM recovery gadget'
+    wait_for acm_ready || fail 'ACM bound but ttyGS0 never became ready'
+    log 'ACM recovery ready'
 fi
