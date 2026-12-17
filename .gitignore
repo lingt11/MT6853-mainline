@@ -6,6 +6,9 @@
 .*.cmd
 *.order
 *.d
+gpu/gpu.dtbo
+gpu/gpu.inc
+input/focaltech_fw.inc
 Module.symvers
 modules.order
 __pycache__/
