@@ -316,7 +316,8 @@ static void cannon_configure_capture(struct snd_soc_card *card)
 	cannon_capture_control(card, "PGA_R_Mux", true, 2);
 	cannon_capture_control(card, "ADC_L_Mux", true, 2);
 	cannon_capture_control(card, "ADC_R_Mux", true, 2);
-	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH1", false, 1);
+	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH1", false, 0);
+	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH2", false, 1);
 	cannon_capture_control(card, "UL1_CH2 ADDA_UL_CH2", false, 1);
 	cannon_capture_control(card, "PGA1 Volume", false, 3);
 	cannon_capture_control(card, "PGA2 Volume", false, 3);

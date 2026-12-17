@@ -30,7 +30,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 ## 已知未完成项（内核/硬件）
 
 - **其余内核配置**：`CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS` 仍未启用；这些不是当前 Loom 开发 cell 的必要项，后续按需再开。
-- **麦克风/录音**：新增可选 `cannon_snd.capture=1` UL1/Capture_1 PCM，默认关闭；实测内置麦接在 **AIN3（右声道）**。`capture=1` 时驱动自动配置 AIN3、ADC/PGA、MTKAIF 和 UL1_CH1/CH2 路由；无需手动 amixer，2 秒采集右声道有信号（peak≈32360），左声道为 0。默认启动仍只有播放 PCM。
+- **麦克风/录音**：新增可选 `cannon_snd.capture=1` UL1/Capture_1 PCM，默认关闭；实测内置麦接在 **AIN3**。`capture=1` 时驱动自动配置 AIN3、ADC/PGA、MTKAIF，并把右路 ADC 同时路由到 UL1_CH1/CH2；无需手动 amixer，双声道采集两路均有信号（peak≈32364），`plughw:1,3 -c1` 单声道也可用。默认启动仍只有播放 PCM。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
 - **Wi‑Fi/连接性**：2.4G 连接正常；5G 频段校准后信号仍偏弱（约 -83 dBm），稳定性未解决。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
