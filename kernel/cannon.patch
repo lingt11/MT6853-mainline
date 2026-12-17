@@ -326,13 +326,11 @@
  	{ .compatible = "mediatek,mt8183-ufshci" },
  	{ .compatible = "mediatek,mt8195-ufshci" },
  	{},
-@@ -1308,6 +1309,11 @@
+@@ -1308,6 +1309,9 @@
  		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
  
  	ufs_mtk_init_clocks(hba);
 +	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-ufshci")) {
-+		hba->caps &= ~(UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_CRYPTO |
-+			       UFSHCD_CAP_WB_EN);
 +		host->ref_clk_enabled = true;
 +	}
  
