@@ -12,9 +12,9 @@
 #include "mt8192-afe-gpio.h"
 #include "mtk-afe-platform-driver.h"
 
-static bool enable_capture;
+static bool enable_capture = true;
 module_param_named(capture, enable_capture, bool, 0444);
-MODULE_PARM_DESC(capture, "Expose Cannon UL1 microphone PCM (default off)");
+MODULE_PARM_DESC(capture, "Expose Cannon UL1 microphone PCM (default on; set capture=0 to hide)");
 
 extern void mt6359_set_mtkaif_protocol(struct snd_soc_component *cmpnt, int protocol);
 extern void mt6359_mtkaif_calibration_enable(struct snd_soc_component *cmpnt);
