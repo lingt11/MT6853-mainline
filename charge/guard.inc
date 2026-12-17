@@ -1,6 +1,11 @@
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 #include <linux/ktime.h>
+#include <linux/thermal.h>
+#include <linux/overflow.h>
+
+#define GUARD_HOT_STOP 430
+#define GUARD_HOT_RESTART 410
 static bool guard;
 module_param(guard, bool, 0400);
 static int enabled = -1, rest_pct = -1, error, samples, online = -1, status;
@@ -62,6 +67,107 @@ static int sensor(struct power_supply *psy, enum power_supply_property p,
 		*result = v.intval;
 	return ret;
 }
+static bool thermal_guard;
+module_param(thermal_guard, bool, 0400);
+MODULE_PARM_DESC(thermal_guard, "Expose the opt-in battery hot-charge cooling device");
+static unsigned long thermal_inhibit;
+static struct thermal_zone_device *battery_zone;
+static struct thermal_cooling_device *charge_cdev;
+static const struct thermal_trip charge_trip[] = {
+	{
+		.temperature = GUARD_HOT_STOP * 100,
+		.hysteresis = (GUARD_HOT_STOP - GUARD_HOT_RESTART) * 100,
+		.type = THERMAL_TRIP_PASSIVE,
+	},
+};
+
+static int charge_get_temp(struct thermal_zone_device *zone, int *temp)
+{
+	int tenth, ret;
+
+	ret = sensor(bat, POWER_SUPPLY_PROP_TEMP, &tenth);
+	if (ret)
+		return ret;
+	if (check_mul_overflow(tenth, 100, temp))
+		return -ERANGE;
+	return 0;
+}
+
+static int charge_cooling_max(struct thermal_cooling_device *cdev,
+			      unsigned long *state)
+{
+	*state = 1;
+	return 0;
+}
+
+static int charge_cooling_get(struct thermal_cooling_device *cdev,
+			      unsigned long *state)
+{
+	*state = READ_ONCE(thermal_inhibit);
+	return 0;
+}
+
+static int charge_cooling_set(struct thermal_cooling_device *cdev,
+			      unsigned long state)
+{
+	if (state > 1)
+		return -EINVAL;
+	WRITE_ONCE(thermal_inhibit, state);
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops charge_cooling_ops = {
+	.get_max_state = charge_cooling_max,
+	.get_cur_state = charge_cooling_get,
+	.set_cur_state = charge_cooling_set,
+};
+
+static bool charge_bind(struct thermal_zone_device *tz,
+			const struct thermal_trip *trip,
+			struct thermal_cooling_device *cdev,
+			struct cooling_spec *spec)
+{
+	if (cdev->ops != &charge_cooling_ops || cdev->devdata != &thermal_inhibit ||
+	    trip->temperature != charge_trip[0].temperature)
+		return false;
+	spec->lower = spec->upper = 1;
+	return true;
+}
+
+static const struct thermal_zone_device_ops charge_thermal_ops = {
+	.get_temp = charge_get_temp,
+	.should_bind = charge_bind,
+};
+
+static void stop_thermal_guard(void)
+{
+	if (!IS_ERR_OR_NULL(battery_zone))
+		thermal_zone_device_unregister(battery_zone);
+	if (!IS_ERR_OR_NULL(charge_cdev))
+		thermal_cooling_device_unregister(charge_cdev);
+	battery_zone = NULL;
+	charge_cdev = NULL;
+	WRITE_ONCE(thermal_inhibit, 0);
+}
+
+static int start_thermal_guard(void)
+{
+	int ret;
+
+	charge_cdev = thermal_cooling_device_register("cannon-chg-inhibit",
+						      &thermal_inhibit,
+						      &charge_cooling_ops);
+	if (IS_ERR(charge_cdev))
+		return PTR_ERR(charge_cdev);
+	battery_zone = thermal_zone_device_register_with_trips(
+		"cannon-batt-charge", charge_trip, ARRAY_SIZE(charge_trip),
+		NULL, &charge_thermal_ops, NULL, 10000, 10000);
+	if (IS_ERR(battery_zone))
+		return PTR_ERR(battery_zone);
+	ret = thermal_zone_device_enable(battery_zone);
+	return ret;
+}
+
 /* Original Alpine battery-pct curve, used only while charge is paused. */
 static int percent(int mv)
 {
@@ -149,7 +255,8 @@ static int decide(struct chip_state *s1, u64 now)
 	if ((s1->stat >> 6) == 3 || !(s1->timer & 2) || !(s1->ctrl & 0x10) ||
 	    (s1->cv >> 1) > 45 || (s1->aicr >> 2) > 8 || (s1->ichg >> 2) > 19)
 		fault = true;
-	if (bad || !in || !(s1->pwr & 0x80) || temp < 100 || temp >= 430 ||
+	if (bad || !in || !(s1->pwr & 0x80) || temp < 100 ||
+	    temp >= GUARD_HOT_STOP || READ_ONCE(thermal_inhibit) ||
 	    uv < 3300000 || uv > 4350000 || fault || (s1->pwr & 0x10)) {
 		holding = true;
 		low_since = 0;
@@ -192,12 +299,14 @@ static int decide(struct chip_state *s1, u64 now)
 		low_since = 0;
 		return 0;
 	}
-	if (temp < 120 || temp >= 410 || uv >= 4150000 || (s1->ichg >> 2) > 4 ||
+	if (temp < 120 || temp >= GUARD_HOT_RESTART || uv >= 4150000 || (s1->ichg >> 2) > 4 ||
 	    (s1->ctrl & 0x1e) != 0x1a || (s1->stat >> 6) == 1) {
 		low_since = 0;
 		return 0;
 	}
 	if (holding && !low_samples_qualified(ktime_get_seconds()))
+		return 0;
+	if (READ_ONCE(thermal_inhibit))
 		return 0;
 	ret = change_enable(s1, true);
 	if (!ret) {
@@ -256,6 +365,7 @@ static void monitor(struct work_struct *work)
 static void stop_guard(void)
 {
 	cancel_delayed_work_sync(&tick);
+	stop_thermal_guard();
 	if (!IS_ERR_OR_NULL(charger))
 		power_supply_unregister(charger);
 	if (!IS_ERR_OR_NULL(parent))
@@ -267,6 +377,8 @@ static void stop_guard(void)
 }
 static int start_guard(void)
 {
+	int ret;
+
 	bat = power_supply_get_by_name("battery");
 	usb = power_supply_get_by_name("usb");
 	if (!bat || !usb)
@@ -277,6 +389,14 @@ static int start_guard(void)
 	charger = power_supply_register(parent, &desc, NULL);
 	if (IS_ERR(charger))
 		return PTR_ERR(charger);
+	if (thermal_guard) {
+		ret = start_thermal_guard();
+		if (ret) {
+			pr_warn("cannon-chg: thermal interface unavailable (%d); existing guard retained\n",
+				ret);
+			stop_thermal_guard();
+		}
+	}
 	queue_delayed_work(system_freezable_wq, &tick, HZ);
 	return 0;
 }

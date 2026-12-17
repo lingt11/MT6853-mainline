@@ -34,7 +34,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **UFS**：标准 runtime PM/clk gating/MPHY/crypto/FDE/WB/MCQ 未补全；热重启已通过，长时间和更多重启压力场景仍待观察。
 - **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；BTIF/CCIF 已改为从 MT8192 infra 时钟 provider 获取并注册 lookup，但其余 connsys/Wi‑Fi 仍有 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动和 connectivity DTS 主线化未完成。
 - **显示**：启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay）。
-- **电池/充电**：电池温区只有温度上报，没有 trip/cooling；充电和电池热策略仍为实验实现。
+- **电池/充电**：`cannon_charge` 默认 `guard=1`；可选 `thermal_guard=1` 注册 `cannon-batt-charge` 温区和 `cannon-chg-inhibit` cooling，并占用热抑制状态；实机已确认可选温区可注册，但未做高温触发验证。充电和电池热策略仍为实验实现。
 - **系统休眠**：DTS 已移除未支持的 MCU/system idle 与 `S2IDLE` 声明；当前只保留 CPU/cluster idle，完整 suspend/s2idle 仍未验证。
 - **GPU/热**：950 MHz 只做了约 2 分钟压力测试，未验证数小时高温/游戏场景；真实 `HW_ISSUE_TTRX_3076` fault 下的 reset 恢复未做真实故障验证。
 - **存储**：`/dev/sdc59` (userdata) 启动时有 ext4 `bad block bitmap checksum` 警告，当前读写正常，尚未执行文件系统检查/修复。
