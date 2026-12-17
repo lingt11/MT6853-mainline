@@ -7792,3 +7792,316 @@
  	if (ctx->enabled)
  		goto enable_backlight;
  
+--- a/drivers/ufs/host/ufs-mediatek.c
++++ b/drivers/ufs/host/ufs-mediatek.c
+@@ -206,7 +206,6 @@
+ 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+ 	struct arm_smccc_res res;
+ 	void __iomem *infra;
+-	u32 reg;
+ 
+ 	reset_control_assert(host->hci_reset);
+ 	reset_control_assert(host->crypto_reset);
+@@ -228,23 +227,20 @@
+ 	if (of_device_is_compatible(hba->dev->of_node, "mediatek,mt6853-ufshci")) {
+ 		infra = ioremap(0x10001000, 0x1000);
+ 		if (infra) {
+-			/* assert: HCI bit15, UniPro bit7, UFSCPT bit21 */
+-			reg = readl(infra + 0x130);
+-			writel(reg | BIT(15), infra + 0x130);
+-			reg = readl(infra + 0x140);
+-			writel(reg | BIT(7), infra + 0x140);
+-			reg = readl(infra + 0x150);
+-			writel(reg | BIT(21), infra + 0x150);
++			/* W1S/W1C aliases: write only the bit being changed. */
++			writel(BIT(15), infra + 0x130);
++			writel(BIT(7), infra + 0x140);
++			writel(BIT(21), infra + 0x150);
+ 			udelay(100);
+ 			/* deassert */
+-			reg = readl(infra + 0x144);
+-			writel(reg | BIT(7), infra + 0x144);
+-			reg = readl(infra + 0x154);
+-			writel(reg | BIT(21), infra + 0x154);
+-			reg = readl(infra + 0x134);
+-			writel(reg | BIT(15), infra + 0x134);
++			writel(BIT(7), infra + 0x144);
++			writel(BIT(21), infra + 0x154);
++			writel(BIT(15), infra + 0x134);
+ 			udelay(100);
+ 			iounmap(infra);
++		} else {
++			dev_err_ratelimited(hba->dev,
++					    "cannot map MT6853 UFS reset registers\n");
+ 		}
+ 	}
+ 
+@@ -265,24 +261,124 @@
+ 	}
+ }
+ 
+-static void ufs_mtk_init_reset(struct ufs_hba *hba)
++static bool ufs_mtk_is_mt6853(struct ufs_hba *hba)
++{
++	return of_device_is_compatible(hba->dev->of_node, "mediatek,mt6853-ufshci");
++}
++
++static int ufs_mtk_init_reset(struct ufs_hba *hba)
+ {
+ 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
++	struct device_node *np = hba->dev->of_node;
++	struct {
++		const char *name;
++		struct reset_control **control;
++	} rst[] = {
++		{ "hci_rst", &host->hci_reset },
++		{ "unipro_rst", &host->unipro_reset },
++		{ "crypto_rst", &host->crypto_reset },
++		{ "mphy_rst", &host->mphy_reset },
++	};
++	int count, i;
+ 
+-	/* MT6853 has no reset controller; ufs_mtk_host_reset() uses the
+-	 * INFRACFG_AO software reset bits directly.
+-	 */
+-	if (of_device_is_compatible(hba->dev->of_node, "mediatek,mt6853-ufshci"))
+-		return;
++	if (!ufs_mtk_is_mt6853(hba)) {
++		ufs_mtk_init_reset_control(hba, &host->hci_reset, "hci_rst");
++		ufs_mtk_init_reset_control(hba, &host->unipro_reset, "unipro_rst");
++		ufs_mtk_init_reset_control(hba, &host->crypto_reset, "crypto_rst");
++		ufs_mtk_init_reset_control(hba, &host->mphy_reset, "mphy_rst");
++		return 0;
++	}
+ 
+-	ufs_mtk_init_reset_control(hba, &host->hci_reset,
+-				   "hci_rst");
+-	ufs_mtk_init_reset_control(hba, &host->unipro_reset,
+-				   "unipro_rst");
+-	ufs_mtk_init_reset_control(hba, &host->crypto_reset,
+-				   "crypto_rst");
+-	ufs_mtk_init_reset_control(hba, &host->mphy_reset,
+-				   "mphy_rst");
++	if (of_find_property(np, "phys", NULL) && !host->mphy)
++		return dev_err_probe(hba->dev, -ENODEV,
++				     "MT6853 UFS PHY is described but unavailable\n");
++	if (!of_find_property(np, "resets", NULL) &&
++	    !of_find_property(np, "reset-names", NULL))
++		return 0;
++
++	count = of_property_count_strings(np, "reset-names");
++	if (!(count == 3 || count == 4) ||
++	    of_count_phandle_with_args(np, "resets", "#reset-cells") != count)
++		return dev_err_probe(hba->dev, -EINVAL,
++				     "incomplete MT6853 UFS reset group\n");
++	for (i = 0; i < count; i++) {
++		struct reset_control *control;
++
++		control = devm_reset_control_get_exclusive(hba->dev, rst[i].name);
++		if (IS_ERR(control))
++			return dev_err_probe(hba->dev, PTR_ERR(control),
++					     "MT6853 reset %s unavailable\n",
++					     rst[i].name);
++		*rst[i].control = control;
++	}
++	if (host->mphy_reset && !host->mphy)
++		return dev_err_probe(hba->dev, -EINVAL,
++				     "MT6853 MPHY reset requires a PHY provider\n");
++	return 0;
++}
++
++static int ufs_mtk_mt6853_prepare_hce(struct ufs_hba *hba)
++{
++	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
++	struct reset_control *rst[] = {
++		host->hci_reset, host->crypto_reset, host->unipro_reset,
++		host->mphy_reset,
++	};
++	static const unsigned int release_order[] = { 2, 1, 0, 3 };
++	struct arm_smccc_res res;
++	void __iomem *infra;
++	unsigned int attempted = 0;
++	int ret = 0, err, i;
++
++	if (!ufs_mtk_is_mt6853(hba))
++		return 0;
++	if (host->mphy && !host->mphy_powered_on)
++		return -EHOSTDOWN;
++	if (host->unipro_lpm)
++		return 0;
++
++	if (host->hci_reset) {
++		for (i = 0; i < ARRAY_SIZE(rst); i++) {
++			attempted |= BIT(i);
++			ret = reset_control_assert(rst[i]);
++			if (ret)
++				break;
++		}
++		usleep_range(100, 110);
++		for (i = 0; i < ARRAY_SIZE(release_order); i++) {
++			unsigned int n = release_order[i];
++
++			if (!(attempted & BIT(n)))
++				continue;
++			err = reset_control_deassert(rst[n]);
++			if (err && !ret)
++				ret = err;
++		}
++		if (!ret && host->mphy_reset)
++			ufs_mtk_mphy_ctrl(UFS_MPHY_RESTORE, res);
++		if (ret)
++			dev_err_ratelimited(hba->dev,
++					    "MT6853 named UFS reset failed: %d\n",
++					    ret);
++		return ret;
++	}
++
++	infra = ioremap(0x10001000, 0x1000);
++	if (!infra) {
++		dev_err_ratelimited(hba->dev,
++				    "cannot map MT6853 UFS reset registers\n");
++		return -ENOMEM;
++	}
++	writel(BIT(15), infra + 0x130);
++	writel(BIT(7), infra + 0x140);
++	writel(BIT(21), infra + 0x150);
++	udelay(100);
++	writel(BIT(7), infra + 0x144);
++	writel(BIT(21), infra + 0x154);
++	writel(BIT(15), infra + 0x134);
++	udelay(100);
++	iounmap(infra);
++	return 0;
+ }
+ 
+ static int ufs_mtk_hce_enable_notify(struct ufs_hba *hba,
+@@ -295,7 +391,8 @@
+ 			hba->vps->hba_enable_delay_us = 0;
+ 		} else {
+ 			hba->vps->hba_enable_delay_us = 600;
+-			ufs_mtk_host_reset(hba);
++			if (!ufs_mtk_is_mt6853(hba))
++				ufs_mtk_host_reset(hba);
+ 		}
+ 
+ 		if (hba->caps & UFSHCD_CAP_CRYPTO)
+@@ -997,6 +1094,9 @@
+ 
+ 	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_LOCALVERINFO), &ver);
+ 	if (!ret) {
++		ver &= UFS_UNIPRO_VER_MASK;
++		host->pre_unipro_18 = ver >= UFS_UNIPRO_VER_1_40 &&
++				      ver < UFS_UNIPRO_VER_1_8;
+ 		if (ver >= UFS_UNIPRO_VER_1_8) {
+ 			host->hw_ver.major = 3;
+ 			/*
+@@ -1305,7 +1405,9 @@
+ 	if (err)
+ 		goto out_variant_clear;
+ 
+-	ufs_mtk_init_reset(hba);
++	err = ufs_mtk_init_reset(hba);
++	if (err)
++		goto out_variant_clear;
+ 
+ 	/* backup mphy setting if mphy can reset */
+ 	if (host->mphy_reset)
+@@ -1528,6 +1630,16 @@
+ 		return ret;
+ 	}
+ 
++	/*
++	 * Cannon's stock driver only writes PA_TXHSADAPTTYPE on its
++	 * HS-G4-capable path. On a confirmed pre-1.8 local UniPro and
++	 * a <= G3 request, skip the unsupported optional PA_NO_ADAPT write.
++	 */
++	if (ufs_mtk_is_mt6853(hba) && host->pre_unipro_18 &&
++	    dev_req_params->gear_tx < UFS_HS_G4 &&
++	    dev_req_params->gear_rx < UFS_HS_G4)
++		return ret;
++
+ 	if (dev_req_params->pwr_rx == FAST_MODE ||
+ 	    dev_req_params->pwr_rx == FASTAUTO_MODE) {
+ 		if (host->hw_ver.major >= 3) {
+@@ -2415,6 +2527,7 @@
+ 	.exit                = ufs_mtk_exit,
+ 	.get_ufs_hci_version = ufs_mtk_get_ufs_hci_version,
+ 	.setup_clocks        = ufs_mtk_setup_clocks,
++	.prepare_hce         = ufs_mtk_mt6853_prepare_hce,
+ 	.hce_enable_notify   = ufs_mtk_hce_enable_notify,
+ 	.link_startup_notify = ufs_mtk_link_startup_notify,
+ 	.negotiate_pwr_mode  = ufs_mtk_negotiate_pwr_mode,
+--- a/drivers/ufs/host/ufs-mediatek.h
++++ b/drivers/ufs/host/ufs-mediatek.h
+@@ -183,6 +183,7 @@
+ 	struct ufs_mtk_crypt_cfg *crypt;
+ 	struct ufs_mtk_clk mclk;
+ 	struct ufs_mtk_hw_ver hw_ver;
++	bool pre_unipro_18;
+ 	enum ufs_mtk_host_caps caps;
+ 	bool mphy_powered_on;
+ 	bool unipro_lpm;
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -5203,6 +5203,14 @@
+ }
+ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
+ 
++static int ufshcd_prepare_hce(struct ufs_hba *hba)
++{
++	if (hba->vops && hba->vops->prepare_hce)
++		return hba->vops->prepare_hce(hba);
++
++	return 0;
++}
++
+ /**
+  * ufshcd_hba_execute_hce - initialize the controller
+  * @hba: per adapter instance
+@@ -5215,7 +5223,7 @@
+  */
+ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
+ {
+-	int retry;
++	int retry, ret;
+ 
+ 	for (retry = 3; retry > 0; retry--) {
+ 		if (ufshcd_is_hba_active(hba))
+@@ -5225,6 +5233,9 @@
+ 		/* UniPro link is disabled at this point */
+ 		ufshcd_set_link_off(hba);
+ 
++		ret = ufshcd_prepare_hce(hba);
++		if (ret)
++			return ret;
+ 		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+ 
+ 		/* start controller initialization sequence */
+@@ -5267,6 +5278,9 @@
+ 
+ 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
+ 		ufshcd_set_link_off(hba);
++		ret = ufshcd_prepare_hce(hba);
++		if (ret)
++			return ret;
+ 		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+ 
+ 		/* enable UIC related interrupts */
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -381,6 +381,7 @@
+  * @get_ufs_hci_version: called to get UFS HCI version
+  * @clk_scale_notify: notifies that clks are scaled up/down
+  * @setup_clocks: called before touching any of the controller registers
++ * @prepare_hce: optional fallible preparation, before enabling HCE or DME.
+  * @hce_enable_notify: called before and after HCE enable bit is set to allow
+  *                     variant specific Uni-Pro initialization.
+  * @link_startup_notify: called before and after Link startup is carried out
+@@ -431,6 +432,7 @@
+ 				enum ufs_notify_change_status);
+ 	int	(*setup_clocks)(struct ufs_hba *, bool,
+ 				enum ufs_notify_change_status);
++	int	(*prepare_hce)(struct ufs_hba *);
+ 	int	(*hce_enable_notify)(struct ufs_hba *,
+ 				     enum ufs_notify_change_status);
+ 	int	(*link_startup_notify)(struct ufs_hba *,

@@ -20,7 +20,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **Loom 内核 ABI**：启用 Rust Binder（`CONFIG_RUST=y`、`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`CONFIG_ANDROID_BINDER_DEVICES`、`CONFIG_GENDWARFKSYMS=y`、`CONFIG_DEBUG_INFO_DWARF5=y`）；实机启动正常，`mount -t binder binder` 后 binderfs 中 `binder`、`hwbinder`、`vndbinder` 节点均存在。用户态 Android/Droidloom runtime 不在本仓库。
 - **Wi‑Fi 内核/ramdisk**：Gen4m 驱动、重传去重补丁；`ramdisk/wifi-start` 在加载 `wlan_drv_gen4m` 后、加载 `cannon_wifion` 前通过 `/dev/wmtWifi` 的 `WR-BUF:NVRAM` 上传本机校准；校准文件按设备保存在 ramdisk，不进入仓库。
 - **USB**：`mtu3` 使用 CCF 时钟；`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`，可由 gadget 提供存储功能。
-- **UFS**：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 软件复位，DTS 补 UFS 时钟和固定供电建模；reboot/fastboot reboot 后正常挂载。
+- **UFS**：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 软件复位，DTS 补 UFS 时钟和固定供电建模；复位寄存器改为 W1S/W1C 按位写，新增 `prepare_hce` 在 HCE/DME 前准备，识别 pre-1.8 UniPro 并在 <=G3 请求时跳过不支持的 `PA_NO_ADAPT`；实机热重启后 root/home 正常挂载，启动日志未再出现 `dme-set: attr-id 0x15d4`。
 - **GPU/热**：Panfrost MFG 强制复位、完整 390–950 MHz OPP、`HW_ISSUE_TTRX_3076` reset 处理；GPU 温区绑定 devfreq cooling（75/85/95°C 限制 700/515/390 MHz）。
 - **电池/RTC**：`cannon_gauge` 只读电量/电流；MT6359P RTC 经 PMIC 共享访问。
 
@@ -30,7 +30,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **麦克风/录音**：MT6359 ADC/DMIC 只有 mixer 控件，未注册 capture PCM，内置麦克风无法录音。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **Wi‑Fi/连接性**：2.4G 连接正常；5G 频段校准后信号仍偏弱（约 -83 dBm），稳定性未解决。`WMT_SOC.cfg` 可选字段解析报错和 `cannon-emi region 26 -> -4` 日志仍在。
-- **UFS**：仍有 `dme-set: attr-id 0x15d4 val 0x3 failed` 无害告警；标准 reset/PHY/MPHY、runtime PM/clk gating/crypto/FDE/WB/MCQ 未补全。
+- **UFS**：标准 runtime PM/clk gating/MPHY/crypto/FDE/WB/MCQ 未补全；热重启已通过，长时间和更多重启压力场景仍待观察。
 - **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；connsys/Wi‑Fi 使用 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动和 connectivity DTS 主线化未完成。
 - **显示**：启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay）。
 - **电池/充电**：电池温区只有温度上报，没有 trip/cooling；充电和电池热策略仍为实验实现。
