@@ -33,7 +33,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **麦克风/录音**：`cannon_snd` 的 `Capture_1` PCM 默认启用（`capture=0` 可关闭）；实测内置麦接在 **AIN3**。驱动自动配置 AIN3、ADC/PGA、MTKAIF，并把右路 ADC 同时路由到 UL1_CH1/CH2；无需手动 amixer，默认启动即可采集，双声道两路均有信号（peak≈31476）。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
-- **Wi‑Fi/连接性**：2.4G 连接正常；5G 频段校准后信号仍偏弱（约 -83 dBm），稳定性未解决。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
+- **Wi‑Fi/连接性**：2.4G 连接正常（约 -62 dBm）；5G `Redmi_391B_5G` 已能连接，约 -77～-78 dBm、tx 433 Mbit/s、10 次 ping 无丢包但延迟抖动较大，长期稳定性仍待观察。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
 - **UFS**：标准 runtime PM/clk gating/MPHY/crypto/FDE/WB/MCQ 未补全；热重启已通过，长时间和更多重启压力场景仍待观察。
 - **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；BTIF/CCIF 已改为从 MT8192 infra 时钟 provider 获取并注册 lookup，但其余 connsys/Wi‑Fi 仍有 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动和 connectivity DTS 主线化未完成。
 - **显示**：启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay）。
