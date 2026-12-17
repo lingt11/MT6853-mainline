@@ -33,7 +33,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **GNSS**：仅加入实验性 WMT/STP GNSS transport 内核源码，默认 `allow_power=0`，不启用硬件；主机 mock transport 测试通过，独立 upstream GNSS core + WMT ABI 模块构建通过；硬件定位、功耗和共存验证未完成。
 - **Wi‑Fi/连接性**：2.4G 连接正常（约 -62 dBm）；5G `Redmi_391B_5G` 已能连接，约 -77～-78 dBm、tx 433 Mbit/s、10 次 ping 无丢包但延迟抖动较大，长期稳定性仍待观察。`WMT_SOC.cfg` 可选字段解析报错仍在；EMI region 26 仍返回 `-4`（已改为明确记录 `not firmware-confirmed`，并校验锁定区间的 bounds/APC），Wi‑Fi 和蓝牙仍能启动。
-- **UFS**：已启用并实测标准 runtime PM/clk gating（空闲后 `runtime_status=suspended`，读写自动 resume，热重启正常）；驱动层 inline crypto 与 WriteBooster 能力位已打开，启动和基本读写无失败日志。clk scaling 因 DTS 缺 `ufs_sel` 时钟、MCQ 因缺多路中断仍未启用；FDE 用户态未验证，长时间压力测试按用户要求跳过。
+- **UFS**：已启用并实测标准 runtime PM/clk gating（空闲后 `runtime_status=suspended`，读写自动 resume，热重启正常）；驱动层 inline crypto 与 WriteBooster 能力位已打开，`FS_ENCRYPTION`、`BLK_INLINE_ENCRYPTION`、`SCSI_UFS_CRYPTO` 已启用（FDE 用户态未做端到端验证）。clk scaling 因 DTS 缺 `ufs_sel` 时钟、MCQ 因缺多路中断仍未启用；长时间压力测试按用户要求跳过。
 - **时钟/电源域/DTS**：`clk_ignore_unused` 仍保留；BTIF/CCIF 已改为从 MT8192 infra 时钟 provider 获取并注册 lookup，但其余 connsys/Wi‑Fi 仍有 raw/fake clocks，未全部纳入 CCF；MT6853 原生 topckgen/infracfg 时钟驱动和 connectivity DTS 主线化未完成。
 - **显示**：启动早期 (约 0.2s) 仍有约 10 条 LK framebuffer 旧 IOVA 的显示 IOMMU fault；overlay 应用时有 `memory leak will occur if overlay removed` 警告（当前不卸载 overlay）。
 - **电池/充电**：`cannon_charge` 默认 `guard=1`；可选 `thermal_guard=1` 注册 `cannon-batt-charge` 温区和 `cannon-chg-inhibit` cooling，并占用热抑制状态；实机已确认可选温区可注册，但未做高温触发验证。充电和电池热策略仍为实验实现。
