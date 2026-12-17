@@ -17,6 +17,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **背光**：LM36273 注册标准 `/sys/class/backlight/cannon-bl`（parent 指向 GPU 设备）；`mtk_dsi` 在 bridge atomic disable/enable 时调用 `cannon_lm36273_backlight_set(0/1)`，由内核显示路径同步控制 DPMS 背光。
 - **音频内核**：MT8192 AFE 时钟/电源域、MT6359 codec、MT6359 audio MFD / machine card、AW87519 扬声器 LINKOUT 路径和 MTKAIF 校准。
 - **蓝牙内核**：BlueZ HCI 和 MT6359 蓝牙音频路径；A2DP Sink 用户态部分不在本仓库。
+- **Loom 内核 ABI**：启用 Rust Binder（`CONFIG_RUST=y`、`CONFIG_ANDROID_BINDER_IPC_RUST=y`、`CONFIG_ANDROID_BINDER_DEVICES`、`CONFIG_GENDWARFKSYMS=y`、`CONFIG_DEBUG_INFO_DWARF5=y`）；实机启动正常，`mount -t binder binder` 后 binderfs 中 `binder`、`hwbinder`、`vndbinder` 节点均存在。用户态 Android/Droidloom runtime 不在本仓库。
 - **Wi‑Fi 内核/ramdisk**：Gen4m 驱动、重传去重补丁；`ramdisk/wifi-start` 在加载 `wlan_drv_gen4m` 后、加载 `cannon_wifion` 前通过 `/dev/wmtWifi` 的 `WR-BUF:NVRAM` 上传本机校准；校准文件按设备保存在 ramdisk，不进入仓库。
 - **USB**：`mtu3` 使用 CCF 时钟；`CONFIG_USB_CONFIGFS_MASS_STORAGE=y`，可由 gadget 提供存储功能。
 - **UFS**：`ufs-mediatek` 增加 MT6853 INFRACFG_AO 软件复位，DTS 补 UFS 时钟和固定供电建模；reboot/fastboot reboot 后正常挂载。
@@ -25,7 +26,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
 ## 已知未完成项（内核/硬件）
 
-- **Android 兼容所需内核配置**：未启用 `CONFIG_ANDROID_BINDER_IPC`、`CONFIG_ANDROID_BINDERFS`（无 `/dev/binderfs`）；`CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS` 也未启用。
+- **其余内核配置**：`CONFIG_USER_NS`、`CONFIG_USERFAULTFD`、`CONFIG_DMABUF_HEAPS`、`CONFIG_UDMABUF`、`CONFIG_FUSE_FS` 仍未启用；这些不是当前 Loom 开发 cell 的必要项，后续按需再开。
 - **麦克风/录音**：MT6359 ADC/DMIC 只有 mixer 控件，未注册 capture PCM，内置麦克风无法录音。
 - **摄像头、调制解调器、NFC**：尚未移植；移动数据、通话、摄像头和 NFC 不可用。
 - **Wi‑Fi/连接性**：2.4G 连接正常；5G 频段校准后信号仍偏弱（约 -83 dBm），稳定性未解决。`WMT_SOC.cfg` 可选字段解析报错和 `cannon-emi region 26 -> -4` 日志仍在。
