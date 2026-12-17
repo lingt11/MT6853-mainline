@@ -67,9 +67,9 @@ static int sensor(struct power_supply *psy, enum power_supply_property p,
 		*result = v.intval;
 	return ret;
 }
-static bool thermal_guard;
+static bool thermal_guard = true;
 module_param(thermal_guard, bool, 0400);
-MODULE_PARM_DESC(thermal_guard, "Expose the opt-in battery hot-charge cooling device");
+MODULE_PARM_DESC(thermal_guard, "Expose the battery hot-charge cooling device (default on; set 0 to disable)");
 static unsigned long thermal_inhibit;
 static struct thermal_zone_device *battery_zone;
 static struct thermal_cooling_device *charge_cdev;
