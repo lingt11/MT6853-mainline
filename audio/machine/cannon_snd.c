@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// MT6853 / MT8192-AFE + MT6359 playback card for Cannon (minimal bring-up).
+// MT6853 / MT8192-AFE + MT6359 playback and opt-in capture for Cannon.
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -10,6 +10,10 @@
 #include "mt8192-afe-clk.h"
 #include "mt8192-afe-gpio.h"
 #include "mtk-afe-platform-driver.h"
+
+static bool enable_capture;
+module_param_named(capture, enable_capture, bool, 0444);
+MODULE_PARM_DESC(capture, "Expose Cannon UL1 microphone PCM (default off)");
 
 extern void mt6359_set_mtkaif_protocol(struct snd_soc_component *cmpnt, int protocol);
 extern void mt6359_mtkaif_calibration_enable(struct snd_soc_component *cmpnt);
@@ -104,11 +108,15 @@ static int cannon_init(struct snd_soc_pcm_runtime *rtd)
 {
     struct snd_soc_component *cmpnt_afe = snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
     struct snd_soc_component *cmpnt_codec = snd_soc_rtd_to_codec(rtd, 0)->component;
-    struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
-    struct mt8192_afe_private *afe_priv = afe->platform_priv;
+    struct mtk_base_afe *afe;
+    struct mt8192_afe_private *afe_priv;
 
-    if (!cmpnt_afe || !cmpnt_codec || !afe_priv)
+    if (!cmpnt_afe || !cmpnt_codec)
         return -ENODEV;
+    afe = snd_soc_component_get_drvdata(cmpnt_afe);
+    if (!afe || !afe->platform_priv)
+        return -ENODEV;
+    afe_priv = afe->platform_priv;
     mt6359_set_mtkaif_protocol(cmpnt_codec, 2);
     afe_priv->mtkaif_protocol = 2;
     return cannon_mtkaif_calibration(rtd);
@@ -117,6 +125,10 @@ static int cannon_init(struct snd_soc_pcm_runtime *rtd)
 static struct snd_soc_dai_link_component cannon_cpu_dl1 = {
     .name = "11210000.syscon:audio-controller",
     .dai_name = "DL1",
+};
+static struct snd_soc_dai_link_component cannon_cpu_ul1 = {
+    .name = "11210000.syscon:audio-controller",
+    .dai_name = "UL1",
 };
 static struct snd_soc_dai_link_component cannon_cpu_adda = {
     .name = "11210000.syscon:audio-controller",
@@ -192,6 +204,22 @@ static struct snd_soc_dai_link cannon_dai_links[] = {
         .platforms = &cannon_platform,
         .num_platforms = 1,
     },
+    {
+        /* MT8192 UL1_CH1/2 ADDA_UL_CHn controls select the MTKAIF uplink.
+         * The board's physical AIN/DMIC routing stays a DAPM choice.
+         */
+        .name = "Capture_1",
+        .stream_name = "Capture_1",
+        .trigger = { SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE },
+        .dynamic = 1,
+        .capture_only = 1,
+        .cpus = &cannon_cpu_ul1,
+        .num_cpus = 1,
+        .codecs = &snd_soc_dummy_dlc,
+        .num_codecs = 1,
+        .platforms = &cannon_platform,
+        .num_platforms = 1,
+    },
 };
 
 static const struct snd_soc_dapm_widget cannon_widgets[] = {
@@ -215,11 +243,31 @@ static const struct snd_kcontrol_new cannon_controls[] = {
     SOC_DAPM_PIN_SWITCH("Ext_Receiver_Amp"),
 };
 
-static struct snd_soc_card cannon_card = {
+struct cannon_card_state {
+    struct snd_soc_card card;
+    struct snd_soc_dai_link links[ARRAY_SIZE(cannon_dai_links)];
+    struct snd_soc_aux_dev accdet;
+    struct snd_soc_jack jack;
+};
+
+static int cannon_accdet_init(struct snd_soc_component *component)
+{
+    struct cannon_card_state *state = snd_soc_card_get_drvdata(component->card);
+    int ret;
+
+    ret = snd_soc_card_jack_new(component->card, "3.5 mm Headset",
+                               SND_JACK_HEADSET | SND_JACK_BTN_0 | SND_JACK_BTN_1 |
+                               SND_JACK_BTN_2 | SND_JACK_BTN_3, &state->jack);
+    if (ret)
+        return ret;
+    return snd_soc_component_set_jack(component, &state->jack, NULL);
+}
+
+static const struct snd_soc_card cannon_card_template = {
     .name = "cannon-mt6359",
     .owner = THIS_MODULE,
     .dai_link = cannon_dai_links,
-    .num_links = ARRAY_SIZE(cannon_dai_links),
+    .num_links = ARRAY_SIZE(cannon_dai_links) - 1,
     .controls = cannon_controls,
     .num_controls = ARRAY_SIZE(cannon_controls),
     .dapm_widgets = cannon_widgets,
@@ -228,10 +276,46 @@ static struct snd_soc_card cannon_card = {
     .num_dapm_routes = ARRAY_SIZE(cannon_routes),
 };
 
+static void cannon_put_node(void *data)
+{
+    of_node_put(data);
+}
+
 static int cannon_snd_probe(struct platform_device *pdev)
 {
-    cannon_card.dev = &pdev->dev;
-    return devm_snd_soc_register_card(&pdev->dev, &cannon_card);
+    struct device *dev = &pdev->dev;
+    struct cannon_card_state *state;
+    struct device_node *accdet;
+    int ret;
+
+    state = devm_kzalloc(dev, sizeof(*state), GFP_KERNEL);
+    if (!state)
+        return -ENOMEM;
+    state->card = cannon_card_template;
+    memcpy(state->links, cannon_dai_links, sizeof(state->links));
+    state->card.dev = dev;
+    state->card.dai_link = state->links;
+    state->card.num_links = ARRAY_SIZE(state->links) - !enable_capture;
+    state->links[1].playback_only = !enable_capture;
+    snd_soc_card_set_drvdata(&state->card, state);
+
+    if (of_property_present(dev->of_node, "xiaomi,accdet")) {
+        accdet = of_parse_phandle(dev->of_node, "xiaomi,accdet", 0);
+        if (!accdet)
+            return -EINVAL;
+        ret = devm_add_action_or_reset(dev, cannon_put_node, accdet);
+        if (ret)
+            return ret;
+        if (!of_device_is_available(accdet) ||
+            !of_device_is_compatible(accdet, "xiaomi,cannon-mt6359p-accdet"))
+            return -ENODEV;
+        state->accdet.dlc.of_node = accdet;
+        state->accdet.init = cannon_accdet_init;
+        state->card.aux_dev = &state->accdet;
+        state->card.num_aux_devs = 1;
+    }
+
+    return devm_snd_soc_register_card(dev, &state->card);
 }
 
 static const struct of_device_id cannon_snd_of_match[] = {
