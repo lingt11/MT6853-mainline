@@ -19,7 +19,7 @@ Xiaomi cannon · arm64 主线内核适配与 Arch Linux ARM 用户态配套。
 - **USB**：ACM+UAC2 默认路径、UAC2 到内置扬声器桥接、可切换 RNDIS，以及 USB IRQ 调频优化。
 - **电池/充电/RTC**：电量计、充电保护与温控、标准 RTC class 和早期校时。
 - **CPU/GPU/热**：双簇 CPU 调频、Panfrost、GPU 温控、CPU idle 和电源键。
-- **启动**：initramfs 检测 Arch 根文件系统并启动，保留旧根文件系统回退；Arch 用户态支持包覆盖音频 UCM2、Wi-Fi 启停、zram 和辅助工具，面板服务独立维护。
+- **启动**：initramfs 检测 Arch 根文件系统并启动，保留旧根文件系统回退；Arch 用户态支持包覆盖音频 UCM2、Wi-Fi 启停、zram 和辅助工具。
 
 ## 构建
 

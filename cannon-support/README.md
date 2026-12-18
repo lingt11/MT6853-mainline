@@ -18,7 +18,7 @@ Cannon MT6853（Redmi Note 9 5G）Arch Linux ARM 用户态支持包。
 
 ## 不包含
 
-启动镜像、initramfs、内核模块/固件、`load-gauge`/`load-rng`、`/usr/lib/cannon-<版本>`、面板、`/etc/wifi-mac`、NVRAM 和连接凭据。
+启动镜像、initramfs、内核模块/固件、`load-gauge`/`load-rng`、`/usr/lib/cannon-<版本>`、`/etc/wifi-mac`、NVRAM 和连接凭据。
 
 ## 依赖
 
