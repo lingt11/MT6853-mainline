@@ -1,17 +1,46 @@
 #!/bin/bash
 # Only release the Cortex CPU floor for the MT6853 USB IRQ thread.
 set -eu
-irq=$(awk '$NF=="11201000.usb" {sub(/:$/,"",$1); print $1}' /proc/interrupts)
-[[ $irq =~ ^[0-9]+$ ]] || exit 0
+PROC=${CANNON_PROC:-/proc}
+UCLAMPSET=${CANNON_UCLAMPSET:-/usr/bin/uclampset}
+irq=$(awk '$NF=="11201000.usb" {sub(/:$/,"",$1); print $1}' "$PROC/interrupts")
+if ! [[ $irq =~ ^[0-9]+$ ]]; then
+    echo 'USB IRQ 11201000.usb not found' >&2
+    exit 1
+fi
 name=irq/$irq-11201000.usb
-for file in /proc/[0-9]*/comm; do
+for file in "$PROC"/[0-9]*/comm; do
+    [ -r "$file" ] || continue
     read -r task < "$file" 2>/dev/null || continue
     [[ $task == "$name" ]] || continue
     pid=${file%/comm}
     pid=${pid##*/}
-    grep -Eq '^PPid:[[:space:]]+2$' "/proc/$pid/status" || continue
-    grep -q '^uclamp.min ' "/proc/$pid/sched" || exit 0
-    [[ $(cat "$file") == "$name" ]] || exit 1
-    exec /usr/bin/uclampset -m 0 -p "$pid"
+    status="$PROC/$pid/status"
+    sched="$PROC/$pid/sched"
+    [ -r "$status" ] || continue
+    # Verify this is a kernel thread (child of kthreadd), not a user process that reused the name.
+    grep -Eq '^PPid:[[:space:]]+2$' "$status" || continue
+    [ -r "$sched" ] || { echo "missing sched for usb irq thread $pid" >&2; exit 1; }
+    min=$(awk '/^uclamp.min /{print $3; exit}' "$sched")
+    max=$(awk '/^uclamp.max /{print $3; exit}' "$sched")
+    policy=$(awk '/^policy /{print $3; exit}' "$sched")
+    prio=$(awk '/^prio /{print $3; exit}' "$sched")
+    [ -n "$min" ] || { echo "uclamp.min missing for usb irq thread $pid" >&2; exit 1; }
+    if [ "$min" = 0 ]; then
+        echo "usb irq thread $pid already has uclamp.min=0; max=$max policy=$policy prio=$prio"
+        exit 0
+    fi
+    "$UCLAMPSET" -m 0 -p "$pid"
+    min_after=$(awk '/^uclamp.min /{print $3; exit}' "$sched")
+    max_after=$(awk '/^uclamp.max /{print $3; exit}' "$sched")
+    policy_after=$(awk '/^policy /{print $3; exit}' "$sched")
+    prio_after=$(awk '/^prio /{print $3; exit}' "$sched")
+    if [ "$min_after" != 0 ] || [ "$max_after" != "$max" ] || [ "$policy_after" != "$policy" ] || [ "$prio_after" != "$prio" ]; then
+        echo "usb irq thread $pid changed unexpectedly: min=$min_after/$min max=$max_after/$max policy=$policy_after/$policy prio=$prio_after/$prio" >&2
+        exit 1
+    fi
+    echo "usb irq thread $pid uclamp.min 0; max=$max policy=$policy prio=$prio preserved"
+    exit 0
 done
+echo "USB IRQ thread $name not found" >&2
 exit 1

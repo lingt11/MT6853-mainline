@@ -1,0 +1,14 @@
+--- a/ramdisk/init
++++ b/ramdisk/init
+@@ -81,6 +81,11 @@
+  mount --bind /home/archroot /arch || fail arch-root
+  mount --bind /home /arch/home || fail arch-home
+  cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
++ # Match the modules to this boot without overwriting the recovery set.
++ extra=/arch/usr/lib/cannon-@VERSION@
++ mount --bind "$extra/modules" /arch/usr/lib/modules/7.4.0-rc6 || fail modules@VERSION@
++ mount --bind "$extra/load-gauge" /arch/usr/local/lib/cannon-std/load-gauge || fail gauge@VERSION@
++ mount --bind "$extra/load-rng" /arch/usr/local/lib/cannon-rng144/load || fail rng@VERSION@
+  for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
+  exec switch_root /arch /usr/local/sbin/cannon-boot
+ fi

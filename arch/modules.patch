@@ -5,10 +5,10 @@
   mount --bind /home /arch/home || fail arch-home
   cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
 + # Match the modules to this boot without overwriting the recovery set.
-+ extra=/arch/usr/lib/cannon-146
-+ mount --bind "$extra/modules" /arch/usr/lib/modules/7.4.0-rc6 || fail modules146
-+ mount --bind "$extra/load-gauge" /arch/usr/local/lib/cannon-std/load-gauge || fail gauge146
-+ mount --bind "$extra/load-rng" /arch/usr/local/lib/cannon-rng144/load || fail rng146
++ extra=/arch/usr/lib/cannon-147
++ mount --bind "$extra/modules" /arch/usr/lib/modules/7.4.0-rc6 || fail modules147
++ mount --bind "$extra/load-gauge" /arch/usr/local/lib/cannon-std/load-gauge || fail gauge147
++ mount --bind "$extra/load-rng" /arch/usr/local/lib/cannon-rng144/load || fail rng147
   for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
   exec switch_root /arch /usr/local/sbin/cannon-boot
  fi

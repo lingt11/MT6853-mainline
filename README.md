@@ -33,7 +33,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
 - 启用标准 RTC class：`CONFIG_RTC_CLASS=y`、`CONFIG_RTC_SYSTOHC=y`、`RTC_SYSTOHC_DEVICE="rtc0"`。`CONFIG_RTC_HCTOSYS` 保持关闭：cannon_rtc 由 initramfs 后期加载，且硬件 RTC 初始值无效，不能让内核在校验前覆盖系统时间。
 - `cannon_rtc` 改为基于 `platform_device` 的 `rtc_class_ops` 驱动，保留 PMIC 快照一致性、互斥锁、日期范围、失败处理和 Fastboot 重启通知；移除旧 misc 设备注册。
-- Arch 启动早期由 `/usr/local/lib/cannon-rtc24/clock boot` 读取 RTC，仅在系统时钟未初始化且 RTC 日期有效时推进；联网后仍由系统网络校时。
+- Arch 启动早期由 `/usr/lib/cannon/clock boot` 读取 RTC（旧 `/usr/local/lib/cannon-rtc24/clock` 保留为兼容文件），仅在系统时钟未初始化且 RTC 日期有效时推进；联网后仍由系统网络校时。
 - 真机验证：`/sys/class/rtc/rtc0` 名称为 `platform cannon-rtc`，`/dev/rtc0` 为 RTC class 字符设备，`hwclock --show --utc` 成功；首次启动后 RTC 被 SYSTOHC 更新，再次重启时 `clock boot` 日志显示 RTC 与系统时间一致。Fastboot 通知路径本阶段未触发。
 
 ## 内核（Kernel）
@@ -57,3 +57,16 @@ Cannon 默认关闭 2.4 GHz 的 VHT 扩展，保留 5 GHz VHT。需要恢复原�
 启动时 `init` 挂载 devtmpfs/proc/sysfs/configfs，调用 `/usb-init` 创建 ACM+UAC2 gadget，加载基础、PMIC、GPU、输入和调频模块；检测到 Arch rootfs 后把 ramdisk 的 `/wifi13` 复制为 rootfs 的 `/cannon13`，再 `switch_root`。因此更新外置模块时，除 ramdisk 内的副本外，还要同步手机 rootfs 中的 `/cannon13/`、`/usr/lib/modules/<release>/extra/` 和 `/usr/local/lib/cannon-*` 对应副本。
 
 ramdisk 是 gzip 压缩的 newc cpio。重新打包时，boot 镜像头里的 `ramdisk_size` 必须等于压缩后的实际字节数，内核使用的设备树 `linux,initrd-end` 必须等于 `0x47c80000 + ramdisk_size`。**只替换模块导致压缩长度变化时，不能只改 boot 镜像头**：实测 ramdisk 比旧版长 133 字节而 `linux,initrd-end` 仍是旧长度时，内核会截断压缩流末尾，最后被打包的 `wmt_drv.ko` 尾部被截断，`wifi-bringup` 报 `Invalid module format`，Wi‑Fi 和依赖网络的面板都无法启动。当前已验证的 #147 boot 镜像 ramdisk 压缩长度为 `4,787,587` 字节，对应 `linux,initrd-end = 0x48110d83`（`0x47c80000 + 4,787,587`）；若替换模块后压缩长度变化，请重新压缩/补齐到约定长度，或同步更新 boot 镜像头和实际使用的设备树中的 `linux,initrd-end`。修改后重启可核对 `/cannon13/wmt_drv.ko` 能 `modinfo`，以及 `/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us` 是否为 `3000`。
+## 从源码到可用部署（#147）
+
+仓库提供内核补丁、外置模块源码、initramfs 脚本和 Arch 根文件系统配套文件，但**不包含**厂商 Wi-Fi 完整源码、固件、设备私有校准/NVRAM、完整根文件系统或 bootloader。
+
+1. 获取 Linux 7.4-rc6 源码，应用 `kernel/cannon.patch`，使用 `kernel/cannon.config` 构建内核和树内模块；`CONFIG_RUST=y` 需要对应 Rust/bindgen 工具链。
+2. 按 `wifi/README` 的补丁顺序准备厂商 Wi-Fi 源码（`port.patch`、`retry.patch`、`netdev.patch`、`ht24.patch`、`utc-ready.patch`）并构建外置模块；准备好的厂商源码、私有固件和根文件系统不随本仓库分发。
+3. 按 `audio/`、`charge/`、`gauge/` 等目录的 Makefile 构建其余外置模块。修改 `kernel/cannon.config` 后必须 clean 重编所有树内/外置模块，并用 `arch/render.sh` 生成当前版本的 Arch 启动文件。
+4. 将版本化模块树、`load-gauge`、`load-rng` 及校验文件放入目标根文件系统 `/usr/lib/cannon-<版本>/`；按 `arch/README.md` 部署 `cannon-boot`、`clock`、`mac`、`usb-irq` 和 systemd 单元。通用用户态文件可通过 `cannon-support/` 构建安装包。
+5. 将 `arch/modules.patch` 应用到 `ramdisk/init` 后重新打包 initramfs；同步 boot 镜像头和 DTB 的 `linux,initrd-end`。现有 `tune147/pack147.py` 是基于已验证 #146 boot 镜像的**增量打包**，不是从零完整构建 boot 镜像。
+6. 保留已验证的上一版 boot、模块目录和旧脚本作为回退。部署 boot 镜像前需确认目标分区、镜像校验值、回退镜像和中断窗口。
+
+详见 [Arch 部署说明](arch/README.md)、`cannon-support/README.md` 和 `kernel/`、`ramdisk/` 说明。
+

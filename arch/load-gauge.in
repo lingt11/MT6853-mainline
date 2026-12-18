@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd /usr/lib/cannon-@VERSION@/modules/extra
+if [ ! -e /sys/module/cannon_gauge ]; then
+ sha256sum -c ../../gauge.sha256
+ insmod ./cannon_gauge.ko
+fi
+test -r /sys/class/power_supply/battery/capacity
+test -r /sys/class/power_supply/battery/status

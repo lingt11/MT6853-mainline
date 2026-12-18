@@ -6,7 +6,7 @@ Before=usb-audio-bridge.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/cannon-146/usb-irq
+ExecStart=/usr/lib/cannon/usb-irq
 RemainAfterExit=yes
 
 [Install]

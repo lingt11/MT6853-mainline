@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd /usr/lib/cannon-146/modules/extra
+cd /usr/lib/cannon-147/modules/extra
 sha256sum -c ../../rng.sha256
 test -d /sys/module/rng_core || insmod ./rng-core.ko default_quality=0
 test "$(cat /sys/module/rng_core/parameters/default_quality)" = 0

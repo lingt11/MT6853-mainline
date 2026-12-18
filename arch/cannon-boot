@@ -1,0 +1,69 @@
+#!/bin/bash
+# cannon-boot: Ubuntu root PID 1 入口（沿用之前的精简启动方式，不使用 systemd）
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LOG=/var/log/cannon-boot.log
+mount -o remount,rw,suid / 2>/dev/null || true
+say(){ echo "<5>cannon9: $*" >/dev/kmsg 2>/dev/null; echo "$*" >>"$LOG" 2>/dev/null; }
+mkdir -p /run /dev/pts /dev/shm /var/log /tmp
+
+mountpoint -q /run 2>/dev/null || mount -t tmpfs -o size=64m,mode=0755 tmpfs /run
+mountpoint -q /dev/pts 2>/dev/null || mount -t devpts devpts /dev/pts
+mountpoint -q /dev/shm 2>/dev/null || mount -t tmpfs -o size=16m,mode=1777 tmpfs /dev/shm
+mkdir -p /run/sshd /run/svcstate
+if [ "$(uname -r)" = 7.4.0-rc6 ]; then
+    if [ ! -e /dev/rtc0 ] && [ -r /usr/local/lib/cannon-rtc24/cannon_rtc.ko ]; then
+        insmod /usr/local/lib/cannon-rtc24/cannon_rtc.ko >>"$LOG" 2>&1
+    fi
+    if [ -e /dev/rtc0 ]; then
+        /usr/local/lib/cannon-rtc24/clock boot >>"$LOG" 2>&1 || say "RTC unavailable, using network fallback"
+    fi
+fi
+mountpoint -q /home 2>/dev/null || mount -t ext4 -o rw,nosuid,nodev /dev/sdc59 /home 2>/dev/null
+
+ip link set lo up 2>/dev/null
+# Preserve the initramfs ACM function. Rebind before serial sshd starts.
+if [ "$(uname -r)" = 7.4.0-rc6 ] && [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ]; then
+    /usr/local/lib/cannon-av23/usb-audio >>"$LOG" 2>&1 || say "UAC2 setup failed, retaining ACM"
+    [ -d /sys/module/cannon_bl ] || insmod /usr/local/lib/cannon-av23/cannon_bl.ko >>"$LOG" 2>&1 || say "backlight unavailable"
+fi
+
+# 面板/电源等模块（电池/GPU/按键/触摸已在 initramfs 中加载）
+# Load the #28 LVTS cooling build after CPUFreq. Retain stock telemetry as fallback.
+for m in cannon_display cannon_cpufreq cannon_soc; do
+	if [ "$m" = cannon_soc ] && [ ! -d /sys/module/cannon_soc ] &&
+	   [ -d /sys/module/cannon_cpufreq ] && [ "$(uname -r)" = 7.4.0-rc6 ] &&
+	   [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ] &&
+	   [ -r /usr/local/lib/cannon-thermal22/cannon_soc.ko ]; then
+		insmod /usr/local/lib/cannon-thermal22/cannon_soc.ko >>"$LOG" 2>&1 || echo "CPU cooling unavailable, trying original telemetry" >>"$LOG"
+	fi
+	[ -r "/cannon13/$m.ko" ] && [ ! -d "/sys/module/$m" ] && insmod "/cannon13/$m.ko" >>"$LOG" 2>&1
+done
+if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
+	[ ! -d /sys/module/cannon_charge ] && insmod /cannon13/cannon_charge.ko guard=1 >>"$LOG" 2>&1
+fi
+
+if [ -d /sys/class/devfreq/13000000.gpu ] && [ ! -d /sys/module/cannon_gpu_temp ] &&
+   [ "$(uname -r)" = 7.4.0-rc6 ] && [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ]; then
+    insmod /usr/local/lib/cannon-av23/cannon_gpu_temp.ko >>"$LOG" 2>&1 || say "GPU thermal unavailable"
+fi
+
+# WiFi 硬件/NVRAM 由 cannon-wifi.service 启动；MAC 配置也在该单元中执行。
+# 连接和 DHCP 仍由 NetworkManager 管理。
+# 串口输出一次 WiFi 结果，便于在 SSH 未就绪时排查（不影响握手）
+(
+	sleep 25
+	st=$(cat /run/wifi-state 2>/dev/null)
+	addr=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2; exit}')
+	echo "cannon9: wifi-state=$st wlan0=$addr" >/dev/ttyGS0 2>/dev/null
+) &
+
+
+
+# 串口 ACM 恢复通道（dev.sh 握手）
+i=0
+while [ $i -lt 50 ] && [ ! -c /dev/ttyGS0 ]; do sleep 0.1; i=$((i+1)); done
+if [ -c /dev/ttyGS0 ] && [ -x /usr/local/sbin/cannon-acm ]; then
+    setsid /usr/local/sbin/cannon-acm >/dev/null 2>&1 &
+fi
+
+exec /lib/systemd/systemd

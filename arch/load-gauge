@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd /usr/lib/cannon-146/modules/extra
+cd /usr/lib/cannon-147/modules/extra
 if [ ! -e /sys/module/cannon_gauge ]; then
  sha256sum -c ../../gauge.sha256
  insmod ./cannon_gauge.ko

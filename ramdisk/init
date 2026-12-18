@@ -112,6 +112,11 @@ else
  fi
 fi
 if [ "$ubuntu_ok" = 1 ]; then
+ if [ -d /modules/lib/modules ]; then
+  mkdir -p /newroot/lib/modules
+  rm -rf /newroot/lib/modules/7.4.0-rc6
+  cp -a /modules/lib/modules/7.4.0-rc6 /newroot/lib/modules/ || say "modules copy failed"
+ fi
  mkdir -p /newroot/home
  mount --move /home /newroot/home || mount --bind /home /newroot/home || fail home-move
  rm -rf /newroot/cannon13
