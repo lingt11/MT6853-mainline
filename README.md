@@ -2,7 +2,7 @@
 
 Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
-本仓库只维护当前最终的**内核侧**内容和 `ramdisk/`：内核补丁、设备树/config、外置内核模块和 initramfs 脚本。仓库不包含手机用户态配置、面板、Denial/NetworkManager/PipeWire 配置或发布镜像。
+本仓库只维护当前最终的**内核侧**内容和 `ramdisk/`：内核补丁、设备树/config、外置内核模块和 initramfs 脚本。内核与 ramdisk 分开构建、分开打包；仓库不包含手机用户态配置、面板、Denial/NetworkManager/PipeWire 配置或发布镜像。
 
 ## 仓库内容
 
@@ -26,6 +26,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **电池/RTC/充电**：`cannon_gauge` 只读电量/电流；MT6359P RTC 经 PMIC 共享访问；`cannon_charge` 默认启用 guard，`thermal_guard` 默认开启并注册 `cannon-batt-charge` 温区和 `cannon-chg-inhibit` cooling。
 - **电源键**：`cannon_keys` 对 PMIC 读失败清空消抖状态，非 s2idle 挂起被拒绝，模块加载和输入设备注册实机正常。
 - **CPU idle**：DTS 只保留有固件交接依据的 `WFI`、`cpuoff_l`、`clusteroff_l`，保留正常 CPU/cluster idle。
+- **CPU 调频**：`cannon_cpufreq` 两簇（CPU0–5 / CPU6–7）使用 schedutil，`transition_latency` 当前声明为 2 ms（schedutil 默认更新间隔 3 ms），避免 PMIC VPROC/VSRAM 调压路径在负载波动时被每秒调用上千次、`sugov` 线程长时间占用 CPU。
 
 ## #145 真机更新
 
@@ -39,16 +40,26 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - 只读 loop 挂载遇到 EBUSY 时，仅对底层只读设备兼容 Android APEX 的打开方式。开启 eBPF JIT、IPv4/IPv6 策略路由和 Panfrost 时间线同步。Arch 上已实测 Droidloom 报告 Android ready。
 - Wi-Fi 地址通知先核对网卡操作表，避免把 Android 虚拟 wlan0 的私有数据当作实体网卡数据。两处启动模块副本均须更新，已验证 Android 启动后可新建 SSH 连接。
 - `rng/` 提供 MT6853 固件随机数驱动及 #144 所需的外置 rng-core。按下述外置模块方式编译，先加载 `rng-core.ko default_quality=0`，再加载 `cannon_trng.ko`。此配置不给硬件源计入熵。内核已有 HW_RANDOM 时使用内核自带的核心。Android 的 ueventd 需在启动后收到设备通知才能创建 /dev/hw_random。
-- DTB 对应该次 Wi-Fi 修正版的 ramdisk。重新打包时须按实际压缩长度更新 `linux,initrd-end`，即起始地址加字节数。
+- DTB 对应该次 Wi-Fi 修正版的 ramdisk。重新打包时须按实际压缩长度更新 `linux,initrd-end`，即起始地址加字节数；具体见下文「ramdisk（initramfs）」。
 
-## 构建
+## 内核（Kernel）
 
 基础内核来自 Linux 7.4-rc6，使用 `kernel/cannon.patch`、`kernel/cannon.config` 和 `kernel/cannon-linux.dtb`，构建参数为 `ARCH=arm64 LLVM=1`。
 
-将 `kernel/cannon.patch` 应用到 Linux 7.4-rc6 对应源码树，使用 `kernel/cannon.config` 作为配置，并编译 `kernel/cannon-linux.dts` 生成 DTB；按 `ARCH=arm64 LLVM=1` 构建 Image.gz 和树内模块。
+将 `kernel/cannon.patch` 应用到 Linux 7.4-rc6 对应源码树，使用 `kernel/cannon.config` 作为配置，并编译 `kernel/cannon-linux.dts` 生成 DTB；按 `ARCH=arm64 LLVM=1` 构建 Image.gz 和树内模块。由于启用了 `CONFIG_RUST=y`，构建机需要 `rustc` 1.100、`bindgen` 0.73.2 和 `rust-src` 组件。
 
 外置模块目录内附各自 Makefile，可针对同一内核构建树执行 `make ARCH=arm64 LLVM=1 M=<模块目录> modules`；带符号依赖的模块按各目录 Makefile 传入 `KBUILD_EXTRA_SYMBOLS`。修改 `kernel/cannon.config` 后必须 clean 重编全部树内/外置模块并同步 ramdisk 模块树，否则可能出现 `CONFIG_MODVERSIONS` 不匹配或结构布局不一致。
 
-无线移植基于 AOSP-on-Cannon 5750945，并依次应用 `wifi/port.patch`、`wifi/retry.patch`、`wifi/netdev.patch`、`wifi/ht24.patch`；厂商 Wi‑Fi 驱动、固件、WMT 符号、完整上游源码和手机根文件系统需自行准备。本仓库不包含用户态启动脚本和发布镜像。
+`cpufreq/cannon_cpufreq.c` 的 `transition_latency` 当前为 2 ms，schedutil 的 `rate_limit_us` 对应为 3 ms；改回较小值会让 `sugov` 在内核负载波动时明显升高。
+
+无线移植基于 AOSP-on-Cannon 5750945，并依次应用 `wifi/port.patch`、`wifi/retry.patch`、`wifi/netdev.patch`、`wifi/ht24.patch`；厂商 Wi‑Fi 驱动、固件、WMT 符号、完整上游源码和手机根文件系统需自行准备。
 
 Cannon 默认关闭 2.4 GHz 的 VHT 扩展，保留 5 GHz VHT。需要恢复原先的 2.4 GHz 扩展时，在驱动读取的 `wifi.cfg` 中设置 `VhtIeIn2G 1`，重新加载驱动后生效。可在 `/proc/net/wlan/cfg` 查看 `D:VhtIeIn2G`。
+
+## ramdisk（initramfs）
+
+`ramdisk/` 维护 initramfs 脚本（`init`、`usb-init`、`wifi-start`、`cannon-stage2`），initramfs 内的模块树来自内核和外置模块构建产物。它与内核分开构建：修改 `ramdisk/` 脚本或替换模块不需要重编内核，但修改内核配置/模块后必须重编并同步 ramdisk 中的对应 `.ko`。
+
+启动时 `init` 挂载 devtmpfs/proc/sysfs/configfs，调用 `/usb-init` 创建 ACM+UAC2 gadget，加载基础、PMIC、GPU、输入和调频模块；检测到 Arch rootfs 后把 ramdisk 的 `/wifi13` 复制为 rootfs 的 `/cannon13`，再 `switch_root`。因此更新外置模块时，除 ramdisk 内的副本外，还要同步手机 rootfs 中的 `/cannon13/`、`/usr/lib/modules/<release>/extra/` 和 `/usr/local/lib/cannon-*` 对应副本。
+
+ramdisk 是 gzip 压缩的 newc cpio。重新打包时，boot 镜像头里的 `ramdisk_size` 必须等于压缩后的实际字节数，内核使用的设备树 `linux,initrd-end` 必须等于 `0x47c80000 + ramdisk_size`。**只替换模块导致压缩长度变化时，不能只改 boot 镜像头**：实测 ramdisk 比旧版长 133 字节而 `linux,initrd-end` 仍是旧长度时，内核会截断压缩流末尾，最后被打包的 `wmt_drv.ko` 尾部被截断，`wifi-bringup` 报 `Invalid module format`，Wi‑Fi 和依赖网络的面板都无法启动。当前已验证的 boot 镜像 ramdisk 压缩长度为 `4,773,497` 字节，对应 `linux,initrd-end = 0x4810d679`（`0x47c80000 + 4,773,497`）；若替换模块后压缩长度变化，请重新压缩/补齐到约定长度，或同步更新 boot 镜像头和实际使用的设备树中的 `linux,initrd-end`。修改后重启可核对 `/cannon13/wmt_drv.ko` 能 `modinfo`，以及 `/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us` 是否为 `3000`。
