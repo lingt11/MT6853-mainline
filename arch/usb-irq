@@ -1,0 +1,17 @@
+#!/bin/bash
+# Only release the Cortex CPU floor for the MT6853 USB IRQ thread.
+set -eu
+irq=$(awk '$NF=="11201000.usb" {sub(/:$/,"",$1); print $1}' /proc/interrupts)
+[[ $irq =~ ^[0-9]+$ ]] || exit 0
+name=irq/$irq-11201000.usb
+for file in /proc/[0-9]*/comm; do
+    read -r task < "$file" 2>/dev/null || continue
+    [[ $task == "$name" ]] || continue
+    pid=${file%/comm}
+    pid=${pid##*/}
+    grep -Eq '^PPid:[[:space:]]+2$' "/proc/$pid/status" || continue
+    grep -q '^uclamp.min ' "/proc/$pid/sched" || exit 0
+    [[ $(cat "$file") == "$name" ]] || exit 1
+    exec /usr/bin/uclampset -m 0 -p "$pid"
+done
+exit 1

@@ -13,6 +13,10 @@ static const enum power_supply_property fields[] = {
 
 extern int cannon_pmic_read16(u16 reg);
 #define DESIGN_UAH 5000000
+/* Use a measured full charge only when supplied at module load. */
+static int full_uah = DESIGN_UAH;
+module_param(full_uah, int, 0444);
+MODULE_PARM_DESC(full_uah, "Calibrated full charge in uAh (default 5000000)");
 static int soc = -1, last_status = -1;
 static int remaining = -1, avg_ua, raw_car;
 static bool anchored, avg_valid;
@@ -57,7 +61,7 @@ static int seed(int uv, int ua, int temp)
 					 -2000, 2000);
 	}
 	q = (lookup(t, mv10, 0) * (span - w) + lookup(t+1, mv10, 0) * w) / span;
-	return DESIGN_UAH - div_s64((s64)q * DESIGN_UAH, 50410);
+	return full_uah - div_s64((s64)q * full_uah, 50410);
 }
 
 /* CURRENT_NOW latches CAR under the parent driver's lock. No PMIC writes
@@ -101,7 +105,7 @@ static int integrate(void)
 			nah += residue;
 			uah = div_s64(nah, 1000);
 			residue = nah - uah * 1000;
-			WRITE_ONCE(remaining, clamp_t(s64, remaining + uah, 0, DESIGN_UAH));
+			WRITE_ONCE(remaining, clamp_t(s64, remaining + uah, 0, full_uah));
 		} else {
 			WRITE_ONCE(avg_valid, false);
 			residue = 0;
@@ -121,10 +125,10 @@ static void refresh(struct work_struct *work)
 	if (!power_supply_get_property(charger, POWER_SUPPLY_PROP_STATUS, &v))
 		state = v.intval;
 	if (!integrate() && state == POWER_SUPPLY_STATUS_FULL) {
-		WRITE_ONCE(remaining, DESIGN_UAH);
+		WRITE_ONCE(remaining, full_uah);
 		residue = 0;
 	}
-	next = DIV_ROUND_CLOSEST(remaining, DESIGN_UAH / 100);
+	next = DIV_ROUND_CLOSEST(remaining * 100, full_uah);
 	if (next != READ_ONCE(soc) || state != last_status) {
 		WRITE_ONCE(soc, next);
 		last_status = state;
@@ -149,8 +153,10 @@ static int read_field(struct power_supply *psy, const struct power_supply_ext *e
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LIPO;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = DESIGN_UAH;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = full_uah;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		if (!READ_ONCE(avg_valid))
@@ -184,6 +190,9 @@ static int __init gauge_start(void)
 {
 	int ret = -ENODEV;
 
+	if (full_uah < DESIGN_UAH / 5 || full_uah > DESIGN_UAH)
+		return -EINVAL;
+
 	bat = power_supply_get_by_name("battery");
 	charger = power_supply_get_by_name("charger");
 	if (bat && charger) {
@@ -192,7 +201,7 @@ static int __init gauge_start(void)
 			release_supplies();
 			return ret;
 		}
-		soc = DIV_ROUND_CLOSEST(remaining, DESIGN_UAH / 100);
+		soc = DIV_ROUND_CLOSEST(remaining * 100, full_uah);
 		INIT_DELAYED_WORK(&poll_work, refresh);
 		ret = power_supply_register_extension(bat, &ext, &charger->dev, NULL);
 	}
