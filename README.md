@@ -7,6 +7,7 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - `kernel/`：Linux 7.4-rc6 的 MT6853 补丁、`cannon.config`、`cannon-linux.dts`、`cannon-linux.dtb`。
 - `audio/`、`backlight/`、`bt/`、`charge/`、`cpufreq/`、`display/`、`gauge/`、`gpu/`、`input/`、`rtc/`、`soc/`、`wifi/`：外置内核模块源码、设备树 overlay 和构建脚本。
 - `ramdisk/`：initramfs 的 `init`、`usb-init`、`wifi-start`、`cannon-stage2`。
+- `cannon-support/`：Arch 用户态支持包源码（Wi-Fi、音频、USB 桥、zram、辅助工具和 UCM2）。
 - 修改内核配置后必须 clean 重编全部树内/外置模块并同步 ramdisk 模块树，避免 `CONFIG_MODVERSIONS` 不匹配或结构布局不一致。
 
 ## 已完成适配

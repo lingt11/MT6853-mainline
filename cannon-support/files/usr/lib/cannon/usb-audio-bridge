@@ -1,0 +1,197 @@
+#!/usr/bin/python3
+"""Bridge only while the USB host has enabled its playback endpoint."""
+import ctypes as c
+import errno
+import os
+import pwd
+import select
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+USAGE = 'usage: usb-audio-bridge start|stop|run|check|session'
+if sys.argv[1:] in (['start'], ['stop']):
+    os.execl('/usr/bin/systemctl', 'systemctl', sys.argv[1], 'usb-audio-bridge.service')
+if sys.argv[1:] not in (['run'], ['check'], ['session']):
+    sys.exit(USAGE)
+
+CONFIG_PATH = Path(os.environ.get('CANNON_USB_BRIDGE_CONFIG', '/etc/cannon/usb-audio-bridge.conf'))
+USB_SOURCE = 'alsa_input.platform-11201000.usb.stereo-fallback'
+
+def load_config():
+    cfg = {}
+    try:
+        lines = CONFIG_PATH.read_text().splitlines()
+    except OSError as exc:
+        raise RuntimeError(f'cannot read {CONFIG_PATH}: {exc}') from exc
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if '=' not in line:
+            raise RuntimeError(f'invalid config line in {CONFIG_PATH}: {line!r}')
+        key, value = line.split('=', 1)
+        cfg[key.strip()] = value.strip()
+    user = os.environ.get('CANNON_DESKTOP_USER', cfg.get('desktop_user', '')).strip()
+    sink = os.environ.get('CANNON_SPEAKER_SINK', cfg.get('speaker_sink', '')).strip()
+    if not user:
+        raise RuntimeError(f'desktop_user is missing in {CONFIG_PATH}')
+    if not sink:
+        raise RuntimeError(f'speaker_sink is missing in {CONFIG_PATH}')
+    return user, sink
+
+def resolve_session(user, sink):
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError as exc:
+        raise RuntimeError(f'configured desktop_user does not exist: {user}') from exc
+    if pw.pw_uid == 0:
+        raise RuntimeError('configured desktop_user must not be root')
+    runtime = Path(f'/run/user/{pw.pw_uid}')
+    socket = runtime / 'pipewire-0'
+    try:
+        runtime_st = runtime.stat()
+    except OSError as exc:
+        raise RuntimeError(f'desktop runtime directory missing: {runtime}') from exc
+    if runtime_st.st_uid != pw.pw_uid:
+        raise RuntimeError(f'{runtime} owner UID {runtime_st.st_uid} does not match {user} UID {pw.pw_uid}')
+    try:
+        sock_st = socket.stat()
+    except OSError as exc:
+        raise RuntimeError(f'PipeWire socket missing: {socket}') from exc
+    if not stat.S_ISSOCK(sock_st.st_mode):
+        raise RuntimeError(f'not a PipeWire socket: {socket}')
+    if sock_st.st_uid != pw.pw_uid:
+        raise RuntimeError(f'{socket} owner UID {sock_st.st_uid} does not match {user} UID {pw.pw_uid}')
+    if not Path(pw.pw_dir).is_dir():
+        raise RuntimeError(f'desktop home directory missing: {pw.pw_dir}')
+    return {'user': user, 'uid': pw.pw_uid, 'gid': pw.pw_gid, 'home': pw.pw_dir,
+            'runtime': str(runtime), 'sink': sink}
+
+def check_session():
+    user, sink = load_config()
+    session = resolve_session(user, sink)
+    print(f"user={session['user']} uid={session['uid']} gid={session['gid']} runtime={session['runtime']} sink={session['sink']}")
+
+if sys.argv[1:] == ['session']:
+    try:
+        check_session()
+    except RuntimeError as exc:
+        print(f'usb-audio-bridge: {exc}', file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
+a = c.CDLL('libasound.so.2')
+a.snd_strerror.restype = c.c_char_p
+a.snd_ctl_elem_value_get_integer.restype = c.c_long
+
+def check(n):
+    if n < 0:
+        raise OSError(-n, a.snd_strerror(n).decode())
+    return n
+
+ctl, key, value, event = [c.c_void_p() for _ in range(4)]
+check(a.snd_ctl_open(c.byref(ctl), b'hw:UAC2Gadget', 1))
+check(a.snd_ctl_elem_id_malloc(c.byref(key)))
+check(a.snd_ctl_elem_value_malloc(c.byref(value)))
+check(a.snd_ctl_event_malloc(c.byref(event)))
+a.snd_ctl_elem_id_set_interface(key, 3)  # PCM
+a.snd_ctl_elem_id_set_name(key, b'Capture Rate')
+a.snd_ctl_elem_value_set_id(value, key)
+check(a.snd_ctl_subscribe_events(ctl, 1))
+
+def rate():
+    check(a.snd_ctl_elem_read(ctl, value))
+    return a.snd_ctl_elem_value_get_integer(value, 0)
+
+class PollFD(c.Structure):
+    _fields_ = [('fd', c.c_int), ('events', c.c_short), ('revents', c.c_short)]
+
+poll = select.poll()
+count = check(a.snd_ctl_poll_descriptors_count(ctl))
+fds = (PollFD * count)()
+if not count or check(a.snd_ctl_poll_descriptors(ctl, fds, count)) != count:
+    sys.exit('missing ALSA descriptors')
+for item in fds:
+    poll.register(item.fd, item.events)
+if sys.argv[1] == 'check':
+    print('Capture Rate', rate())
+    sys.exit()
+
+try:
+    _user, _sink = load_config()
+except RuntimeError as exc:
+    print(f'usb-audio-bridge: {exc}', file=sys.stderr)
+    sys.exit(1)
+
+props = '{ node.dont-fallback = true }'
+child = pidfd = None
+session = None
+session_warned = False
+while True:
+    hz = rate()
+    timeout = None
+    if child and (not hz or child.poll() is not None):
+        poll.unregister(pidfd)
+        os.close(pidfd)
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        print('USB bridge stopped', child.returncode, flush=True)
+        child = pidfd = None
+        if hz:
+            timeout = 1500  # PipeWire may still be starting
+    elif hz and not child:
+        if session is None:
+            try:
+                user, sink = load_config()
+                session = resolve_session(user, sink)
+            except RuntimeError as exc:
+                if not session_warned:
+                    print(f'usb-audio-bridge: waiting for desktop session: {exc}', flush=True)
+                    session_warned = True
+                timeout = 5000
+            else:
+                session_warned = False
+        if session is not None:
+            print('USB bridge started', hz, flush=True)
+            cmd = ['/usr/bin/pw-loopback', '-n', 'cannon-uac2', '-c', '2',
+                   '-C', USB_SOURCE, '-P', session['sink'],
+                   '-i', props, '-o', props]
+            try:
+                child = subprocess.Popen(cmd, user=session['uid'], group=session['gid'],
+                                         extra_groups=[],
+                                         env=dict(XDG_RUNTIME_DIR=session['runtime'],
+                                                  HOME=session['home']))
+                pidfd = os.pidfd_open(child.pid)
+                poll.register(pidfd, select.POLLIN)
+            except Exception as exc:
+                print(f'usb-audio-bridge: failed to start pw-loopback: {exc}', flush=True)
+                child = pidfd = None
+                session = None
+                timeout = 5000
+    elif not child and session is None:
+        try:
+            user, sink = load_config()
+            session = resolve_session(user, sink)
+            session_warned = False
+        except RuntimeError as exc:
+            if not session_warned:
+                print(f'usb-audio-bridge: waiting for desktop session: {exc}', flush=True)
+                session_warned = True
+            timeout = 5000
+    for fd, flags in poll.poll(timeout):
+        if fd == pidfd:
+            continue
+        if flags & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+            sys.exit('USB control disconnected')
+        while True:
+            n = a.snd_ctl_read(ctl, event)
+            if n in (0, -errno.EAGAIN):
+                break
+            check(n)

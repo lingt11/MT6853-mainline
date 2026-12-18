@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+test -b /dev/zram0
+if grep -q '^/dev/zram0 ' /proc/swaps; then exit 0; fi
+if [ "$(cat /sys/block/zram0/disksize)" = 0 ]; then
+ echo lz4 >/sys/block/zram0/comp_algorithm
+ echo 3221225472 >/sys/block/zram0/disksize
+ mkswap -L cannon-zram /dev/zram0
+fi
+swapon --priority 150 /dev/zram0

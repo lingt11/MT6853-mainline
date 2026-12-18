@@ -1,0 +1,13 @@
+[Unit]
+Description=Cannon bounded startup time fallback
+After=local-fs.target systemd-logind.service dbus.socket
+Wants=systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/cannon/cannon-init.sh
+TimeoutStartSec=90
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

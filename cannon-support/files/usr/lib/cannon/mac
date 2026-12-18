@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+import os,re,sys,subprocess
+from pathlib import Path
+mac=Path('/etc/wifi-mac').read_text().strip().lower()
+if not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',mac) or int(mac[:2],16)&1 or mac=='00:00:00:00:00:00':
+    raise SystemExit('invalid /etc/wifi-mac')
+if sys.argv[1]=='config':
+    p=Path('/lib/firmware/wifi.cfg').resolve(strict=True)
+    old=p.read_text()
+    entries=[l for l in old.splitlines() if not re.match(r'^\s*(MacOverride|MacAddr)(?:\s|=)',l)]
+    new='\n'.join(entries).rstrip()+'\nMacOverride 1\nMacAddr '+mac+'\n'
+    if old!=new:
+        tmp=p.with_name('wifi.cfg.cannon-new')
+        with tmp.open('x') as out:
+            out.write(new)
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.chmod(p.stat().st_mode & 0o777)
+        tmp.replace(p)
+elif sys.argv[1]=='pre-up':
+    p=Path('/sys/class/net/wlan0/address')
+    if p.read_text().strip()!=mac:
+        subprocess.run(['ip','link','set','wlan0','down'],check=True)
+        subprocess.run(['ip','link','set','wlan0','address',mac],check=True)
+    if p.read_text().strip()!=mac: raise SystemExit('MAC readback failed')
+else:
+    raise SystemExit('config or pre-up')
+

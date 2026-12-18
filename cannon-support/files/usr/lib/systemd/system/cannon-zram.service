@@ -1,0 +1,14 @@
+[Unit]
+Description=Cannon LZ4 compressed swap
+ConditionPathExists=/proc/swaps
+ConditionPathExists=/sys/block/zram0
+After=local-fs.target
+Before=droidloomd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/cannon/zram
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Cannon USB IRQ utilization floor
+ConditionPathExists=/proc/sys/kernel/sched_util_clamp_min_rt_default
+After=systemd-modules-load.service
+Before=usb-audio-bridge.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/cannon/usb-irq
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

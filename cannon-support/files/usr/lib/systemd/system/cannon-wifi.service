@@ -1,0 +1,17 @@
+[Unit]
+Description=Cannon Wi-Fi hardware and NVRAM bringup
+After=local-fs.target systemd-modules-load.service
+Before=cannon-bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStartPre=/bin/sh -c 'if [ -s /etc/wifi-mac ]; then /usr/lib/cannon/mac config; fi'
+ExecStart=/usr/lib/cannon/wifi-bringup
+TimeoutStartSec=150
+Restart=no
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

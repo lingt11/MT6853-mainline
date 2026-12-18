@@ -1,0 +1,234 @@
+#!/bin/sh
+# Bring up the MT6853 WiFi hardware/NVRAM only; NetworkManager handles association.
+# Stages are written atomically to /run/cannon-wifi.state; /run/wifi-state stays compatible.
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+RUN_DIR=${CANNON_RUN_DIR:-/run}
+CANNON13=${CANNON13_DIR:-/cannon13}
+SYS_CLASS_NET=${CANNON_SYS_CLASS_NET:-/sys/class/net}
+SYS_MODULE=${CANNON_SYS_MODULE:-/sys/module}
+PROC_DIR=${CANNON_PROC_DIR:-/proc}
+WMTLOADER=${CANNON_WMTLOADER:-/usr/local/bin/wmtloader}
+MTK_LAUNCHER=${CANNON_MTK_LAUNCHER:-/usr/local/bin/mtk_launcher}
+PYTHON=${CANNON_PYTHON:-/usr/bin/python3}
+MAC_TOOL=${CANNON_MAC_TOOL:-/usr/lib/cannon/mac}
+MAC_FILE=${CANNON_WIFI_MAC_FILE:-/etc/wifi-mac}
+NVRAM_FILE=${CANNON_NVRAM:-$CANNON13/WIFI_NVRAM}
+WMTWIFI_DEV=${CANNON_WMTWIFI_DEV:-/dev/wmtWifi}
+STPWMT_DEV=${CANNON_STPWMT_DEV:-/dev/stpwmt}
+LAUNCHER_LOG=${CANNON_LAUNCHER_LOG:-$RUN_DIR/launcher.log}
+IP=${CANNON_IP:-ip}
+INSMOD=${CANNON_INSMOD:-insmod}
+LOCK_WAIT=${CANNON_LOCK_WAIT:-30}
+LAUNCHER_WAIT=${CANNON_LAUNCHER_WAIT:-60}
+WLAN_WAIT=${CANNON_WLAN_WAIT:-30}
+STPWMT_WAIT=${CANNON_STPWMT_WAIT:-10}
+WMTWIFI_WAIT=${CANNON_WMTWIFI_WAIT:-15}
+SERVICE_NAME=${CANNON_WIFI_SERVICE:-cannon-wifi.service}
+STATE_FILE="$RUN_DIR/cannon-wifi.state"
+COMPAT_FILE="$RUN_DIR/wifi-state"
+MARKER="$RUN_DIR/wifi13-started"
+
+mkdir -p "$RUN_DIR" || { echo "cannot create $RUN_DIR" >&2; exit 1; }
+
+log() {
+    if [ -w /dev/kmsg ]; then echo "<5>cannon13: $*" >/dev/kmsg 2>/dev/null || true; fi
+    echo "$*"
+}
+state() {
+    stage=$1; message=$2; error=${3:-}
+    tmp="$COMPAT_FILE.tmp.$$"
+    printf '%s\n' "$message" > "$tmp" || return 1
+    mv -f "$tmp" "$COMPAT_FILE" || return 1
+    tmp="$STATE_FILE.tmp.$$"
+    { printf 'stage=%s\nmessage=%s\nerror=%s\n' "$stage" "$message" "$error"; } > "$tmp" || return 1
+    mv -f "$tmp" "$STATE_FILE" || return 1
+    log "$message"
+}
+fail() {
+    err=$*
+    state failed "failed: $err" "$err" || true
+    exit 1
+}
+
+# A process can only hold the lock while it is actually working; a failed run leaves no directory marker.
+exec 9>"$RUN_DIR/wifi-bringup.lock" || { echo "cannot open wifi bring-up lock" >&2; exit 1; }
+if ! flock -w "$LOCK_WAIT" 9; then
+    echo "wifi bring-up lock busy after ${LOCK_WAIT}s" >&2
+    exit 1
+fi
+
+module_loaded() {
+    m=$1
+    [ -d "$SYS_MODULE/$(printf '%s' "$m" | tr '-' '_')" ] || [ -d "$SYS_MODULE/$m" ]
+}
+wlan_present() { [ -d "$SYS_CLASS_NET/wlan0" ]; }
+mtk_pids() {
+    for f in "$PROC_DIR"/[0-9]*/comm; do
+        [ -r "$f" ] || continue
+        read -r c < "$f" 2>/dev/null || continue
+        if [ "$c" = mtk_launcher ]; then echo "${f%/comm}"; fi
+    done
+}
+mtk_in_service() {
+    pid=${1##*/}
+    [ -r "$PROC_DIR/$pid/cgroup" ] && grep -q "$SERVICE_NAME" "$PROC_DIR/$pid/cgroup" 2>/dev/null
+}
+read_mac_file() { awk 'NR==1{print tolower($1)}' "$1"; }
+
+LIVE_ERROR=''
+check_live_runtime() {
+    LIVE_ERROR=''
+    wlan_present || { LIVE_ERROR='wlan0 absent'; return 1; }
+    [ -e "$SYS_CLASS_NET/wlan0/device/driver" ] || { LIVE_ERROR='wlan0 driver binding missing'; return 1; }
+    module_loaded wlan_drv_gen4m || { LIVE_ERROR='wlan_drv_gen4m not loaded'; return 1; }
+    first_pid=$(mtk_pids | head -n 1 || true)
+    [ -n "$first_pid" ] || { LIVE_ERROR='mtk_launcher not running'; return 1; }
+    mtk_in_service "$first_pid" || { LIVE_ERROR='mtk_launcher not in '"$SERVICE_NAME"' cgroup'; return 1; }
+    return 0
+}
+HEALTH_ERROR=''
+check_health() {
+    HEALTH_ERROR=''
+    check_live_runtime || { HEALTH_ERROR=$LIVE_ERROR; return 1; }
+    [ -r "$STATE_FILE" ] || { HEALTH_ERROR='prior bring-up state missing'; return 1; }
+    stage=$(awk -F= '$1=="stage"{print $2; exit}' "$STATE_FILE" 2>/dev/null || true)
+    [ "$stage" = ready ] || { HEALTH_ERROR="prior bring-up stage is ${stage:-unknown}"; return 1; }
+    if [ -s "$MAC_FILE" ]; then
+        [ -r "$SYS_CLASS_NET/wlan0/address" ] || { HEALTH_ERROR='wlan0 address unreadable'; return 1; }
+        actual=$(cat "$SYS_CLASS_NET/wlan0/address" 2>/dev/null || true)
+        expected=$(read_mac_file "$MAC_FILE" 2>/dev/null || true)
+        [ -n "$expected" ] || { HEALTH_ERROR='fixed MAC file invalid'; return 1; }
+        [ "$actual" = "$expected" ] || { HEALTH_ERROR='fixed MAC mismatch'; return 1; }
+    fi
+    return 0
+}
+
+# If wlan0 is already present, never upload or power-cycle a second time.
+if wlan_present; then
+    if check_health; then
+        state ready 'wlan0 ready for NetworkManager' || exit 1
+        exit 0
+    fi
+    fail "wlan0 exists but $HEALTH_ERROR; refusing reinitialization; normal reboot if state is half-initialized"
+fi
+
+# A leftover marker is diagnostic only, never proof of success.
+if [ -d "$MARKER" ]; then
+    fail "stale $MARKER marker without wlan0; refusing automatic reinitialization; normal reboot required"
+fi
+if [ -n "$(mtk_pids | head -n 1 || true)" ]; then
+    fail 'mtk_launcher already running without wlan0; shared WMT half-initialized; normal reboot required'
+fi
+
+state initializing 'checking Wi-Fi prerequisites'
+module_loaded cannon_battery || fail 'cannon_battery module not loaded'
+[ -s "$NVRAM_FILE" ] || fail "missing or empty required NVRAM: $NVRAM_FILE"
+nvram_bytes=$(wc -c < "$NVRAM_FILE" 2>/dev/null | tr -d '[:space:]' || true)
+case "$nvram_bytes" in ''|*[!0-9]*|0) fail "invalid or empty NVRAM size: $NVRAM_FILE";; esac
+[ -x "$WMTLOADER" ] || fail "missing WMT loader: $WMTLOADER"
+[ -x "$MTK_LAUNCHER" ] || fail "missing WMT launcher: $MTK_LAUNCHER"
+[ -x "$PYTHON" ] || fail "missing python: $PYTHON"
+
+for m in cannon_btif_bind btif cannon_conn cannon_emi wmt_drv wmt_chrdev_wifi; do
+    if module_loaded "$m"; then continue; fi
+    state initializing "loading $m"
+    "$INSMOD" "$CANNON13/$m.ko" || fail "failed to load module: $m"
+    module_loaded "$m" || fail "module did not appear after insmod: $m"
+done
+
+state initializing 'initializing WMT'
+"$WMTLOADER" || fail 'wmtloader failed'
+i=0
+while [ ! -c "$STPWMT_DEV" ]; do
+    [ "$i" -lt "$STPWMT_WAIT" ] || fail "timed out waiting for $STPWMT_DEV"
+    sleep 1; i=$((i+1))
+done
+
+if [ -n "$(mtk_pids | head -n 1 || true)" ]; then
+    fail 'mtk_launcher appeared before start; refusing a second launcher'
+fi
+state initializing 'waiting for MCU'
+setsid "$MTK_LAUNCHER" > "$LAUNCHER_LOG" 2>&1 9>&- &
+i=0
+while ! grep -Eq 'LPBK_POWER_CTRL\(0x2\).*->[[:space:]]*0|上电完成' "$LAUNCHER_LOG" 2>/dev/null; do
+    [ "$i" -lt "$LAUNCHER_WAIT" ] || fail "launcher timeout; see $LAUNCHER_LOG"
+    sleep 1; i=$((i+1))
+done
+
+for m in cannon_wifinode wlan_drv_gen4m; do
+    if module_loaded "$m"; then continue; fi
+    state initializing "loading $m"
+    "$INSMOD" "$CANNON13/$m.ko" || fail "failed to load module: $m"
+    module_loaded "$m" || fail "module did not appear after insmod: $m"
+done
+
+# The command device is created by the module/loader sequence and may arrive after the module appears.
+i=0
+while [ ! -c "$WMTWIFI_DEV" ]; do
+    if [ -e "$WMTWIFI_DEV" ]; then
+        fail "WMT Wi-Fi command path is not a character device: $WMTWIFI_DEV"
+    fi
+    [ "$i" -lt "$WMTWIFI_WAIT" ] || fail "timed out waiting for WMT Wi-Fi character device: $WMTWIFI_DEV"
+    sleep 1; i=$((i+1))
+done
+# One single write: never continue a short or failed NVRAM packet on the command device.
+state initializing 'submitting NVRAM calibration'
+result=$("$PYTHON" - "$NVRAM_FILE" "$WMTWIFI_DEV" <<'PY'
+import sys
+src, dev = sys.argv[1], sys.argv[2]
+data = open(src, 'rb').read()
+if not data:
+    raise SystemExit('empty NVRAM')
+payload = b'WR-BUF:NVRAM' + data
+with open(dev, 'wb', buffering=0) as f:
+    n = f.write(payload)
+if not isinstance(n, int) or n != len(payload):
+    raise SystemExit(f'short write {n}/{len(payload)}')
+print(f'bytes={len(data)} write={n}')
+PY
+ ) || fail 'NVRAM device write failed or short write'
+case "$result" in bytes=*\ write=*) ;; *) fail "unexpected NVRAM result: $result";; esac
+result_write=${result##*write=}
+result_write=${result_write%% *}
+expected_write=$((nvram_bytes + 12))
+[ "$result_write" = "$expected_write" ] || fail "NVRAM short write: reported ${result_write}/${expected_write} bytes"
+state calibration-submitted "NVRAM submitted (${result}); driver_ack=not_exposed"
+
+if ! wlan_present; then
+    if ! module_loaded cannon_wifion; then
+        state initializing 'loading cannon_wifion'
+        "$INSMOD" "$CANNON13/cannon_wifion.ko" || fail 'failed to load module: cannon_wifion'
+        module_loaded cannon_wifion || fail 'module did not appear after insmod: cannon_wifion'
+    fi
+fi
+state initializing 'waiting for wlan0'
+i=0
+while ! wlan_present; do
+    [ "$i" -lt "$WLAN_WAIT" ] || fail 'timed out waiting for wlan0'
+    sleep 1; i=$((i+1))
+done
+
+if [ -s "$MAC_FILE" ]; then
+    [ -x "$MAC_TOOL" ] || fail "missing MAC helper: $MAC_TOOL"
+    "$MAC_TOOL" pre-up || fail 'MAC pre-up failed'
+    actual=$(cat "$SYS_CLASS_NET/wlan0/address" 2>/dev/null || true)
+    expected=$(read_mac_file "$MAC_FILE" 2>/dev/null || true)
+    [ -n "$expected" ] || fail 'fixed MAC file invalid'
+    [ "$actual" = "$expected" ] || fail 'MAC address mismatch after pre-up'
+    log 'MAC pre-up result: same'
+else
+    log 'MAC config absent; no fixed MAC check'
+fi
+"$IP" link set wlan0 up || fail 'failed to bring wlan0 up'
+if ! check_live_runtime; then
+    fail "post-init runtime check failed: $LIVE_ERROR"
+fi
+mkdir -p "$MARKER" || fail "failed to create $MARKER"
+state ready 'wlan0 ready for NetworkManager'
+if ! check_live_runtime; then
+    rmdir "$MARKER" 2>/dev/null || true
+    fail "post-ready runtime check failed: $LIVE_ERROR"
+fi

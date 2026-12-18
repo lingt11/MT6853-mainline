@@ -1,0 +1,16 @@
+[Unit]
+Description=Cannon USB audio bridge (host UAC2 capture to phone speaker)
+Wants=cannon-audio.service
+After=cannon-audio.service sound.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/cannon/usb-audio-bridge run
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
