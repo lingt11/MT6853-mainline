@@ -7,8 +7,8 @@ Xiaomi cannon · arm64 主线内核适配与 Arch Linux ARM 用户态配套。
 - `kernel/`：内核补丁、配置、设备树。
 - `audio/`、`backlight/`、`bt/`、`charge/`、`cpufreq/`、`display/`、`gauge/`、`gpu/`、`input/`、`rtc/`、`soc/`、`wifi/`：外置模块源码、设备树 overlay 和构建脚本。
 - `ramdisk/`：initramfs 的 `init`、`usb-init`、`wifi-start`、`cannon-stage2`。
-- `arch/`：Arch 启动补丁、加载脚本和根文件系统部署源文件。
-- `cannon-support/`：Arch 用户态支持包源码（Wi-Fi、音频、USB 桥、zram、辅助工具和 UCM2）。
+- `arch/`：适用Arch Linux 的启动补丁、加载脚本和根文件系统部署源文件。
+- `cannon-support/`：用户态支持包源码（Wi-Fi、音频、USB 桥、zram、辅助工具和 UCM2）。
 
 ## 已完成适配
 
@@ -25,16 +25,12 @@ Xiaomi cannon · arm64 主线内核适配与 Arch Linux ARM 用户态配套。
 
 - **内核**：准备对应主线内核源码，应用 `kernel/cannon.patch`，使用 `kernel/cannon.config`，按 ARM64、LLVM 构建 Image、模块和 `kernel/cannon-linux.dtb`。Rust/Binder 所需的工具链按内核源码要求准备。
 - **外置模块**：按各目录 Makefile 针对同一内核树构建；带符号依赖的模块传入 `KBUILD_EXTRA_SYMBOLS`。修改 `kernel/cannon.config` 后必须 clean 重编全部树内/外置模块并同步 ramdisk 模块树。
-- **Wi‑Fi**：厂商 Wi‑Fi 驱动、固件、完整上游源码和根文件系统需自行准备。按 `wifi/` 中补丁顺序应用后构建。需要恢复 2.4 GHz VHT 时，在驱动读取的 `wifi.cfg` 中设置 `VhtIeIn2G 1`，重新加载驱动后生效；可在 `/proc/net/wlan/cfg` 查看 `D:VhtIeIn2G`。
+- **Wi‑Fi**：厂商 Wi‑Fi 驱动、固件、完整上游源码和根文件系统需自行准备。按 `wifi/` 中补丁顺序应用后构建。需要恢复 2.4 GHz VHT 时，在驱动读取的 `wifi.cfg` 中设置 `VhtIeIn2G 1`，重新加载驱动后生效；可在 `/proc/net/wlan/cfg` 查看 `D:VhtIeIn2G`。（）
 - **initramfs/boot**：`ramdisk/` 与内核分开构建；修改脚本或替换模块不重编内核，但更换内核模块必须同步 ramdisk 和根文件系统中的对应副本。重新打包时 boot 镜像头 `ramdisk_size` 必须等于压缩后的实际字节数，DTB `linux,initrd-end` 必须等于 initrd 起始地址加该长度；只改镜像头不改 DTB 会导致压缩流末尾被截断。保留上一版 boot、模块目录和加载脚本作为回退。
 
-## 从源码到部署
+## 部署
 
-1. 按上面的方式构建内核、外置模块和 DTB。
+1. 构建内核、外置模块和 DTB。
 2. 将对应版本的模块树、`arch/load-gauge`、`arch/load-rng` 及校验文件放入根文件系统 `/usr/lib/cannon-<版本>/`，生成 `gauge.sha256`/`rng.sha256`。
 3. 按 `arch/README.md` 部署 `cannon-boot`、`clock`、`mac`、`usb-irq` 和 unit 文件；构建并安装 `cannon-support/` 中的用户态支持包。
 4. 用 `arch/render.sh` 生成当前版本的 Arch 启动补丁和加载脚本；将 `arch/modules.patch` 应用到 `ramdisk/init` 后重新打包 initramfs。
-5. 现有打包脚本基于已验证的上一版 boot 镜像做增量替换，不是从零构建 boot/分区镜像；完整从零构建还需要 bootloader、分区布局和私有根文件系统。
-6. 部署 boot 镜像或改 rootfs 启动路径前，确认目标分区、镜像校验值、回退 boot 和中断窗口。
-
-详见 [Arch 部署说明](arch/README.md)、[用户态支持包](cannon-support/README.md)、`kernel/`、`ramdisk/` 和 `wifi/`。
