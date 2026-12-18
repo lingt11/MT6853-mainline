@@ -27,6 +27,12 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **电源键**：`cannon_keys` 对 PMIC 读失败清空消抖状态，非 s2idle 挂起被拒绝，模块加载和输入设备注册实机正常。
 - **CPU idle**：DTS 只保留有固件交接依据的 `WFI`、`cpuoff_l`、`clusteroff_l`，保留正常 CPU/cluster idle。
 
+## #145 真机更新
+
+- 启用 swap、LZ4 zram 和 PSI 内存压力统计。Arch 从 userdata 上的 archroot 启动时不再依赖旧 Ubuntu 的 ext4 UUID。已实测在原 Ubuntu 分区改作交换空间后重启 Arch 和 Droidloom。
+- 测试机使用 3 GiB zram（优先级 150）和 8.5 GiB UFS swap（优先级 10）。分区选择和初始化由系统管理员处理，启动脚本不会把 super 自动格式化为 swap。仍安装 Android 的设备需要保留 super。
+- 修改配置后需要重新构建全部模块，包括 Rust Binder 对应内核、Wi-Fi、蓝牙、音频、电量及随机数模块。使用独立的模块目录时，需在启动服务前挂载与当前内核匹配的版本。
+
 ## #144 真机更新
 
 - Rust Binder 修正了当前 arm64 配置下空 `sched_statistics` 遗失的 64 字节对齐。更换工具链或配置后应复核 C 和 Rust 的 `task_struct` 布局。本次验证了 172 个字段，`mm` 偏移为 0x418。

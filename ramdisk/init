@@ -30,18 +30,15 @@ while [ "$i" -lt 14 ]; do
    *" UUID=\"$homeid\""*) homedev=$d;;
   esac
  done
- [ -n "$rootdev" ] && [ -n "$homedev" ] && break
+ [ -n "$homedev" ] && break
  sleep 1
  i=$((i+1))
 done
-[ -n "$rootdev" ] || fail 'root UUID missing'
+[ -b "$homedev" ] || fail 'userdata missing'
 say "root=$rootdev home=$homedev"
-for volume in "$rootdev" "$homedev"; do
- [ -b "$volume" ] || fail "block device $volume missing"
-done
 mount -t ext4 -o rw,nosuid,nodev "$homedev" /home || fail home
 # 可选的根分区安装步骤：把 /home/ubuntu-root.img 原样写入 root 分区
-if [ -f /home/ubuntu.do-install ]; then
+if [ -b "$rootdev" ] && [ -f /home/ubuntu.do-install ]; then
  say "installing /home/ubuntu-root.img -> $rootdev"
  dd if=/home/ubuntu-root.img of="$rootdev" bs=1M 2>/dev/null || fail dd
  sync
@@ -87,6 +84,7 @@ if [ -r /home/archroot/etc/os-release ] && grep -Eq '^ID=(arch|archarm)' /home/a
  for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
  exec switch_root /arch /usr/local/sbin/cannon-boot
 fi
+[ -b "$rootdev" ] || [ -f /home/ubuntu.use-image ] || fail "Arch unavailable and no legacy root"
 ubuntu_ok=0
 if [ -f /home/ubuntu.use-image ]; then
  if losetup /dev/loop0 /home/ubuntu-root.img 2>/dev/null && mount -t ext4 -o rw /dev/loop0 /newroot; then
