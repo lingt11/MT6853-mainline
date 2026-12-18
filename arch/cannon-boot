@@ -15,7 +15,11 @@ if [ "$(uname -r)" = 7.4.0-rc6 ]; then
         insmod /usr/local/lib/cannon-rtc24/cannon_rtc.ko >>"$LOG" 2>&1
     fi
     if [ -e /dev/rtc0 ]; then
-        /usr/local/lib/cannon-rtc24/clock boot >>"$LOG" 2>&1 || say "RTC unavailable, using network fallback"
+        clock=/usr/lib/cannon/clock
+        [ -x "$clock" ] || clock=/usr/local/lib/cannon-rtc24/clock
+        if [ -x "$clock" ]; then
+            "$clock" boot >>"$LOG" 2>&1 || say "RTC unavailable, using network fallback"
+        fi
     fi
 fi
 mountpoint -q /home 2>/dev/null || mount -t ext4 -o rw,nosuid,nodev /dev/sdc59 /home 2>/dev/null
