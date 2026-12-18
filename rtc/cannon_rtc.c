@@ -2,8 +2,15 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
+#include <linux/reboot.h>
+#include <linux/rtc.h>
 #include <linux/time64.h>
+
 extern int cannon_pmic_read16(u16 reg);
+extern int cannon_pmic_write16(u16 reg, u16 val);
+
 static int snapshot(int *t)
 {
 	int i, n, r;
@@ -19,16 +26,10 @@ static int snapshot(int *t)
 	}
 	return -EIO;
 }
-#include <linux/miscdevice.h>
-#include <linux/fs.h>
-#include <linux/uaccess.h>
-#include <linux/capability.h>
-#include <linux/mutex.h>
-#include <linux/rtc.h>
-#include <linux/reboot.h>
-extern int cannon_pmic_write16(u16 reg, u16 val);
+
 static DEFINE_MUTEX(rtc_lock);
 static const int masks[7] = { 63, 63, 31, 31, 7, 15, 127 };
+
 static int decode(struct rtc_time *t)
 {
 	struct tm tm;
@@ -94,40 +95,34 @@ static int set_clock(struct rtc_time *t)
 	err = cannon_pmic_write16(0x5c2, 1);
 	return err ? err : ready();
 }
-static long rtc_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+
+static int cannon_rtc_read_time(struct device *dev, struct rtc_time *t)
 {
-	struct rtc_time t = {};
-	void __user *u = (void __user *)arg;
 	int ret;
-	switch (cmd) {
-	case RTC_RD_TIME:
-		mutex_lock(&rtc_lock);
-		ret = read_clock(&t);
-		mutex_unlock(&rtc_lock);
-		if (ret)
-			return ret;
-		return copy_to_user(u, &t, sizeof(t)) ? -EFAULT : 0;
-	case RTC_SET_TIME:
-		if (!capable(CAP_SYS_TIME))
-			return -EPERM;
-		if (copy_from_user(&t, u, sizeof(t)))
-			return -EFAULT;
-		if (decode(&t))
-			return -EINVAL;
-		mutex_lock(&rtc_lock);
-		ret = set_clock(&t);
-		mutex_unlock(&rtc_lock);
-		return ret;
-	default:
-		return -ENOTTY;
-	}
+
+	mutex_lock(&rtc_lock);
+	ret = read_clock(t);
+	mutex_unlock(&rtc_lock);
+	return ret;
 }
-static const struct file_operations ops = { .owner = THIS_MODULE,
-					    .unlocked_ioctl = rtc_ioctl };
-static struct miscdevice dev = { .minor = MISC_DYNAMIC_MINOR,
-				 .name = "rtc0",
-				 .fops = &ops,
-				 .mode = 0600 };
+
+static int cannon_rtc_set_time(struct device *dev, struct rtc_time *t)
+{
+	struct rtc_time copy = *t;
+	int ret;
+
+	if (decode(&copy))
+		return -EINVAL;
+	mutex_lock(&rtc_lock);
+	ret = set_clock(&copy);
+	mutex_unlock(&rtc_lock);
+	return ret;
+}
+
+static const struct rtc_class_ops cannon_rtc_ops = {
+	.read_time = cannon_rtc_read_time,
+	.set_time = cannon_rtc_set_time,
+};
 
 /*
  * Android/LK reboot-to-fastboot: set the MT6359P RTC_PDN1 bit 13
@@ -164,22 +159,53 @@ static struct notifier_block fastboot_nb = {
 	.priority = 128,
 };
 
+static struct platform_device *rtc_pdev;
+
 static int __init start(void)
 {
+	struct rtc_device *rtc;
+	int ret;
+
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    cannon_pmic_read16(8) != 0x5930)
 		return -ENODEV;
-	if (misc_register(&dev))
-		return -ENODEV;
+
+	rtc_pdev = platform_device_register_simple("cannon-rtc", -1, NULL, 0);
+	if (IS_ERR(rtc_pdev))
+		return PTR_ERR(rtc_pdev);
+
+	rtc = devm_rtc_allocate_device(&rtc_pdev->dev);
+	if (IS_ERR(rtc)) {
+		ret = PTR_ERR(rtc);
+		platform_device_unregister(rtc_pdev);
+		rtc_pdev = NULL;
+		return ret;
+	}
+	rtc->ops = &cannon_rtc_ops;
+	rtc->range_min = mktime64(1968, 1, 1, 0, 0, 0);
+	rtc->range_max = mktime64(2095, 12, 31, 23, 59, 59);
+
+	ret = devm_rtc_register_device(rtc);
+	if (ret) {
+		platform_device_unregister(rtc_pdev);
+		rtc_pdev = NULL;
+		return ret;
+	}
+
 	register_reboot_notifier(&fastboot_nb);
 	return 0;
 }
+
 static void __exit stop(void)
 {
 	unregister_reboot_notifier(&fastboot_nb);
-	misc_deregister(&dev);
+	if (rtc_pdev) {
+		platform_device_unregister(rtc_pdev);
+		rtc_pdev = NULL;
+	}
 }
+
 module_init(start);
 module_exit(stop);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Cannon MT6359P RTC time ioctls for #28 without RTC_CLASS");
+MODULE_DESCRIPTION("Cannon MT6359P RTC");

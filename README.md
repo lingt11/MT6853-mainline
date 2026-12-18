@@ -29,6 +29,13 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - WMT 在 STP 就绪后才提交每日校时，成功后记录同步时间。本次启动未复现原校时超时。电量计支持[手动指定实测满充容量](gauge/README.md)，未指定时沿用 5000 mAh。
 - Arch 的独立模块目录、启动补丁和 USB 中断调频设置见 [Arch 部署说明](arch/README.md)。实机使用了该补丁。通用 init 保留原有模块加载方式。
 
+## #147 真机验证
+
+- 启用标准 RTC class：`CONFIG_RTC_CLASS=y`、`CONFIG_RTC_SYSTOHC=y`、`RTC_SYSTOHC_DEVICE="rtc0"`。`CONFIG_RTC_HCTOSYS` 保持关闭：cannon_rtc 由 initramfs 后期加载，且硬件 RTC 初始值无效，不能让内核在校验前覆盖系统时间。
+- `cannon_rtc` 改为基于 `platform_device` 的 `rtc_class_ops` 驱动，保留 PMIC 快照一致性、互斥锁、日期范围、失败处理和 Fastboot 重启通知；移除旧 misc 设备注册。
+- Arch 启动早期由 `/usr/local/lib/cannon-rtc24/clock boot` 读取 RTC，仅在系统时钟未初始化且 RTC 日期有效时推进；联网后仍由系统网络校时。
+- 真机验证：`/sys/class/rtc/rtc0` 名称为 `platform cannon-rtc`，`/dev/rtc0` 为 RTC class 字符设备，`hwclock --show --utc` 成功；首次启动后 RTC 被 SYSTOHC 更新，再次重启时 `clock boot` 日志显示 RTC 与系统时间一致。Fastboot 通知路径本阶段未触发。
+
 ## 内核（Kernel）
 
 基础内核来自 Linux 7.4-rc6，使用 `kernel/cannon.patch`、`kernel/cannon.config` 和 `kernel/cannon-linux.dtb`，构建参数为 `ARCH=arm64 LLVM=1`。
@@ -49,4 +56,4 @@ Cannon 默认关闭 2.4 GHz 的 VHT 扩展，保留 5 GHz VHT。需要恢复原�
 
 启动时 `init` 挂载 devtmpfs/proc/sysfs/configfs，调用 `/usb-init` 创建 ACM+UAC2 gadget，加载基础、PMIC、GPU、输入和调频模块；检测到 Arch rootfs 后把 ramdisk 的 `/wifi13` 复制为 rootfs 的 `/cannon13`，再 `switch_root`。因此更新外置模块时，除 ramdisk 内的副本外，还要同步手机 rootfs 中的 `/cannon13/`、`/usr/lib/modules/<release>/extra/` 和 `/usr/local/lib/cannon-*` 对应副本。
 
-ramdisk 是 gzip 压缩的 newc cpio。重新打包时，boot 镜像头里的 `ramdisk_size` 必须等于压缩后的实际字节数，内核使用的设备树 `linux,initrd-end` 必须等于 `0x47c80000 + ramdisk_size`。**只替换模块导致压缩长度变化时，不能只改 boot 镜像头**：实测 ramdisk 比旧版长 133 字节而 `linux,initrd-end` 仍是旧长度时，内核会截断压缩流末尾，最后被打包的 `wmt_drv.ko` 尾部被截断，`wifi-bringup` 报 `Invalid module format`，Wi‑Fi 和依赖网络的面板都无法启动。当前已验证的 boot 镜像 ramdisk 压缩长度为 `4,787,754` 字节，对应 `linux,initrd-end = 0x48110e2a`（`0x47c80000 + 4,787,754`）；若替换模块后压缩长度变化，请重新压缩/补齐到约定长度，或同步更新 boot 镜像头和实际使用的设备树中的 `linux,initrd-end`。修改后重启可核对 `/cannon13/wmt_drv.ko` 能 `modinfo`，以及 `/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us` 是否为 `3000`。
+ramdisk 是 gzip 压缩的 newc cpio。重新打包时，boot 镜像头里的 `ramdisk_size` 必须等于压缩后的实际字节数，内核使用的设备树 `linux,initrd-end` 必须等于 `0x47c80000 + ramdisk_size`。**只替换模块导致压缩长度变化时，不能只改 boot 镜像头**：实测 ramdisk 比旧版长 133 字节而 `linux,initrd-end` 仍是旧长度时，内核会截断压缩流末尾，最后被打包的 `wmt_drv.ko` 尾部被截断，`wifi-bringup` 报 `Invalid module format`，Wi‑Fi 和依赖网络的面板都无法启动。当前已验证的 #147 boot 镜像 ramdisk 压缩长度为 `4,787,587` 字节，对应 `linux,initrd-end = 0x48110d83`（`0x47c80000 + 4,787,587`）；若替换模块后压缩长度变化，请重新压缩/补齐到约定长度，或同步更新 boot 镜像头和实际使用的设备树中的 `linux,initrd-end`。修改后重启可核对 `/cannon13/wmt_drv.ko` 能 `modinfo`，以及 `/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us` 是否为 `3000`。
