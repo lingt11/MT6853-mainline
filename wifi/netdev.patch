@@ -1,0 +1,30 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/platform.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/platform.c
+@@ -170,6 +170,13 @@
+ 		return NOTIFY_DONE;
+ 	}
+ 
++	/* A cell can have an unrelated wlan0. Never interpret a foreign
++	 * netdev_priv as a MediaTek glue pointer.
++	 */
++	if (prDev->netdev_ops != wlanGetNdevOps() &&
++	    prDev->netdev_ops != &p2p_netdev_ops)
++		return NOTIFY_DONE;
++
+ 	if ((strncmp(prDev->name, "p2p", 3) != 0)
+ 	    && (strncmp(prDev->name, "wlan", 4) != 0)) {
+ 		/* DBGLOG(REQ, INFO, ("netdev_event: xxx\n")); */
+@@ -217,6 +224,13 @@
+ 		return NOTIFY_DONE;
+ 	}
+ 
++	/* A cell can have an unrelated wlan0. Never interpret a foreign
++	 * netdev_priv as a MediaTek glue pointer.
++	 */
++	if (prDev->netdev_ops != wlanGetNdevOps() &&
++	    prDev->netdev_ops != &p2p_netdev_ops)
++		return NOTIFY_DONE;
++
+ 	if ((strncmp(prDev->name, "p2p", 3) != 0)
+ 	    && (strncmp(prDev->name, "wlan", 4) != 0)) {
+ 		DBGLOG(REQ, INFO, "net6dev_event: xxx\n");

@@ -1,6 +1,16 @@
 --- a/drivers/gpu/drm/panfrost/panfrost_drv.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
-@@ -894,6 +894,13 @@
+@@ -811,7 +811,8 @@
+  * - 1.7 - adds PERFCNT_DUMP state field
+  */
+ static const struct drm_driver panfrost_drm_driver = {
+-	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
++	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ |
++			   DRIVER_SYNCOBJ_TIMELINE,
+ 	.open			= panfrost_open,
+ 	.postclose		= panfrost_postclose,
+ 	.show_fdinfo		= panfrost_show_fdinfo,
+@@ -894,6 +895,13 @@
   * and then initialize num_supplies with ARRAY_SIZE - 1.
   */
  static const char * const default_supplies[] = { "mali", NULL };
@@ -8136,3 +8146,42 @@ diff --git a/drivers/android/binder/rust_binderfs.c b/drivers/android/binder/rus
  
  	return ret;
  }
+--- a/rust/Makefile
++++ b/rust/Makefile
+@@ -532,7 +532,8 @@
+ $(obj)/bindings/bindings_generated.rs: private bindgen_target_flags = \
+     $(shell grep -Ev '^#|^$$' $(src)/bindgen_parameters)
+ $(obj)/bindings/bindings_generated.rs: private bindgen_target_extra = ; \
+-    sed -Ei 's/pub const RUST_CONST_HELPER_([a-zA-Z0-9_]*)/pub const \1/g' $@
++    sed -Ei 's/pub const RUST_CONST_HELPER_([a-zA-Z0-9_]*)/pub const \1/g' $@; \
++    sed -Ei 's/pub struct sched_statistics *\{ *\}/$(pound)[repr(align(64))] &/g' $@
+ $(obj)/bindings/bindings_generated.rs: $(src)/bindings/bindings_helper.h \
+     $(src)/bindgen_parameters FORCE
+ 	$(call if_changed_dep,bindgen)
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -24,6 +24,7 @@
+ #include <linux/export.h>
+ #include <linux/slab.h>
+ #include <linux/blkdev.h>
++#include <linux/major.h>
+ #include <linux/memcontrol.h>
+ #include <linux/hashtable.h>
+ #include <linux/mount.h>
+@@ -1739,6 +1740,16 @@
+ 	struct block_device *bdev;
+ 
+ 	bdev_file = fs_bdev_file_open_by_dev(sb->s_dev, mode, sb, sb);
++	/* Android apexd holds the setup fd across the read-only loop mount. */
++	if (IS_ERR(bdev_file) && PTR_ERR(bdev_file) == -EBUSY &&
++	    (sb_flags & SB_RDONLY) && MAJOR(sb->s_dev) == LOOP_MAJOR) {
++		bdev_file = fs_bdev_file_open_by_dev(sb->s_dev,
++				mode & ~BLK_OPEN_RESTRICT_WRITES, sb, sb);
++		if (!IS_ERR(bdev_file) && !bdev_read_only(file_bdev(bdev_file))) {
++			fs_bdev_file_release(bdev_file, sb);
++			return -EBUSY;
++		}
++	}
+ 	if (IS_ERR(bdev_file)) {
+ 		if (fc)
+ 			errorf(fc, "%s: Can't open blockdev", fc->source);

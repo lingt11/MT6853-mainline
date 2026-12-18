@@ -27,6 +27,14 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 - **电源键**：`cannon_keys` 对 PMIC 读失败清空消抖状态，非 s2idle 挂起被拒绝，模块加载和输入设备注册实机正常。
 - **CPU idle**：DTS 只保留有固件交接依据的 `WFI`、`cpuoff_l`、`clusteroff_l`，保留正常 CPU/cluster idle。
 
+## #144 真机更新
+
+- Rust Binder 修正了当前 arm64 配置下空 `sched_statistics` 遗失的 64 字节对齐。更换工具链或配置后应复核 C 和 Rust 的 `task_struct` 布局。本次验证了 172 个字段，`mm` 偏移为 0x418。
+- 只读 loop 挂载遇到 EBUSY 时，仅对底层只读设备兼容 Android APEX 的打开方式。开启 eBPF JIT、IPv4/IPv6 策略路由和 Panfrost 时间线同步。Arch 上已实测 Droidloom 报告 Android ready。
+- Wi-Fi 地址通知先核对网卡操作表，避免把 Android 虚拟 wlan0 的私有数据当作实体网卡数据。两处启动模块副本均须更新，已验证 Android 启动后可新建 SSH 连接。
+- `rng/` 提供 MT6853 固件随机数驱动及 #144 所需的外置 rng-core。按下述外置模块方式编译，先加载 `rng-core.ko default_quality=0`，再加载 `cannon_trng.ko`。此配置不给硬件源计入熵。内核已有 HW_RANDOM 时使用内核自带的核心。Android 的 ueventd 需在启动后收到设备通知才能创建 /dev/hw_random。
+- DTB 对应该次 Wi-Fi 修正版的 ramdisk。重新打包时须按实际压缩长度更新 `linux,initrd-end`，即起始地址加字节数。
+
 ## 构建
 
 基础内核来自 Linux 7.4-rc6，使用 `kernel/cannon.patch`、`kernel/cannon.config` 和 `kernel/cannon-linux.dtb`，构建参数为 `ARCH=arm64 LLVM=1`。
@@ -35,4 +43,4 @@ Xiaomi cannon · arm64 · Linux 7.4.0-rc6
 
 外置模块目录内附各自 Makefile，可针对同一内核构建树执行 `make ARCH=arm64 LLVM=1 M=<模块目录> modules`；带符号依赖的模块按各目录 Makefile 传入 `KBUILD_EXTRA_SYMBOLS`。修改 `kernel/cannon.config` 后必须 clean 重编全部树内/外置模块并同步 ramdisk 模块树，否则可能出现 `CONFIG_MODVERSIONS` 不匹配或结构布局不一致。
 
-无线移植基于 AOSP-on-Cannon 5750945，并依次应用 `wifi/port.patch`、`wifi/retry.patch`；厂商 Wi‑Fi 驱动、固件、WMT 符号、完整上游源码和手机根文件系统需自行准备。本仓库不包含用户态启动脚本和发布镜像。
+无线移植基于 AOSP-on-Cannon 5750945，并依次应用 `wifi/port.patch`、`wifi/retry.patch`、`wifi/netdev.patch`；厂商 Wi‑Fi 驱动、固件、WMT 符号、完整上游源码和手机根文件系统需自行准备。本仓库不包含用户态启动脚本和发布镜像。

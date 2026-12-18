@@ -17,7 +17,7 @@
  chosen: chosen {
   bootargs = "console=tty0 loglevel=8 ignore_loglevel rdinit=/init maxcpus=8 cma=512M panic=15 clk_ignore_unused bootopt=64S3,32N2,64N2 earlycon=cannon,mmio,0x4d09f000 keep_bootcon";
   linux,initrd-start = <0 0x47c80000>;
-  linux,initrd-end = <0 0x4810b859>;
+  linux,initrd-end = <0 0x4810a897>;
 
  };
 
