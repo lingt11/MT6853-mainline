@@ -1,0 +1,9 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/common/wlan_lib.c
+@@ -7281,4 +7281,4 @@
+ #if CFG_SUPPORT_VHT_IE_IN_2G
+-	prWifiVar->ucVhtIeIn2g = (uint8_t) wlanCfgGetUint32(
+-			prAdapter, "VhtIeIn2G", FEATURE_ENABLED);
++	prWifiVar->ucVhtIeIn2g = (uint8_t) wlanCfgGetUint32(
++			prAdapter, "VhtIeIn2G", FEATURE_DISABLED);
+ #endif
