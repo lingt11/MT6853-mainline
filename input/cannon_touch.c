@@ -420,8 +420,16 @@ static DECLARE_DELAYED_WORK(touch_poll_dw, touch_poll_work);
 static void touch_poll_work(struct work_struct *w)
 {
 	u32 di = readl(gpio + 0x200);
+	bool irq_ready = !((di >> 14) & 1);
 
-	if (!((di >> 14) & 1)) {
+	/*
+	 * The command interrupt is not always raised for the final release
+	 * report. While a contact is active, read the controller even when the
+	 * line is idle so a release cannot remain latched. Ignore speculative
+	 * reads without a valid data packet; only the interrupt path treats a
+	 * bad CRC as a forced release.
+	 */
+	if (irq_ready || touch_active) {
 		u8 zeros[TOUCH_RX_LEN] = { 0 };
 		u8 rx[TOUCH_RX_LEN] = { 0 };
 		u16 crc;
@@ -431,14 +439,14 @@ static void touch_poll_work(struct work_struct *w)
 		mutex_unlock(&touch_spi_lock);
 		crc = (rx[TOUCH_RX_LEN - 1] << 8) | rx[TOUCH_RX_LEN - 2];
 		if (crc != crc16_kermit(rx, TOUCH_DATA_LEN)) {
-			if (debug)
+			if (debug && irq_ready)
 				pr_info("bad touch crc %04x hdr=%02x\n", crc,
 					rx[0]);
-			if (touch_active)
+			if (irq_ready && touch_active)
 				touch_report_release_all();
 		} else if ((rx[0] & 0xf0) == 0x90) {
 			touch_handle_report(rx);
-		} else if (debug) {
+		} else if (debug && irq_ready) {
 			pr_info("bad touch hdr %02x %02x\n", rx[0], rx[1]);
 		}
 	}
