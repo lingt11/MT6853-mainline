@@ -498,7 +498,14 @@ static int cannon_cpufreq_init(struct cpufreq_policy *policy)
 	for (unsigned int cpu = c->first_cpu; cpu <= c->last_cpu; cpu++)
 		cpumask_set_cpu(cpu, policy->cpus);
 	policy->freq_table = c->table;
-	policy->cpuinfo.transition_latency = 100000; /* 100 us */
+	/*
+	 * One switch steps VPROC/VSRAM through PMIF SWINF2 (several PMIC
+	 * read/write round trips plus settle delays); measured ~0.3-0.4 ms.
+	 * Declare 2 ms so schedutil's rate limit (1.5x latency, 3 ms) does not
+	 * invoke the voltage/clock path over 1000 times per second under a
+	 * fluctuating load.
+	 */
+	policy->cpuinfo.transition_latency = 2000000; /* 2 ms */
 	policy->cur = cannon_cpufreq_get(policy->cpu);
 	policy->dvfs_possible_from_any_cpu = false;
 	return 0;
