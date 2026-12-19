@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/pinctrl@10005000";
+		__overlay__ {
+			cam_run: cam2-clock-run {
+				pins { pinmux = <0x3301>; };
+			};
+			cam_stop: cam2-clock-stop {
+				pins { pinmux = <0x3300>; output-low; };
+			};
+		};
+	};
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+			cam_bus: i2c@11d02000 {
+				compatible = "xiaomi,cannon-camera-i2c";
+				reg = <0 0x11d02000 0 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+			i2c@11d03000 {
+				compatible = "xiaomi,cannon-camera-i2c";
+				reg = <0 0x11d03000 0 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				camera-power@35 {
+					compatible = "xiaomi,cannon-cam-power";
+					reg = <0x35>;
+					cam_io: cam-vcamio { regulator-name = "cam-vcamio"; };
+					cam_analog: cam-l6 { regulator-name = "cam-l6"; };
+				};
+			};
+			cam2-identify {
+				compatible = "xiaomi,cannon-cam2-id";
+				pinctrl-names = "run", "stop";
+				pinctrl-0 = <&cam_run>;
+				pinctrl-1 = <&cam_stop>;
+				clocks = <0x10 17>;
+				clock-names = "xclk";
+				reset-gpios = <0x1e 56 1>;
+				core-gpios = <0x1e 82 0>;
+				dovdd-supply = <&cam_io>;
+				avdd-supply = <&cam_analog>;
+				i2c-bus = <&cam_bus>;
+			};
+		};
+	};
+};
