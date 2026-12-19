@@ -61,7 +61,7 @@ struct ofilm {
 	bool clock_on, rate_locked, reset_owned;
 };
 static const struct { const char *name; int uv; } supplies[] = {
-	{ "dovdd", 1800000 }, { "avdd", 2800000 }, { "dvdd", 1200000 }
+	{ "dovdd", 1800000 }, { "avdd", 2804000 }, { "dvdd", 1200000 }
 };
 static struct clk clock;
 static struct gpio_desc reset;

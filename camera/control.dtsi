@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/ {
+	cam_i2c8: i2c@11d02000 {
+		compatible = "xiaomi,cannon-camera-i2c";
+		reg = <0 0x11d02000 0 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	cam_i2c9: i2c@11d03000 {
+		compatible = "xiaomi,cannon-camera-i2c";
+		reg = <0 0x11d03000 0 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		camera-power@35 {
+			compatible = "xiaomi,cannon-cam-power";
+			reg = <0x35>;
+
+			cam_io: cam-vcamio {
+				regulator-name = "cam-vcamio";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			cam_analog: cam-l6 {
+				regulator-name = "cam-l6";
+				regulator-min-microvolt = <2804000>;
+				regulator-max-microvolt = <2804000>;
+			};
+		};
+	};
+};

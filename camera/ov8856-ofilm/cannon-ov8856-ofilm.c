@@ -32,7 +32,7 @@ static const struct {
 	int uv;
 } supplies[] = {
 	{ "dovdd", 1800000 },
-	{ "avdd", 2800000 },
+	{ "avdd", 2804000 },
 	{ "dvdd", 1200000 },
 };
 
