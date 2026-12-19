@@ -6,6 +6,8 @@
 
 #define GUARD_HOT_STOP 430
 #define GUARD_HOT_RESTART 410
+#define CHARGE_ICHG_REG 0x38 /* selector 14: 1.5 A */
+#define CHARGE_AICR_REG 0x98 /* selector 38: 2.0 A input limit */
 static bool guard;
 module_param(guard, bool, 0400);
 static int enabled = -1, rest_pct = -1, error, samples, online = -1, status;
@@ -199,6 +201,33 @@ static bool same_path(const struct chip_state *st)
 	       get_reg(0x12) == st->ctrl && get_reg(0xe0) == st->pwr;
 }
 
+static int set_charge_limits(struct chip_state *st)
+{
+	bool changed = false;
+
+	if ((st->aicr >> 2) < (CHARGE_AICR_REG >> 2)) {
+		if (transfer(0x13, CHARGE_AICR_REG) ||
+		    get_reg(0x13) != CHARGE_AICR_REG)
+			return -EIO;
+		st->aicr = CHARGE_AICR_REG;
+		changed = true;
+	}
+	if ((st->ichg >> 2) < (CHARGE_ICHG_REG >> 2)) {
+		if (transfer(0x17, CHARGE_ICHG_REG) ||
+		    get_reg(0x17) != CHARGE_ICHG_REG)
+			return -EIO;
+		st->ichg = CHARGE_ICHG_REG;
+		changed = true;
+	}
+	if (changed) {
+		if (!same_path(st))
+			return -EPERM;
+		pr_info("cannon-chg: limits aicr=%02x ichg=%02x\n",
+			st->aicr, st->ichg);
+	}
+	return 0;
+}
+
 static int change_enable(struct chip_state *st, bool on)
 {
 	int target = (st->ctrl & ~1) | on;
@@ -206,8 +235,14 @@ static int change_enable(struct chip_state *st, bool on)
 	int ret;
 	if ((st->ctrl & 0xa0) || (st->path & 0x0d) || !same_path(st))
 		return -EPERM;
+	if (on) {
+		ret = set_charge_limits(st);
+		if (ret)
+			return ret;
+		expected_ichg = st->ichg;
+	}
 	if (!on && (st->ichg >> 2) > 4) {
-		/* Vendor VSYS overshoot workaround. Never raise the boot current. */
+		/* Vendor VSYS overshoot workaround; restore the higher limit on re-enable. */
 		int reduced = (st->ichg & 3) | 0x10;
 		if (get_reg(0x17) != st->ichg || !same_path(st) ||
 		    transfer(0x17, reduced) ||
@@ -253,7 +288,9 @@ static int decide(struct chip_state *s1, u64 now)
 	if (active_seconds >= 12 * 3600)
 		fault = true;
 	if ((s1->stat >> 6) == 3 || !(s1->timer & 2) || !(s1->ctrl & 0x10) ||
-	    (s1->cv >> 1) > 45 || (s1->aicr >> 2) > 8 || (s1->ichg >> 2) > 19)
+	    (s1->cv >> 1) > 45 ||
+	    (s1->aicr >> 2) > (CHARGE_AICR_REG >> 2) ||
+	    (s1->ichg >> 2) > 19)
 		fault = true;
 	if (bad || !in || !(s1->pwr & 0x80) || temp < 100 ||
 	    temp >= GUARD_HOT_STOP || READ_ONCE(thermal_inhibit) ||
