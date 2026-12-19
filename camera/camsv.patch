@@ -29,17 +29,20 @@
 +	  No board device or complete hardware backend is provided.
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/Makefile
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,5 @@
 +obj-$(CONFIG_VIDEO_CANNON_CAMSV) += camsv-v4l2.o
 +obj-$(CONFIG_VIDEO_CANNON_CAMSV) += mt6853-camsv-reset.o
 +obj-$(CONFIG_VIDEO_CANNON_CAMSV) += mt6853-camsv-resource.o
 +obj-$(CONFIG_VIDEO_CANNON_CAMSV) += mt6853-seninf-clk.o
++obj-$(CONFIG_VIDEO_CANNON_CAMSV) += camsv-frame.o
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/camsv-v4l2.c
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,570 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Software-only capture bridge. No DT match and no default producer. */
 +#include <linux/kref.h>
++#include <media/media-device.h>
++#include <linux/property.h>
 +#include <linux/slab.h>
 +#include <linux/module.h>
 +#include <linux/workqueue.h>
@@ -61,6 +64,11 @@
 +	struct device *dev;
 +	const struct cannon_camsv_pdata *cfg;
 +	struct v4l2_device v4l2;
++	struct media_device media;
++	struct media_pipeline pipe;
++	struct v4l2_subdev rx;
++	struct media_pad rx_pad[2], sink;
++	bool pipeline, media_init, ready;
 +	struct v4l2_async_notifier nf;
 +	struct v4l2_subdev *sensor;
 +	struct video_device video;
@@ -70,6 +78,7 @@
 +	struct list_head queued;
 +	struct work_struct work;
 +	struct kref ref;
++	struct cannon_frame *frame;
 +	struct camsv_slot *slot; /* possibly quarantined with the backend */
 +	bool running, dying, fault, registered, stream_open;
 +	u32 sequence;
@@ -79,6 +88,11 @@
 +{
 +	struct cannon_capture *c = container_of(ref, struct cannon_capture, ref);
 +
++	if (c->media_init) {
++		media_entity_cleanup(&c->video.entity);
++		media_entity_cleanup(&c->rx.entity);
++		media_device_cleanup(&c->media);
++	}
 +	kfree(c->slot);
 +	kfree(c);
 +}
@@ -112,6 +126,7 @@
 +	unsigned int ok;
 +	unsigned long long epoch;
 +	int ret, drain;
++	dma_addr_t target;
 +
 +	while (READ_ONCE(c->running) && !READ_ONCE(c->fault) && (b = cannon_pop(c))) {
 +		bool cancelled = false, running;
@@ -119,15 +134,26 @@
 +
 +		ret = -EIO;
 +		if (data && camsv_arm(c->slot, c->slot, &epoch) == CAMSV_OK) {
-+			ret = ops->capture_one(c->dev, c->slot, epoch);
-+			drain = ops->stop_and_drain(c->dev);
++			ret = cannon_frame_begin(c->frame, c->slot, epoch, &target);
++			drain = 0;
++			if (!ret) {
++				ret = cannon_frame_program(c->frame, c->cfg->imgo_bus_flags);
++				if (!ret)
++					ret = ops->trigger(c->dev, c->sensor, target);
++				if (!ret)
++					ret = cannon_frame_wait(c->frame);
++				cannon_frame_sync_irq(c->frame);
++				drain = ops->stop_and_drain(c->dev);
++				if (cannon_frame_finish(c->frame, !drain))
++					drain = -EIO;
++			}
 +			if (ret || drain)
 +				camsv_stop(c->slot);
 +			camsv_finish(c->slot, epoch, !drain, &ok);
 +			running = READ_ONCE(c->running);
 +			if (drain) {
 +				/* No later bridge code may access backend-retained state. */
-+				ops->quarantine(c->dev, c->slot);
++				ops->quarantine(c->dev, c->slot, c->frame);
 +				c->slot = NULL;
 +				ret = drain;
 +			} else if (!running && (ret == -ECANCELED || (!ret && ok))) {
@@ -135,7 +161,7 @@
 +				cancelled = true;
 +				ret = -ECANCELED;
 +			} else if (!ret && ok) {
-+				ret = ops->copy_frame(c->dev, data, c->cfg->sizeimage);
++				ret = cannon_frame_copy(c->frame, data, c->cfg->sizeimage);
 +			} else if (!ret) {
 +				ret = -EIO;
 +			}
@@ -189,30 +215,113 @@
 +		schedule_work(&c->work);
 +}
 +
++static int rx_pad_index(struct media_entity *entity, struct fwnode_endpoint *ep)
++{
++	struct cannon_capture *c = container_of(media_entity_to_v4l2_subdev(entity),
++					       struct cannon_capture, rx);
++
++	return ep->local_fwnode == c->cfg->endpoint ? 0 : -ENXIO;
++}
++
++static const struct media_entity_operations rx_entity_ops = {
++	.get_fwnode_pad = rx_pad_index,
++	.link_validate = v4l2_subdev_link_validate,
++};
++
++static int rx_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
++		  struct v4l2_subdev_format *fmt)
++{
++	struct cannon_capture *c = container_of(sd, struct cannon_capture, rx);
++
++	if (fmt->pad > 1 || fmt->stream)
++		return -EINVAL;
++	fmt->format = (struct v4l2_mbus_framefmt) {
++		.width = c->cfg->width, .height = c->cfg->height,
++		.code = MEDIA_BUS_FMT_SBGGR10_1X10,
++		.field = V4L2_FIELD_NONE, .colorspace = V4L2_COLORSPACE_RAW,
++	};
++	return 0;
++}
++
++static const struct v4l2_subdev_pad_ops rx_pad_ops = {
++	.get_fmt = rx_fmt,
++};
++static const struct v4l2_subdev_ops rx_ops = { .pad = &rx_pad_ops };
++
++static int rx_register(struct cannon_capture *c)
++{
++	struct fwnode_handle *node;
++	int ret;
++
++	node = fwnode_graph_get_port_parent(c->cfg->endpoint);
++	if (!node)
++		return -ENODEV;
++	ret = dev_fwnode(c->dev->parent) == node ? 0 : -EINVAL;
++	fwnode_handle_put(node);
++	if (ret)
++		return ret;
++	v4l2_subdev_init(&c->rx, &rx_ops);
++	c->rx.owner = THIS_MODULE;
++	c->rx.dev = c->dev->parent;
++	c->rx.fwnode = dev_fwnode(c->rx.dev);
++	strscpy(c->rx.name, "Cannon SENINF", sizeof(c->rx.name));
++	c->rx.entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
++	c->rx.entity.ops = &rx_entity_ops;
++	c->rx_pad[0].flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
++	c->rx_pad[1].flags = MEDIA_PAD_FL_SOURCE | MEDIA_PAD_FL_MUST_CONNECT;
++	c->sink.flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
++	ret = media_entity_pads_init(&c->rx.entity, 2, c->rx_pad);
++	if (ret)
++		return ret;
++	ret = media_entity_pads_init(&c->video.entity, 1, &c->sink);
++	if (ret)
++		return ret;
++	return v4l2_device_register_subdev(&c->v4l2, &c->rx);
++}
++
++static void end_graph(struct cannon_capture *c)
++{
++	if (c->pipeline) {
++		media_pipeline_stop(&c->sink);
++		c->pipeline = false;
++	}
++}
++
 +static int cannon_start(struct vb2_queue *q, unsigned int count)
 +{
 +	struct cannon_capture *c = vb2_get_drv_priv(q);
 +	int ret = -ENOLINK;
 +
-+	if (!c->sensor || !count || c->dying || READ_ONCE(c->fault))
++	if (!c->ready || !c->sensor || !count || c->dying || READ_ONCE(c->fault))
 +		goto error;
 +	ret = c->cfg->ops->validate(c->dev, c->sensor);
++	if (ret)
++		goto error;
++	ret = media_pipeline_start(&c->sink, &c->pipe);
++	if (ret)
++		goto error;
++	c->pipeline = true;
++	ret = cannon_camsv_validate_running_pipeline(&c->sensor->entity.pads[0],
++			&c->rx_pad[0], &c->rx_pad[1], &c->sink, c->cfg->endpoint);
 +	if (ret)
 +		goto error;
 +	if (camsv_open(c->slot, 1, 1) != CAMSV_OK) {
 +		ret = -EBUSY;
 +		goto error;
 +	}
-+	ret = c->cfg->ops->open_stream(c->dev, c->sensor);
++	ret = c->cfg->ops->open_stream(c->dev, c->sensor, &c->frame);
 +	if (ret) {
 +		/* Backend must unwind failed open before returning. */
 +		camsv_stop(c->slot);
 +		c->slot->state = CAMSV_OFF;
 +		goto error;
 +	}
-+	ret = c->cfg->ops->validate_running(c->dev, c->sensor);
++	ret = IS_ERR_OR_NULL(c->frame) ? -EINVAL :
++		c->cfg->ops->validate_running(c->dev, c->sensor);
 +	if (ret) {
-+		/* open_stream must not have armed DMA. */
++		if (!IS_ERR_OR_NULL(c->frame))
++			cannon_frame_release(c->frame);
++		c->frame = NULL;
 +		c->cfg->ops->close_stream(c->dev);
 +		camsv_stop(c->slot);
 +		c->slot->state = CAMSV_OFF;
@@ -224,6 +333,7 @@
 +	schedule_work(&c->work);
 +	return 0;
 +error:
++	end_graph(c);
 +	cannon_return(c, VB2_BUF_STATE_QUEUED);
 +	return ret;
 +}
@@ -235,22 +345,23 @@
 +
 +	WRITE_ONCE(c->running, false);
 +	if (c->stream_open)
-+		c->cfg->ops->abort_stream(c->dev);
++		cannon_frame_abort(c->frame);
 +	cancel_work_sync(&c->work);
-+	if (c->slot) {
++	if (c->stream_open && c->slot) {
 +		camsv_stop(c->slot);
-+		if (!c->slot->needs_drain || !c->cfg->ops->stop_and_drain(c->dev)) {
-+			camsv_finish(c->slot, c->slot->epoch, 1, &ok);
-+			if (c->stream_open)
-+				c->cfg->ops->close_stream(c->dev);
-+		} else {
-+			camsv_finish(c->slot, c->slot->epoch, 0, &ok);
++		/* The worker completes its drain before cancel_work_sync returns. */
++		if (WARN_ON(c->slot->needs_drain || cannon_frame_release(c->frame))) {
 +			WRITE_ONCE(c->fault, true);
-+			c->cfg->ops->quarantine(c->dev, c->slot);
++			c->cfg->ops->quarantine(c->dev, c->slot, c->frame);
 +			c->slot = NULL;
++		} else {
++			camsv_finish(c->slot, c->slot->epoch, 1, &ok);
++			c->cfg->ops->close_stream(c->dev);
 +		}
 +	}
++	c->frame = NULL;
 +	c->stream_open = false;
++	end_graph(c);
 +	/* Hardware never owned these pages, even when a bounce slot is pinned. */
 +	cannon_return(c, VB2_BUF_STATE_ERROR);
 +}
@@ -335,6 +446,13 @@
 +	ret = c->cfg->ops->validate(c->dev, c->sensor);
 +	if (ret)
 +		return ret;
++	if (c->sensor->entity.num_pads != 1 ||
++	    !(c->sensor->entity.pads[0].flags & MEDIA_PAD_FL_SOURCE))
++		return -EINVAL;
++	ret = media_create_pad_link(&c->sensor->entity, 0, &c->rx.entity, 0,
++				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
++	if (ret)
++		return ret;
 +	kref_get(&c->ref);
 +	ret = video_register_device(&c->video, VFL_TYPE_VIDEO, -1);
 +	if (ret) {
@@ -345,6 +463,16 @@
 +		kref_put(&c->ref, cannon_free);
 +	} else {
 +		c->registered = true;
++		mutex_lock(&c->ioctl_lock);
++		ret = media_create_pad_link(&c->rx.entity, 1, &c->video.entity, 0,
++					    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
++		c->ready = !ret;
++		c->dying = !!ret;
++		mutex_unlock(&c->ioctl_lock);
++		if (ret) {
++			c->registered = false;
++			vb2_video_unregister_device(&c->video);
++		}
 +	}
 +	return ret;
 +}
@@ -380,23 +508,17 @@
 +	    !cfg->bytesperline || !cfg->sizeimage ||
 +	    cfg->height > cfg->sizeimage / cfg->bytesperline ||
 +	    !cfg->ops->validate || !cfg->ops->open_stream ||
-+	    !cfg->ops->validate_running || !cfg->ops->capture_one ||
-+	    !cfg->ops->abort_stream || !cfg->ops->stop_and_drain || !cfg->ops->quarantine ||
-+	    !cfg->ops->copy_frame || !cfg->ops->close_stream)
++	    !cfg->ops->validate_running || !cfg->ops->trigger ||
++	    !cfg->ops->stop_and_drain || !cfg->ops->quarantine ||
++	    !cfg->ops->close_stream)
 +		return -ENODEV;
-+	switch (cfg->fourcc) {
-+	case V4L2_PIX_FMT_SBGGR10P:
-+	case V4L2_PIX_FMT_SGBRG10P:
-+	case V4L2_PIX_FMT_SGRBG10P:
-+	case V4L2_PIX_FMT_SRGGB10P:
-+		ret = cannon_camsv_raw10_layout(cfg->width, cfg->height,
-+					      cfg->bytesperline, cfg->sizeimage);
-+		if (ret)
-+			return ret;
-+		break;
-+	default:
++	if (!pdev->dev.parent || cfg->fourcc != V4L2_PIX_FMT_SBGGR10P ||
++	    cfg->width != 1632 || cfg->height != 1224)
 +		return -EINVAL;
-+	}
++	if (cfg->bytesperline != 2040 ||
++	    cannon_camsv_raw10_layout(cfg->width, cfg->height,
++				      cfg->bytesperline, cfg->sizeimage))
++		return -EINVAL;
 +	ret = cannon_camsv_match_endpoints(cfg->endpoint, cfg->sensor_endpoint);
 +	if (ret)
 +		return ret;
@@ -425,6 +547,11 @@
 +	ret = vb2_queue_init(&c->queue);
 +	if (ret)
 +		goto put;
++	c->media.dev = c->dev;
++	strscpy(c->media.model, "Cannon CAM2", sizeof(c->media.model));
++	media_device_init(&c->media);
++	c->media_init = true;
++	c->v4l2.mdev = &c->media;
 +	ret = v4l2_device_register(c->dev, &c->v4l2);
 +	if (ret)
 +		goto queue;
@@ -436,6 +563,12 @@
 +		.release = cannon_video_release,
 +	};
 +	video_set_drvdata(&c->video, c);
++	ret = rx_register(c);
++	if (ret)
++		goto v4l2;
++	ret = media_device_register(&c->media);
++	if (ret)
++		goto v4l2;
 +	v4l2_async_nf_init(&c->nf, &c->v4l2);
 +	c->nf.ops = &cannon_notifier_ops;
 +	asc = v4l2_async_nf_add_fwnode_remote(&c->nf, cfg->endpoint,
@@ -447,6 +580,8 @@
 +	return 0;
 +nf:
 +	v4l2_async_nf_cleanup(&c->nf);
++	media_device_unregister(&c->media);
++v4l2:
 +	v4l2_device_unregister(&c->v4l2);
 +queue:
 +	vb2_queue_release(&c->queue);
@@ -461,6 +596,7 @@
 +
 +	v4l2_async_nf_unregister(&c->nf);
 +	v4l2_async_nf_cleanup(&c->nf);
++	media_device_unregister(&c->media);
 +	v4l2_device_unregister(&c->v4l2);
 +	kref_put(&c->ref, cannon_free);
 +}
@@ -471,9 +607,10 @@
 +};
 +module_platform_driver(cannon_driver);
 +MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Cannon camsv-v4l2");
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/mt6853-camsv-reset.c
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* MT6853 CAMSV local DMA reset handshake, not a complete drain protocol. */
 +#include <linux/bitops.h>
@@ -523,9 +660,10 @@
 +EXPORT_SYMBOL_GPL(cannon_mt6853_camsv_reset);
 +
 +MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Cannon mt6853-camsv-reset");
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/mt6853-camsv-resource.c
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,74 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/module.h>
 +#include <linux/irq.h>
@@ -599,9 +737,10 @@
 +EXPORT_SYMBOL_GPL(cannon_mt6853_camsv_resources);
 +
 +MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Cannon mt6853-camsv-resource");
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/mt6853-seninf-clk.c
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,113 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/clk.h>
 +#include <linux/device.h>
@@ -714,6 +853,7 @@
 +EXPORT_SYMBOL_GPL(cannon_mt6853_seninf_clocks_open);
 +
 +MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Cannon mt6853-seninf-clk");
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/test-camsv-raw10.c
 @@ -0,0 +1,19 @@
@@ -1033,7 +1173,7 @@
 +#endif
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/camsv-v4l2.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,40 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#ifndef CANNON_CAMSV_V4L2_H
 +#define CANNON_CAMSV_V4L2_H
@@ -1043,43 +1183,25 @@
 +#include <media/v4l2-subdev.h>
 +#include "camsv-slot.h"
 +
++#include "camsv-frame.h"
++
 +/*
-+ * Trusted, built-in board backend only, not selectable from DT. A backend
-+ * must use its OWN bounce buffer, never DMA to userspace/VB2 pages.
-+ * capture_one runs in process context, is bounded, and issues no DMA before
-+ * the graph/stream checks. It feeds ordered IRQ status to the slot core
-+ * under its own synchronization. stop_and_drain must fence subsequent
-+ * DMA, synchronize the owning IRQ and preserve the bounce buffer and all
-+ * DMA/supplier refs indefinitely on a failure; no devm lifetime for that
-+ * retained hardware state. copy_frame is valid only after proven drain.
-+ *
-+ * open_stream must not publish DMA. abort_stream is nonblocking and
-+ * latches cancellation until the next open_stream: it must also reject or
-+ * wake a capture racing into capture_one after abort has returned. It
-+ * only changes the backend cancellation latch and wakes sleepers, with
-+ * no access to MMIO/slot and safe concurrently with quarantine transfer.
-+ * capture_one/drain/copy/close may not take the bridge ioctl mutex or
-+ * notifier lock, or wait for work that requires either lock. The async
-+ * notifier and STREAMOFF call abort before waiting for the capture worker.
-+ * On drain failure quarantine takes ownership of the heap slot and every
-+ * dependent IRQ/DMA/supply ref, independent of bridge/pdev removal. No
-+ * devres-managed allocation can back that hardware state.
++ * The board owns powered resources. open_stream prepares a QUIESCENT
++ * one-shot engine and returns a fresh frame with a masked exclusive IRQ.
++ * trigger starts the sensor only
++ * after the sink is armed. It must be bounded even during STREAMOFF.
++ * stop_and_drain stops the source, masks CAMSV, fences DMA and proves
++ * SMI idle. Local reset or PASS1 alone is not proof. On failure quarantine
++ * owns every supplier reference and the slot independently of removal.
++ * Normal close runs after IRQ and DMA resources have been freed.
 + */
 +struct cannon_camsv_backend {
 +	int (*validate)(struct device *, struct v4l2_subdev *);
-+	int (*open_stream)(struct device *, struct v4l2_subdev *);
-+	/*
-+	 * Check the graph, reported format and shared active pipeline before
-+	 * capture_one. Use cannon_camsv_validate_running_pipeline() when
-+	 * implementing an OF-backed SENINF receiver for the Cannon sensor.
-+	 */
++	int (*open_stream)(struct device *, struct v4l2_subdev *, struct cannon_frame **);
 +	int (*validate_running)(struct device *, struct v4l2_subdev *);
-+	int (*capture_one)(struct device *, struct camsv_slot *, unsigned long long);
-+	void (*abort_stream)(struct device *);
++	int (*trigger)(struct device *, struct v4l2_subdev *, dma_addr_t);
 +	int (*stop_and_drain)(struct device *);
-+	void (*quarantine)(struct device *, struct camsv_slot *);
-+	/* Initialize all requested output bytes, including row padding. */
-+	int (*copy_frame)(struct device *, void *, size_t);
++	void (*quarantine)(struct device *, struct camsv_slot *, struct cannon_frame *);
 +	void (*close_stream)(struct device *);
 +};
 +
@@ -1089,11 +1211,12 @@
 +	struct fwnode_handle *endpoint;
 +	struct fwnode_handle *sensor_endpoint;
 +	u32 width, height, fourcc, bytesperline, sizeimage;
++	u32 imgo_bus_flags; /* Board-verified stride control bits. */
 +};
 +#endif
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/mt6853-camera-hw.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,31 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#ifndef CANNON_MT6853_CAMERA_HW_H
 +#define CANNON_MT6853_CAMERA_HW_H
@@ -1101,6 +1224,11 @@
 +/* From MT6853 vendor cam_regs.h, not RAW ISP register layout. */
 +#define CANNON_CAMSV_INT_STATUS 0x001c
 +#define CANNON_CAMSV_IMGO_BASE  0x0420
++/* DMAO_CAMSV_B::_config and setBaseAddr, Cannon MT6853 vendor HAL. */
++#define CANNON_CAMSV_IMGO_OFS    0x0428
++#define CANNON_CAMSV_IMGO_XSIZE  0x0430
++#define CANNON_CAMSV_IMGO_YSIZE  0x0434
++#define CANNON_CAMSV_IMGO_STRIDE 0x0438
 +#define CANNON_CAMSV_SOF        (1U << 6)
 +#define CANNON_CAMSV_PASS1_DONE   (1U << 11) /* hardware PASS1 done */
 +#define CANNON_CAMSV_ERRORS    ((1U << 4) | (1U << 5) | (1U << 16) | (1U << 17))
@@ -1182,18 +1310,16 @@
 +#endif
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/README.md
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,61 @@
 +# Cannon single-frame CAMSV bridge, no hardware backend
 +
-+This is an independently buildable VB2/MMAP software bridge plus a
-+receiver graph validation contract. No OF matching, board instance,
-+register writes, or default config are added. A trusted board backend
-+must implement reciprocal endpoints, register SENINF as a V4L2 subdev
-+with an explicit endpoint-to-pad mapper, create links, start a shared
-+pipeline, configure/enable the receiver and start the sensor. A second
-+validation now runs after open and before any capture worker or DMA.
-+The capture backend owns its bounce buffer independently of VB2;
-+drain failures quarantine, not unmap, live DMA memory.
++The bridge registers a SENINF subdevice, creates immutable links and checks
++the active pipeline before handing control to a board owner. Its parent
++must be the receiver with the matching local endpoint. The worker waits
++up to 500 ms for ordered SOF and PASS1, synchronizes the exclusive IRQ,
++and requires an independent DMA drain before copying packed rows.
++The board still has to configure D-PHY, select a route, arm the hardware,
++start the sensor and prove the SMI drain. There is no automatic binding.
 +
 +Do not copy CAMSV size/stride registers from MT6765/MT6768 just because
 +of their names. Android MT6853 camera_isp.c and cam_regs.h give IMGO
@@ -1230,8 +1356,8 @@
 +Packed Bayer RAW10 is validated at the VB2 boundary: four pixels per
 +five bytes, checked pitch and exact non-overflowing frame size. At
 +1632×1224 the minimum packed pitch is 2040 bytes and frame size
-+2496960 bytes. A 2048-byte pitch is accepted as an example of a padded
-+V4L2 layout, **not** a claim about CAMSV alignment. A trusted backend
++2496960 bytes. The exported pitch is fixed at 2040 bytes. A padded DMA pitch is
++accepted only when the board confirms packed RAW10. A trusted backend
 +must prove the physical layout and normalize it if needed; do not
 +copy these numbers to hardware registers. It must initialize all
 +bytes before returning a buffer, including padding.
@@ -1246,3 +1372,276 @@
 +map the overlapping SENINF windows, set CAMTG/MCLK, assign routes or
 +power a receiver by itself. Call only from a future verified SENINF-top
 +owner, which must retain the clock bundle through DMA quarantine.
+--- /dev/null
++++ b/drivers/media/platform/cannon-camsv/camsv-frame.c
+@@ -0,0 +1,239 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single-shot CAMSV buffer, packed RAW10 only. No autonomous MMIO writes. */
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/slab.h>
++#include "camsv-frame.h"
++
++#define ROW_BYTES (1632U / 4 * 5)
++#define ROWS 1224U
++
++struct cannon_frame {
++	struct device *dev;
++	void __iomem *regs;
++	void *cpu;
++	dma_addr_t dma;
++	unsigned int pitch, irq;
++	struct completion done;
++	spinlock_t lock;
++	struct camsv_slot *slot;
++	u64 epoch;
++	bool cancelled, terminal, lost, readable, synced;
++	int result;
++};
++
++static irqreturn_t frame_irq(int irq, void *arg)
++{
++	struct cannon_frame *f = arg;
++	u32 status;
++	unsigned long flags;
++
++	spin_lock_irqsave(&f->lock, flags);
++	status = readl(f->regs + CANNON_CAMSV_INT_STATUS);
++	if (f->slot && status) {
++		if (camsv_irq(f->slot, f->epoch, status) != CAMSV_OK)
++			f->result = -EIO;
++		else if (f->slot->done)
++			f->result = 0;
++		if (f->result != -EINPROGRESS) {
++			f->terminal = true;
++			complete(&f->done);
++		}
++	}
++	spin_unlock_irqrestore(&f->lock, flags);
++	return status ? IRQ_HANDLED : IRQ_NONE;
++}
++
++struct cannon_frame *cannon_frame_alloc(struct device *dev, void __iomem *regs,
++				       int irq, unsigned int pitch)
++{
++	struct cannon_frame *f;
++	int ret;
++
++	if (!dev || !regs || irq <= 0 || pitch < ROW_BYTES || pitch > 4096 ||
++	    !IS_ALIGNED(pitch, 8))
++		return ERR_PTR(-EINVAL);
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return ERR_PTR(-ENOMEM);
++	f->dev = get_device(dev);
++	f->regs = regs;
++	f->irq = irq;
++	f->pitch = pitch;
++	spin_lock_init(&f->lock);
++	init_completion(&f->done);
++	f->cpu = dma_alloc_coherent(dev, pitch * ROWS, &f->dma, GFP_KERNEL);
++	if (!f->cpu) {
++		ret = -ENOMEM;
++		goto put;
++	}
++	if (f->dma > U32_MAX - (pitch * ROWS - 1)) {
++		ret = -ERANGE;
++		goto free;
++	}
++	ret = request_irq(irq, frame_irq, IRQF_NO_AUTOEN, "cannon-camsv", f);
++	if (ret)
++		goto free;
++	return f;
++free:
++	dma_free_coherent(dev, pitch * ROWS, f->cpu, f->dma);
++put:
++	put_device(f->dev);
++	kfree(f);
++	return ERR_PTR(ret);
++}
++EXPORT_SYMBOL_GPL(cannon_frame_alloc);
++
++int cannon_frame_begin(struct cannon_frame *f, struct camsv_slot *slot,
++		       u64 epoch, dma_addr_t *target)
++{
++	unsigned long flags;
++
++	if (!slot || !target || !slot->active || slot->epoch != epoch ||
++	    !slot->needs_drain || slot->state != CAMSV_RUNNING)
++		return -EINVAL;
++	if (f->slot || f->lost || f->readable)
++		return -EBUSY;
++	memset(f->cpu, 0, f->pitch * ROWS);
++	dma_wmb();
++	spin_lock_irqsave(&f->lock, flags);
++	if (f->cancelled) {
++		spin_unlock_irqrestore(&f->lock, flags);
++		return -ECANCELED;
++	}
++	reinit_completion(&f->done);
++	f->terminal = false;
++	f->synced = false;
++	f->result = -EINPROGRESS;
++	f->slot = slot;
++	f->epoch = epoch;
++	*target = f->dma;
++	spin_unlock_irqrestore(&f->lock, flags);
++	enable_irq(f->irq);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_begin);
++
++int cannon_frame_program(struct cannon_frame *f, u32 bus_flags)
++{
++	void __iomem *regs = f->regs;
++	u32 stride = bus_flags | f->pitch;
++
++	if (f->lost || !f->slot || f->synced || READ_ONCE(f->terminal) ||
++	    READ_ONCE(f->cancelled))
++		return -ECANCELED;
++	switch (bus_flags) {
++	case 0x08000000:
++	case 0x08030000:
++	case 0x08070000:
++	case 0x080f0000:
++		break;
++	default:
++		return -EINVAL;
++	}
++	if (!IS_ALIGNED(f->pitch, 1 + ((bus_flags >> 16) & 15)))
++		return -EINVAL;
++	writel(ROW_BYTES - 1, regs + CANNON_CAMSV_IMGO_XSIZE);
++	writel(ROWS - 1, regs + CANNON_CAMSV_IMGO_YSIZE);
++	writel(stride, regs + CANNON_CAMSV_IMGO_STRIDE);
++	writel(0, regs + CANNON_CAMSV_IMGO_OFS);
++	writel(lower_32_bits(f->dma), regs + CANNON_CAMSV_IMGO_BASE);
++	if (readl(regs + CANNON_CAMSV_IMGO_BASE) != lower_32_bits(f->dma) ||
++	    readl(regs + CANNON_CAMSV_IMGO_OFS) ||
++	    readl(regs + CANNON_CAMSV_IMGO_XSIZE) != ROW_BYTES - 1 ||
++	    readl(regs + CANNON_CAMSV_IMGO_YSIZE) != ROWS - 1 ||
++	    readl(regs + CANNON_CAMSV_IMGO_STRIDE) != stride)
++		return -EIO;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_program);
++
++int cannon_frame_wait(struct cannon_frame *f)
++{
++	unsigned long flags;
++	int ret;
++
++	if (!f->slot || f->lost)
++		return -EINVAL;
++	wait_for_completion_timeout(&f->done, msecs_to_jiffies(500));
++	spin_lock_irqsave(&f->lock, flags);
++	ret = f->cancelled ? -ECANCELED : f->terminal ? f->result : -ETIMEDOUT;
++	if (ret) {
++		f->terminal = true;
++		f->result = ret;
++	}
++	spin_unlock_irqrestore(&f->lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_wait);
++
++void cannon_frame_abort(struct cannon_frame *f)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&f->lock, flags);
++	f->cancelled = true;
++	complete(&f->done);
++	spin_unlock_irqrestore(&f->lock, flags);
++}
++EXPORT_SYMBOL_GPL(cannon_frame_abort);
++
++/* The engine must leave status latched until the owner masks and resets it. */
++void cannon_frame_sync_irq(struct cannon_frame *f)
++{
++	if (!f->slot || f->synced)
++		return;
++	disable_irq(f->irq);
++	f->synced = true;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_sync_irq);
++
++int cannon_frame_finish(struct cannon_frame *f, bool idle)
++{
++	if (f->lost)
++		return -EIO;
++	if (!f->slot)
++		return 0;
++	cannon_frame_sync_irq(f);
++	if (!idle) {
++		f->lost = true;
++		__module_get(THIS_MODULE);
++		dev_err(f->dev, "CAMSV drain unconfirmed, DMA buffer retained\n");
++		return -EIO;
++	}
++	f->readable = f->terminal && !f->result && !READ_ONCE(f->cancelled) &&
++		      f->slot->state == CAMSV_RUNNING && f->slot->done;
++	f->slot = NULL;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_finish);
++
++int cannon_frame_copy(struct cannon_frame *f, void *dst, size_t size)
++{
++	unsigned int y;
++
++	if (!f->readable || f->lost || f->slot)
++		return -EIO;
++	if (!dst || size != ROW_BYTES * ROWS)
++		return -EINVAL;
++	dma_rmb();
++	for (y = 0; y < ROWS; ++y)
++		memcpy(dst + y * ROW_BYTES, f->cpu + y * f->pitch, ROW_BYTES);
++	f->readable = false;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_copy);
++
++int cannon_frame_release(struct cannon_frame *f)
++{
++	if (f->lost || f->slot)
++		return -EBUSY;
++	free_irq(f->irq, f);
++	dma_free_coherent(f->dev, f->pitch * ROWS, f->cpu, f->dma);
++	put_device(f->dev);
++	kfree(f);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(cannon_frame_release);
++MODULE_DESCRIPTION("Cannon CAMSV single-frame DMA and IRQ ownership");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/media/platform/cannon-camsv/camsv-frame.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef CANNON_CAMSV_FRAME_H
++#define CANNON_CAMSV_FRAME_H
++#include <linux/dma-mapping.h>
++#include "camsv-slot.h"
++
++struct cannon_frame;
++/* Exclusive IRQ; clocks and power must be held from alloc through release.
++ * All calls serialized by worker except abort, which may race with wait.
++ * begin returns the DMA address before the owner enables the one-shot path.
++ * finish requires the owner to first stop incoming requests, mask interrupts
++ * at the source and obtain an independent DMA and SMI idle acknowledgement.
++ * On failure retain the owner, all suppliers and the slot until reboot.
++ */
++struct cannon_frame *cannon_frame_alloc(struct device *dev, void __iomem *regs,
++				       int irq, unsigned int pitch);
++int cannon_frame_begin(struct cannon_frame *f, struct camsv_slot *slot,
++		       u64 epoch, dma_addr_t *target);
++/* Board must first select packed RAW10 and supply verified bus flags.
++ * Only valid on an idle engine before sensor/gate enable. */
++int cannon_frame_program(struct cannon_frame *f, u32 bus_flags);
++int cannon_frame_wait(struct cannon_frame *f);
++void cannon_frame_abort(struct cannon_frame *f);
++void cannon_frame_sync_irq(struct cannon_frame *f);
++int cannon_frame_finish(struct cannon_frame *f, bool idle);
++int cannon_frame_copy(struct cannon_frame *f, void *dst, size_t size);
++int cannon_frame_release(struct cannon_frame *f);
++#endif
