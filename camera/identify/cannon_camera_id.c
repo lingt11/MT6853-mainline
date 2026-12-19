@@ -6,13 +6,15 @@
 #include <linux/iopoll.h>
 #include <linux/of.h>
 
+extern int cannon_pmic_read16(u16 reg);
+
 static int read_id(void __iomem *bus, u8 addr, u16 reg, int len)
 {
 	const u8 offsets[] = { 4, 8, 16, 20, 24, 32, 40, 44, 48, 0x44, 0x48 };
 	u16 old[ARRAY_SIZE(offsets)], irq, status;
 	int i, ret;
 
-	if (readw(bus + 0x24) || readw(bus + 12) || readw(bus + 0xf4) ||
+	if (readw(bus + 0x24) || readw(bus + 12) ||
 	    (readw(bus + 0x34) != 0x93 || readw(bus + 8) != 0x1ff))
 		return -EBUSY;
 	for (i = 0; i < ARRAY_SIZE(old); i++)
@@ -38,9 +40,16 @@ static int read_id(void __iomem *bus, u8 addr, u16 reg, int len)
 		writew(1, bus + 0x50); /* dedicated controller soft reset */
 		ret = -ETIMEDOUT;
 	} else if (!ret) {
-		ret = (irq & 0x12f) == 1 ? readw(bus) & 255 : -ENXIO;
+		if (irq & 6)
+			ret = -ENXIO;
+		else if ((irq & 0x12f) == 1)
+			ret = readw(bus) & 255;
+		else
+			ret = -EIO;
 	}
-	writew(irq & 0x1ff, bus + 12);
+	if (ret < 0)
+		writew(1, bus + 0x38);
+	writew(readw(bus + 12) & 0x1ff, bus + 12);
 	for (i = ARRAY_SIZE(old) - 1; i >= 0; i--)
 		writew(old[i], bus + offsets[i]);
 	return ret;
@@ -74,15 +83,16 @@ static void identify(void __iomem *wrap, void __iomem *gpio, int nr)
 	if (nr == 9) {
 		id = read_id(bus, 0x35, 0, 1);
 		pr_info("cam-id: FAN PID=%d\n", id);
-		if (id == -ENXIO)
-			pr_info("cam-id: PM8008 L6 type=%d\n", read_id(bus, 9, 0x4504, 2));
+		if (id == 1) {
+			int en = read_id(bus, 0x35, 3, 1);
+			int vsel = read_id(bus, 0x35, 9, 1);
+
+			pr_info("cam-id: FAN enable=%d L6 selector=%d\n", en, vsel);
+		}
 	} else {
-		/* The cam_cal list uses 0xa0, while the sensor uses 0xa2. */
-		id = read_id(bus, 0x50, 1, 2);
-		pr_info("cam-id: EEPROM 50 vendor=%d\n", id);
-		if (id >= 0 || id == -ENXIO)
-			pr_info("cam-id: EEPROM 51 vendor=%d\n",
-				read_id(bus, 0x51, 1, 2));
+		/* This is a manufacturer byte, not a sensor ID. */
+		id = read_id(bus, 0x51, 1, 2);
+		pr_info("cam-id: EEPROM 51 vendor=%d\n", id);
 	}
 close:
 	if (gated) {
@@ -104,6 +114,13 @@ static int __init camera_id_init(void)
 	wrap = ioremap(0x11d04000, 4096);
 	gpio = ioremap(0x10005000, 4096);
 	if (wrap && gpio) {
+		int en = cannon_pmic_read16(0x1c52);
+		int mon = cannon_pmic_read16(0x1c56);
+		int sel = cannon_pmic_read16(0x2014);
+
+		pr_info("cam-id: VCAMIO enable=%d mon=%d selector=%d reset_line=%d core_line=%d\n",
+			en, mon, sel, !!(readl(gpio + 0x210) & BIT(24)),
+			!!(readl(gpio + 0x220) & BIT(18)));
 		identify(wrap, gpio, 9);
 		identify(wrap, gpio, 8);
 	}

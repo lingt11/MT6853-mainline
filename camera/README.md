@@ -23,3 +23,14 @@ make M="$CANNON/camera/ov8856-ofilm" modules
 - I²C9 上的 FAN53870 和 PM8008 分别使用不同的寄存器寻址格式。I²C8 上的 EEPROM 在原厂 cam_cal 表使用 0x50，在 OV8856 驱动使用 0x51。地址均为 7 位。
 - identify 只适用于尚未注册 I²C8/9 的 Cannon。手动加载即触发固定地址读取，短暂开总线时钟。不得与系统 I²C 驱动并用或设置自动加载。
 - GPIO82 是共用电源控制线。禁止在未知供电状态下单独切换。必须明确供电顺序、时钟、CSI 通道、接收端路由与 DMA 停止流程后才能启流。
+
+## 供电检查模块
+
+先构建提供 cannon_pmic_read16 的电池驱动。KDIR 指向匹配运行内核的构建目录，PMIC_DIR 指向生成电池模块的目录。
+
+```sh
+make -C "$KDIR" ARCH=arm64 LLVM=1 M="$CANNON/camera/identify" \
+    KBUILD_EXTRA_SYMBOLS="$PMIC_DIR/Module.symvers" modules
+```
+
+检查模块仅使用 I²C9 的 0x35 和 I²C8 的 0x51。MT6359P 的 VCAMIO 使能和监视寄存器取 bit 0，电压选择取 bits 11:8，编码 12 对应 1.8 V。FAN53870 的 L6 使能取寄存器 0x03 的 bit 5，电压编码在 0x09。设定值不代表实际已上电。读取失败的负数是 Linux 错误码，不作为标识或电压使用。
