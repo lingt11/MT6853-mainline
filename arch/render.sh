@@ -3,18 +3,28 @@
 # Usage: ./render.sh [version]   (version must be digits; defaults to ./version)
 set -eu
 cd "$(dirname "$0")"
-if [ "$#" -gt 0 ]; then
-    printf '%s\n' "$1" > version
-fi
-ver=$(cat version)
+case "$#" in
+    0) ver=$(cat version);;
+    1) ver=$1;;
+    *) echo "usage: $0 [version]" >&2; exit 2;;
+esac
 case "$ver" in ''|*[!0-9]*) echo "invalid Arch version: $ver" >&2; exit 2;; esac
-both_file() {
-    [ -f "$1.in" ] || { echo "missing $1.in" >&2; exit 1; }
-    sed "s/@VERSION@/$ver/g" "$1.in" > "$1.tmp"
-    mv "$1.tmp" "$1"
-}
-both_file modules.patch
-both_file load-gauge
-both_file load-rng
-chmod 755 load-gauge load-rng
+# Prepare all files before replacing any of the tracked outputs.
+stage=$(mktemp -d .render.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+for f in modules.patch load-gauge load-rng; do
+    [ -f "$f.in" ] || { echo "missing $f.in" >&2; exit 1; }
+    sed "s/@VERSION@/$ver/g" "$f.in" > "$stage/$f"
+done
+chmod 755 "$stage/load-gauge" "$stage/load-rng"
+if [ "$#" -eq 1 ]; then
+    printf '%s\n' "$ver" > "$stage/version"
+fi
+for f in modules.patch load-gauge load-rng; do
+    mv "$stage/$f" "$f"
+done
+if [ "$#" -eq 1 ]; then
+    mv "$stage/version" version
+fi
 echo "Arch boot files rendered for cannon-$ver"

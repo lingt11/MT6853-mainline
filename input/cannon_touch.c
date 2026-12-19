@@ -453,6 +453,23 @@ static void touch_poll_work(struct work_struct *w)
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
 }
 
+static void touch_hw_unmap(void)
+{
+	if (spi)
+		iounmap(spi);
+	if (cfg_tl)
+		iounmap(cfg_tl);
+	if (cfg_lm)
+		iounmap(cfg_lm);
+	if (gpio)
+		iounmap(gpio);
+	if (infra)
+		iounmap(infra);
+	if (top)
+		iounmap(top);
+	spi = cfg_tl = cfg_lm = gpio = infra = top = NULL;
+}
+
 static int touch_hw_setup(void)
 {
 	u32 v;
@@ -517,10 +534,6 @@ static int __init cannon_touch_init(void)
 	    !of_machine_is_compatible("mediatek,mt6853"))
 		return -ENODEV;
 
-	ret = touch_hw_setup();
-	if (ret)
-		return ret;
-
 	touch_input = input_allocate_device();
 	if (!touch_input)
 		return -ENOMEM;
@@ -532,29 +545,44 @@ static int __init cannon_touch_init(void)
 	__set_bit(EV_ABS, touch_input->evbit);
 	__set_bit(BTN_TOUCH, touch_input->keybit);
 	touch_input->propbit[0] = BIT(INPUT_PROP_DIRECT);
+	input_alloc_absinfo(touch_input);
+	if (!touch_input->absinfo) {
+		ret = -ENOMEM;
+		goto free_input;
+	}
 	input_set_abs_params(touch_input, ABS_MT_POSITION_X, 0, TOUCH_MAX_X,
 			     0, 0);
 	input_set_abs_params(touch_input, ABS_MT_POSITION_Y, 0, TOUCH_MAX_Y,
 			     0, 0);
 	input_set_abs_params(touch_input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
-	input_mt_init_slots(touch_input, TOUCH_MAX_POINTS, 0);
+	ret = input_mt_init_slots(touch_input, TOUCH_MAX_POINTS, 0);
+	if (ret)
+		goto free_input;
+
+	ret = touch_hw_setup();
+	if (ret)
+		goto unmap;
 
 	ret = touch_download_fw();
 	if (ret) {
 		pr_err("firmware download failed: %d\n", ret);
-		input_free_device(touch_input);
-		return ret;
+		goto unmap;
 	}
 
 	ret = input_register_device(touch_input);
-	if (ret) {
-		input_free_device(touch_input);
-		return ret;
-	}
+	if (ret)
+		goto unmap;
 
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
 	pr_info("FT8719 ready (fw %u bytes)\n", focaltech_fw_len);
 	return 0;
+
+unmap:
+	touch_hw_unmap();
+free_input:
+	input_free_device(touch_input);
+	touch_input = NULL;
+	return ret;
 }
 
 static void __exit cannon_touch_exit(void)
@@ -564,6 +592,8 @@ static void __exit cannon_touch_exit(void)
 		input_unregister_device(touch_input);
 		touch_input = NULL;
 	}
+	/* Stop all MMIO users before releasing the mappings. */
+	touch_hw_unmap();
 }
 module_init(cannon_touch_init);
 module_exit(cannon_touch_exit);

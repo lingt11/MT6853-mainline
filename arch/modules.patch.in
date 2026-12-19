@@ -1,8 +1,8 @@
 --- a/ramdisk/init
 +++ b/ramdisk/init
-@@ -81,6 +81,11 @@
-  mount --bind /home/archroot /arch || fail arch-root
-  mount --bind /home /arch/home || fail arch-home
+@@ -111,6 +111,11 @@
+  say 'booting Arch rootfs from /home/archroot'
+  prepare_arch_root
   cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
 + # Match the modules to this boot without overwriting the recovery set.
 + extra=/arch/usr/lib/cannon-@VERSION@

@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-SCRIPT=/home/lingt/dsh-app/workpath/kept/round2-20261218/cannon-support/files/usr/lib/cannon/cannon-audio
+SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/files/usr/lib/cannon/cannon-audio"
+[ -x "$SCRIPT" ] || { printf 'missing executable fixture: %s\n' "$SCRIPT" >&2; exit 1; }
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 

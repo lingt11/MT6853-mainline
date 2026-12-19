@@ -94,9 +94,10 @@ static int wait_latch(bool ready)
 	return -ETIMEDOUT;
 }
 
-static int sample_current(int *ua)
+static int sample_current(int *ua, s32 *car)
 {
 	int base=rd(0xd0a), v, raw=-1, err, release;
+	int lo = 0, hi = 0;
 
 	if (base<0 || (base & ~0x30)) return -EBUSY;
 	v=rd(0xd08);
@@ -104,11 +105,19 @@ static int sample_current(int *ua)
 	err=latch(base|1);
 	if (!err) err=wait_latch(true);
 	if (!err) raw=rd(0xd8a);
+	if (!err && raw >= 0 && car) {
+		/* MT6359P vendor gauge reads both CAR words while latched. */
+		lo = rd(0xd16);
+		hi = rd(0xd18);
+	}
 	release=latch(base|9);
 	release|=latch(base|8);
 	release|=wait_latch(false);
 	release|=latch(base);
-	if (release || err || raw<0) return -EIO;
+	if (release || err || raw < 0 || lo < 0 || hi < 0)
+		return -EIO;
+	if (car)
+		*car = (s32)((u32)hi << 16 | lo);
 	if (raw>32767) raw-=65535;
 	/* This board has 5 mOhm shunt and CAR_TUNE_VALUE=100. */
 	*ua=div_s64((s64)raw*610352,1000);
@@ -122,7 +131,7 @@ static int get(struct power_supply *psy, enum power_supply_property prop,
 	mutex_lock(&lock);
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		err=sample_current(&val->intval);
+		err=sample_current(&val->intval, NULL);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		v = adc(0);
@@ -238,6 +247,18 @@ static int conn_bits(u16 addr, u16 mask, u16 data)
 		return ret;
 	return (ret & mask) == data ? 0 : -EIO;
 }
+
+int cannon_pmic_read_current_car(int *ua, s32 *car);
+int cannon_pmic_read_current_car(int *ua, s32 *car)
+{
+	int ret;
+
+	mutex_lock(&lock);
+	ret = sample_current(ua, car);
+	mutex_unlock(&lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_pmic_read_current_car);
 
 int cannon_pmic_read16(u16 reg)
 {

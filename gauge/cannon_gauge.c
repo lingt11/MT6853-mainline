@@ -11,7 +11,7 @@ static const enum power_supply_property fields[] = {
 };
 #include "cannon_profiles.h"
 
-extern int cannon_pmic_read16(u16 reg);
+extern int cannon_pmic_read_current_car(int *ua, s32 *car);
 #define DESIGN_UAH 5000000
 /* Use a measured full charge only when supplied at module load. */
 static int full_uah = DESIGN_UAH;
@@ -64,30 +64,23 @@ static int seed(int uv, int ua, int temp)
 	return full_uah - div_s64((s64)q * full_uah, 50410);
 }
 
-/* CURRENT_NOW latches CAR under the parent driver's lock. No PMIC writes
- * here. Retry at the next poll if another latch crossed a word boundary.
- */
+/* Snapshot current and both CAR words under the parent driver lock. */
 static int integrate(void)
 {
-	union power_supply_propval i, v, temp;
-	int hi, lo, ret;
+	union power_supply_propval v, temp;
+	int ua, ret;
 	s32 raw;
 	s64 now, elapsed, delta, nah, uah;
 
-	ret = power_supply_get_property_direct(bat, POWER_SUPPLY_PROP_CURRENT_NOW, &i);
+	ret = cannon_pmic_read_current_car(&ua, &raw);
 	if (ret)
 		return ret;
-	hi = cannon_pmic_read16(0xd18);
-	lo = cannon_pmic_read16(0xd16);
-	if (hi < 0 || lo < 0 || hi != cannon_pmic_read16(0xd18))
-		return -EIO;
-	raw = (s32)((u32)hi << 16 | lo);
 	now = ktime_to_ms(ktime_get_boottime());
 	if (!anchored) {
 		if (power_supply_get_property_direct(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v) ||
 		    power_supply_get_property_direct(bat, POWER_SUPPLY_PROP_TEMP, &temp))
 			return -ENODATA;
-		remaining = seed(v.intval, i.intval, temp.intval);
+		remaining = seed(v.intval, ua, temp.intval);
 		anchored = true;
 	} else {
 		elapsed = now - prev_ms;

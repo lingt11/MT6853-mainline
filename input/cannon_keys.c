@@ -91,6 +91,8 @@ static void key_mon_init(struct key_mon *k, int code, const char *name, bool sta
 	k->stable = state;
 	k->cand = state;
 	k->count = 0;
+	/* Seed EVIOCGKEY state before this input device is registered. */
+	input_report_key(keys_input, code, state);
 }
 
 static void key_mon_update(struct key_mon *k, bool raw)
@@ -185,6 +187,7 @@ static int __init cannon_keys_init(void)
 	key_mon_init(&keys[0], KEY_VOLUMEUP, "volume-up", volup);
 	key_mon_init(&keys[1], KEY_VOLUMEDOWN, "volume-down", voldn);
 	key_mon_init(&keys[2], KEY_POWER, "power", pwr);
+	input_sync(keys_input);
 
 	if (input_register_device(keys_input)) {
 		input_free_device(keys_input);

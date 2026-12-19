@@ -35,3 +35,5 @@ makepkg -f
 ```
 
 `files/` 是源码，`make-source.sh` 生成源码归档，`PKGBUILD` 用其 SHA256 校验。包不会自动刷 boot、改 initramfs、停 SSH、重启或覆盖网络配置。安装前运行 `cannon-preflight` 并备份旧文件。当前手机运行文件为手工部署，`cannon-support` 尚未通过 pacman 安装。
+
+> 修正后的 MAC helper 位于 pkgrel=2 源码。仓库内旧的 pkgrel=1 二进制不含此改动；需重新构建后才可用于 Arch。

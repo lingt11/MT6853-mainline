@@ -10,7 +10,11 @@ sync_time(){
         [ -n "$h" ] || continue
         iso=$(echo "$h" | awk -F'[, ]+' '{m=$3; split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",M," "); for(i=1;i<=12;i++) if(M[i]==m) mm=i; printf "%04d-%02d-%02d %s", $4, mm, $2, $5}')
         [ -n "$iso" ] || continue
-        if date -u -s "$iso" >/dev/null 2>&1; then
+        candidate=$(date -u -d "$iso" +%s 2>/dev/null) || continue
+        case "$candidate" in ''|*[!0-9]*) continue ;; esac
+        # Same validity window as the RTC helper: reject stale cached dates.
+        [ "$candidate" -ge 1735689600 ] && [ "$candidate" -lt 3976214400 ] || continue
+        if date -u -s "@$candidate" >/dev/null 2>&1; then
             log "校时完成(HTTP Date): $(date -u +'%F %T') UTC"
             return 0
         fi

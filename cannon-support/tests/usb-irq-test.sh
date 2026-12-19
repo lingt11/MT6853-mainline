@@ -1,5 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+support=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+arch="$support/../arch/usb-irq"
+packaged="$support/files/usr/lib/cannon/usb-irq"
+cmp "$arch" "$packaged"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/proc/123"
@@ -11,10 +15,22 @@ cat > "$tmp/uclampset" <<'EOF'
 #!/bin/bash
 set -eu
 while [ "$#" -gt 0 ]; do case "$1" in -m) shift; min=$1;; -p) shift; pid=$1;; esac; shift; done
+printf '%s\n' "$pid" >> "$CANNON_PROC/calls"
 sed -i "s/^uclamp.min : .*/uclamp.min : $min/" "$CANNON_PROC/$pid/sched"
 EOF
 chmod 755 "$tmp/uclampset"
-CANNON_PROC="$tmp/proc" CANNON_UCLAMPSET="$tmp/uclampset" /home/lingt/dsh-app/workpath/kept/round2-20261218/repo/arch/usb-irq
-grep -E 'uclamp.min|uclamp.max|policy|prio' "$tmp/proc/123/sched"
-CANNON_PROC="$tmp/proc" CANNON_UCLAMPSET="$tmp/uclampset" /home/lingt/dsh-app/workpath/kept/round2-20261218/repo/arch/usb-irq
+run() { CANNON_PROC="$tmp/proc" CANNON_UCLAMPSET="$tmp/uclampset" "$packaged"; }
+run
+grep -Fxq 'uclamp.min : 0' "$tmp/proc/123/sched"
+grep -Fxq 'uclamp.max : 1024' "$tmp/proc/123/sched"
+grep -Fxq 'policy : 0' "$tmp/proc/123/sched"
+grep -Fxq 'prio : 120' "$tmp/proc/123/sched"
+run
+[[ $(cat "$tmp/proc/calls") == 123 ]]
+printf 'Name:\tirq/143-11201000.usb\nPPid:\t1\n' > "$tmp/proc/123/status"
+if run; then
+    echo 'non-kernel process unexpectedly accepted' >&2
+    exit 1
+fi
+[[ $(cat "$tmp/proc/calls") == 123 ]]
 echo 'usb-irq mock test ok'

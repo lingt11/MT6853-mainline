@@ -5,5 +5,26 @@ if [ ! -e /sys/module/cannon_gauge ]; then
  sha256sum -c ../../gauge.sha256
  insmod ./cannon_gauge.ko
 fi
+# Keep the loader exit contract; diagnostics are not a boot dependency.
 test -r /sys/class/power_supply/battery/capacity
 test -r /sys/class/power_supply/battery/status
+warn() { echo "cannon-gauge: module loaded; $*" >&2; }
+if capacity=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null) &&
+   [ -n "$capacity" ]; then
+ case "$capacity" in
+  *[!0-9]*) warn 'invalid capacity';;
+  *) [ "$capacity" -le 100 ] || warn 'invalid capacity';;
+ esac
+else
+ warn 'capacity currently unavailable'
+fi
+if status=$(cat /sys/class/power_supply/battery/status 2>/dev/null) &&
+   [ -n "$status" ]; then
+ case "$status" in
+  Unknown) warn 'charging status not known yet';;
+  Charging|Discharging|'Not charging'|Full) ;;
+  *) warn 'invalid status';;
+ esac
+else
+ warn 'status currently unavailable'
+fi

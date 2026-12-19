@@ -5,6 +5,25 @@ if grep -q '^/dev/zram0 ' /proc/swaps; then exit 0; fi
 if [ "$(cat /sys/block/zram0/disksize)" = 0 ]; then
  echo lz4 >/sys/block/zram0/comp_algorithm
  echo 3221225472 >/sys/block/zram0/disksize
- mkswap -L cannon-zram /dev/zram0
+ if mkswap -L cannon-zram /dev/zram0; then
+  :
+ else
+  rc=$?
+  # Only reset the previously empty device we initialized in this run.
+  # Preserve the formatting failure even if reset itself fails.
+  if grep -q '^/dev/zram0[[:space:]]' /proc/swaps; then
+   echo 'cannon-zram: active after mkswap failure; not resetting' >&2
+  else
+   inactive=$?
+   if [ "$inactive" -eq 1 ] && grep -q '^Filename[[:space:]]' /proc/swaps; then
+    if ! echo 1 >/sys/block/zram0/reset; then
+     echo 'cannon-zram: could not reset after mkswap failure' >&2
+    fi
+   else
+    echo 'cannon-zram: cannot verify swap state; not resetting' >&2
+   fi
+  fi
+  exit "$rc"
+ fi
 fi
 swapon --priority 150 /dev/zram0

@@ -34,6 +34,12 @@ fi
 # 面板/电源等模块（电池/GPU/按键/触摸已在 initramfs 中加载）
 # Load the #28 LVTS cooling build after CPUFreq. Retain stock telemetry as fallback.
 for m in cannon_display cannon_cpufreq cannon_soc; do
+	# The legacy LK scanout helper cannot bind without a registered
+	# simple-framebuffer driver. Do not probe its MMIO on native DRM.
+	if [ "$m" = cannon_display ] &&
+	   [ ! -d /sys/bus/platform/drivers/simple-framebuffer ]; then
+		continue
+	fi
 	if [ "$m" = cannon_soc ] && [ ! -d /sys/module/cannon_soc ] &&
 	   [ -d /sys/module/cannon_cpufreq ] && [ "$(uname -r)" = 7.4.0-rc6 ] &&
 	   [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ] &&

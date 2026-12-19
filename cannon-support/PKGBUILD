@@ -1,7 +1,7 @@
 # Maintainer: local Cannon device support
 pkgname=cannon-support
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Cannon MT6853 userland support: Wi-Fi bring-up, audio, USB bridge, zram, helpers and UCM2"
 arch=('any')
 license=('custom')
@@ -10,7 +10,7 @@ optdepends=('networkmanager: Wi-Fi association and DHCP' 'bluez: Bluetooth' 'upo
 install=cannon-support.install
 backup=('etc/cannon/usb-audio-bridge.conf' 'etc/wireplumber/wireplumber.conf.d/50-cannon-ucm.conf' 'etc/systemd/system/usb-audio-bridge.service.d/20-uac2.conf' 'etc/systemd/system/cannon-bluetooth.service.d/10-wifi.conf')
 source=('cannon-support-0.2.0-src.tar.gz')
-sha256sums=('f255f46087e79ea5f404e351f7560994e51ca33b8e3c338201fb7bee1d281614')
+sha256sums=('04093caaa1408c8f040f6e592ae217f311ce9effaf6b15bba308a63e2479bad0')
 options=('!strip')
 
 package() {

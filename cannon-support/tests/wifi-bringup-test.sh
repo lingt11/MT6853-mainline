@@ -1,8 +1,16 @@
 #!/bin/bash
 set -euo pipefail
-SCRIPT=/home/lingt/dsh-app/workpath/kept/round2-20261218/cannon-support/files/usr/lib/cannon/wifi-bringup
+SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/files/usr/lib/cannon/wifi-bringup"
+[ -x "$SCRIPT" ] || { printf 'missing executable fixture: %s\n' "$SCRIPT" >&2; exit 1; }
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  for dir in "$WORK"/*; do
+    D=$dir
+    kill_launcher
+  done
+  rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 
 setup() {
   CASE=$1; rm -rf "$WORK/$CASE"; D=$WORK/$CASE

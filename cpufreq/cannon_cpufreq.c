@@ -558,6 +558,25 @@ static struct cpufreq_driver cannon_cpufreq_drv = {
 	.exit = cannon_cpufreq_exit,
 };
 
+static void cannon_cpufreq_put_resources(void)
+{
+	if (pmic_write16)
+		symbol_put(cannon_pmic_write16);
+	if (pmic_read16)
+		symbol_put(cannon_pmic_read16);
+	pmic_write16 = NULL;
+	pmic_read16 = NULL;
+	if (cannon_fhctl)
+		iounmap(cannon_fhctl);
+	if (cannon_mcu)
+		iounmap(cannon_mcu);
+	if (cannon_apmixed)
+		iounmap(cannon_apmixed);
+	cannon_fhctl = NULL;
+	cannon_mcu = NULL;
+	cannon_apmixed = NULL;
+}
+
 static int __init cannon_cpufreq_register(void)
 {
 	void __iomem *apmixed, *mcu;
@@ -649,14 +668,9 @@ err_table:
 		kfree(clusters[i].table);
 		clusters[i].table = NULL;
 	}
-	if (pmic_write16)
-		symbol_put(cannon_pmic_write16);
-	if (pmic_read16)
-		symbol_put(cannon_pmic_read16);
 err_sym:
-	iounmap(apmixed);
-	iounmap(mcu);
 err_map:
+	cannon_cpufreq_put_resources();
 	return ret;
 }
 
@@ -669,19 +683,7 @@ static void __exit cannon_cpufreq_unregister(void)
 		kfree(clusters[i].table);
 		clusters[i].table = NULL;
 	}
-	if (pmic_write16)
-		symbol_put(cannon_pmic_write16);
-	if (pmic_read16)
-		symbol_put(cannon_pmic_read16);
-	if (cannon_apmixed)
-		iounmap(cannon_apmixed);
-	if (cannon_mcu)
-		iounmap(cannon_mcu);
-	if (cannon_fhctl)
-		iounmap(cannon_fhctl);
-	cannon_apmixed = NULL;
-	cannon_mcu = NULL;
-	cannon_fhctl = NULL;
+	cannon_cpufreq_put_resources();
 }
 
 module_init(cannon_cpufreq_register);

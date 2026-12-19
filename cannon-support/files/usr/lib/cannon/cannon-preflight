@@ -14,7 +14,7 @@ check_file /lib/firmware/WIFI_RAM_CODE_soc2_0_3c_1.bin
 check_exec /usr/local/bin/wmtloader
 check_exec /usr/local/bin/mtk_launcher
 check_file /etc/wifi-mac
-version=${CANNON_VERSION:-147}
+version=${CANNON_VERSION:-148}
 if [ -d "/usr/lib/cannon-$version/modules/extra" ]; then ok "/usr/lib/cannon-$version/modules/extra"; else miss "/usr/lib/cannon-$version/modules/extra"; fi
 if [ -d "/usr/lib/cannon-$version" ]; then ok "/usr/lib/cannon-$version"; else miss "/usr/lib/cannon-$version"; fi
 

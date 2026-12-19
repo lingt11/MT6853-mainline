@@ -7,12 +7,12 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/gauge" \
   KBUILD_EXTRA_SYMBOLS="$PWD/wifi/pmic/Module.symvers" modules
 ```
 
-先加载 cannon_battery 和 cannon_charge，再加载 cannon_gauge，最后启动 UPower 和 Android。扩展只观察电池，不调整充电策略。
+重新构建并替换同一组 cannon_battery 与 cannon_gauge 模块；旧 cannon_battery 不导出新的原子快照符号。先加载 cannon_battery 和 cannon_charge，再加载 cannon_gauge，最后启动 UPower 和 Android。扩展只观察电池，不调整充电策略。
 
 ## 算法与限制
 
 - 首次加载使用原厂 battery0 的五档温度表。按温度和电压插值，用实时电流与内阻补偿端电压。表中电量按 50410 个 0.1 mAh 单位归一化，设计容量取 5000000 µAh。
-- 每 15 秒由 CURRENT_NOW 触发父驱动原有的 FGADC 锁存，读取 0xd18 和 0xd16，复读高字以排除跨字进位。采用原厂 5 mΩ 和 CAR_TUNE_VALUE 100 对应的 85 nAh/计数，保留不足 1 µAh 的余数。
+- 每 15 秒由父驱动使用原有的 FGADC 锁存，在同一把锁和同一次锁存内读取电流及 CAR 低字 0xd16、高字 0xd18 后再释放。采用原厂 5 mΩ 和 CAR_TUNE_VALUE 100 对应的 85 nAh/计数，保留不足 1 µAh 的余数。
 - current_avg 是相邻成功采样间的平均电流，充电为正。charge_now 和 charge_counter 都是估计剩余电量。充电器报告 Full 时校准到满电。超过 10 A 等效变化的跳变被丢弃。
 - 尚未保存跨重启基准，也未学习老化容量。charge_full 暂用设计值。长期误差、放电和低温表现需完整周期实测。
 
