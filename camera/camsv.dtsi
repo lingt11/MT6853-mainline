@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* MT6853 resources only. No assumed sensor-to-receiver routing. */
+/ {
+	camsv3: camera@1a092000 {
+		compatible = "mediatek,camsv3";
+		reg = <0 0x1a092000 0 0x1000>;
+		interrupts = <0 327 4>;
+		status = "disabled";
+	};
+	camsv4: camera@1a093000 {
+		compatible = "mediatek,camsv4";
+		reg = <0 0x1a093000 0 0x1000>;
+		interrupts = <0 328 4>;
+		status = "disabled";
+	};
+	camsv5: camera@1a094000 {
+		compatible = "mediatek,camsv5";
+		reg = <0 0x1a094000 0 0x1000>;
+		interrupts = <0 329 4>;
+		status = "disabled";
+	};
+	camsv6: camera@1a095000 {
+		compatible = "mediatek,camsv6";
+		reg = <0 0x1a095000 0 0x1000>;
+		interrupts = <0 330 4>;
+		status = "disabled";
+	};
+	camsv7: camera@1a096000 {
+		compatible = "mediatek,camsv7";
+		reg = <0 0x1a096000 0 0x1000>;
+		interrupts = <0 334 4>;
+		status = "disabled";
+	};
+	camsv8: camera@1a097000 {
+		compatible = "mediatek,camsv8";
+		reg = <0 0x1a097000 0 0x1000>;
+		interrupts = <0 335 4>;
+		status = "disabled";
+	};
+};
