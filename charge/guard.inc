@@ -41,10 +41,10 @@ static int get_property(struct power_supply *psy, enum power_supply_property p,
 			return -ENODATA;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
-		v->intval = 60;
+		v->intval = 80;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
-		v->intval = 80;
+		v->intval = 90;
 		break;
 	default:
 		return -EINVAL;
@@ -289,17 +289,17 @@ static int decide(struct chip_state *s1, u64 now)
 		return 0;
 	}
 	rest_pct = percent(uv / 1000);
-	if (rest_pct >= 80) {
+	if (rest_pct >= 90) {
 		if (!holding)
 			pr_info("cannon-chg: hold %d%% mv=%d temp10=%d\n",
 				rest_pct, uv / 1000, temp);
 		holding = true;
 	}
-	if (holding && rest_pct > 60) {
+	if (holding && rest_pct > 80) {
 		low_since = 0;
 		return 0;
 	}
-	if (temp < 120 || temp >= GUARD_HOT_RESTART || uv >= 4150000 || (s1->ichg >> 2) > 4 ||
+	if (temp < 120 || temp >= GUARD_HOT_RESTART || uv >= 4200000 || (s1->ichg >> 2) > 4 ||
 	    (s1->ctrl & 0x1e) != 0x1a || (s1->stat >> 6) == 1) {
 		low_since = 0;
 		return 0;
