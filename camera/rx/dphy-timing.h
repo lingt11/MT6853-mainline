@@ -56,7 +56,7 @@ static inline int check_route(struct device *dev, void __iomem *base, void __iom
 	return restored ? ret : -EIO;
 }
 
-static int check_port_timing(unsigned int port, struct device *dev, void __iomem *rx, bool route,
+static int check_port_timing(unsigned int port, bool low_rate, struct device *dev, void __iomem *rx, bool route,
 			int (*run)(struct device *, void __iomem *, void __iomem *, void *),
 			void *ctx)
 {
@@ -91,7 +91,7 @@ static int check_port_timing(unsigned int port, struct device *dev, void __iomem
 	for (j = 0; j < ARRAY_SIZE(steps); j++) {
 		for (i = steps[j].first; i < steps[j].end; i++) {
 			v = readl(base + reg[i]);
-			u32 val = port && steps[j].mask == BIT(29) ? 0 : steps[j].value;
+			u32 val = !low_rate && steps[j].mask == BIT(29) ? 0 : steps[j].value;
 
 			v = (v & ~steps[j].mask) | val;
 			writel(v, base + reg[i]);
@@ -119,5 +119,5 @@ restore:
 	dev_info(dev, "DPHY restored=%d\n", restored);
 	return restored ? ret : -EIO;
 }
-#define check_timing(...) check_port_timing(0, __VA_ARGS__)
+#define check_timing(...) check_port_timing(0, true, __VA_ARGS__)
 #endif

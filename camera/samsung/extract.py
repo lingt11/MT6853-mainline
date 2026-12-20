@@ -11,7 +11,7 @@ for sensor, digest, tables in [
     ('s5kgm1stofilm','85a1f536ccebff098ac2543975c73ba0e41e0457786055f83ac56f08a981650c',
      [('init',950), ('preview',358)]),
     ('s5k3l6ofilm','efdf3e5650eba5d04bdacaf29359e8a7b9871253d559236b630d7f5fffb067eb',
-     [('init_3l6',72), ('cap_3l6',55)])]:
+     [('init_3l6',72), ('cap_3l6',55), ('hs_video',60)])]:
     data = (Path(sys.argv[1]) / (sensor+'_mipi_raw') / (sensor+'_mipiraw_Sensor.c')).read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise SystemExit('Unexpected vendor input: '+sensor)
@@ -22,7 +22,7 @@ for sensor, digest, tables in [
         pairs = list(zip(values[::2],values[1::2]))
         if len(values) != 2*count:
             raise SystemExit('Bad table size')
-        if name == 'cap_3l6':
+        if name in ('cap_3l6','hs_video'):
             if pairs[-3:] != [(0x3c1e,256),(256,259),(0x3c1e,0)]:
                 raise SystemExit('Unexpected stream-on')
             pairs = pairs[:-3]

@@ -40,6 +40,9 @@ module_param(video, bool, 0400);
 module_param(scene, bool, 0400);
 MODULE_PARM_DESC(video, "Enable on-demand V4L2 read nodes");
 MODULE_PARM_DESC(scene, "Permit live sensor input for V4L2 reads instead of bars");
+static unsigned int hd_frames;
+module_param(hd_frames, uint, 0400);
+MODULE_PARM_DESC(hd_frames, "Front 720p30 recording frame limit per open; zero selects still mode");
 static unsigned int line_count, gain_code;
 static u8 *frame_out;
 static size_t frame_len;
@@ -53,6 +56,10 @@ static int deliver_frame(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 	return 0;
 }
 
+static bool auto_exposure = true;
+module_param(auto_exposure, bool, 0400);
+static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame);
+static int queue_hd(const u8 *, u32, u32, u32);
 #include "pattern.h"
 
 static unsigned int target;

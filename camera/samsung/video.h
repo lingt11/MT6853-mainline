@@ -105,6 +105,8 @@ put:
 	return ret;
 }
 
+#include "record.h"
+
 static ssize_t cannon_read(struct file *file, char __user *data, size_t len, loff_t *pos)
 {
 	struct cannon_node *n = video_drvdata(file);
@@ -118,6 +120,8 @@ static ssize_t cannon_read(struct file *file, char __user *data, size_t len, lof
 		return -EMSGSIZE;
 	if (file->f_flags & O_NONBLOCK)
 		return -EAGAIN;
+	if (hd_frames)
+		return read_hd(file, data);
 	if (mutex_lock_interruptible(&camera_lock))
 		return -ERESTARTSYS;
 	if (!n->pdev || quarantined) {
@@ -148,7 +152,7 @@ static ssize_t cannon_read(struct file *file, char __user *data, size_t len, lof
 static const struct v4l2_file_operations cannon_fops = {
 	.owner = THIS_MODULE,
 	.open = v4l2_fh_open,
-	.release = v4l2_fh_release,
+	.release = close_hd,
 	.read = cannon_read,
 	.unlocked_ioctl = video_ioctl2,
 };
@@ -170,6 +174,8 @@ static int probe_cam(struct platform_device *pdev)
 
 	if (!of_machine_is_compatible("xiaomi,cannon") || (scene && !video))
 		return -EINVAL;
+	if (hd_frames && (!video || main || hd_frames > 18000))
+		return -ENODEV;
 	if (!video)
 		return acquire_cam(pdev);
 	if (target || single || bars || receiver || route)
@@ -178,8 +184,8 @@ static int probe_cam(struct platform_device *pdev)
 	if (!n)
 		return -ENOMEM;
 	n->pdev = pdev;
-	n->pix.width = main ? 4000 : 4208;
-	n->pix.height = main ? 3000 : 3120;
+	n->pix.width = main ? 4000 : hd_frames ? 1280 : 4208;
+	n->pix.height = main ? 3000 : hd_frames ? 720 : 3120;
 	n->pix.bytesperline = n->pix.width * 5 / 4;
 	n->pix.sizeimage = n->pix.bytesperline * n->pix.height;
 	n->pix.pixelformat = scene && !main ? V4L2_PIX_FMT_SGBRG10P : V4L2_PIX_FMT_SGRBG10P;
@@ -194,9 +200,9 @@ static int probe_cam(struct platform_device *pdev)
 	if (scene) {
 		v4l2_ctrl_handler_init(&n->ctrls, 2);
 		n->exposure = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_EXPOSURE,
-					       4, main ? 3190 : 3256, 1, 1600);
+					       4, main ? 3190 : hd_frames ? 3264 : 3256, 1, hd_frames ? 2940 : 1600);
 		n->gain = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_ANALOGUE_GAIN,
-					   32, 512, 1, 96);
+					   32, 512, 1, hd_frames ? 256 : 96);
 		if (n->ctrls.error) {
 			ret = n->ctrls.error;
 			v4l2_device_unregister(&n->v4l);
@@ -230,6 +236,7 @@ static void remove_cam(struct platform_device *pdev)
 	if (!video || !v)
 		return;
 	n = container_of(v, struct cannon_node, v4l);
+	shutdown_hd(n);
 	mutex_lock(&camera_lock);
 	n->pdev = NULL;
 	mutex_unlock(&camera_lock);

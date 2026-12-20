@@ -1,6 +1,6 @@
 # Cannon 主摄和前摄
 
-当前提供阻塞式 V4L2 read 单帧采集。两个节点共享 CAMSV3 和 LARB13，串行工作，每次读取重新上电并在结束时释放。模块加载默认只识别。video=1 默认只输出传感器内置彩条，实景需要在加载时显式设置 scene=1。不要同时加载超广角诊断模块。未实现连续预览、自动对焦、自动曝光或闪光同步。
+提供阻塞式 V4L2 read 单帧采集和前摄 720p 连续采集。两个节点共享 CAMSV3 和 LARB13，串行工作，单帧模式每次读取重新上电，录像模式每次会话只上电一次。模块加载默认只识别。video=1 默认只输出传感器内置彩条，实景需要在加载时显式设置 scene=1。不要同时加载超广角诊断模块。录像模式支持自动曝光。未实现自动对焦或闪光同步。
 
 | 模组 | 总线与七位地址 | CSI 端口 | 分辨率 | DMA 行距 | V4L2 每行字节 |
 | --- | --- | --- | --- | --- | --- |
@@ -23,8 +23,9 @@ mkdir -p kit
 cp camera/bus/cannon-camera-i2c.ko camera/power/cannon-cam-power.ko kit/
 cp camera/rx/cannon-cam-cycle.ko camera/rx/cannon-map-test.ko kit/
 cp "$KDIR/drivers/media/platform/cannon-camsv/mt6853-camsv-reset.ko" kit/
-cp camera/samsung/cannon-dual-*.ko camera/samsung/camera.sh camera/samsung/capture.py kit/
-(cd kit && sha256sum *.ko >SHA256SUMS)
+cp camera/samsung/cannon-dual-*.ko camera/samsung/camera.sh camera/samsung/capture.py camera/samsung/record.py kit/
+clang --target=aarch64-linux-gnu -O3 -fuse-ld=lld -fPIC -shared -nostdlib camera/samsung/develop.c -o kit/develop.so
+(cd kit && sha256sum *.ko *.py *.so >SHA256SUMS)
 ```
 
 在手机上进入对应套件目录。需管理员权限，确保没有其他相机模块占用总线。临时覆盖层中的 phandle 只适用于已核对的设备树。以下命令只采内置彩条。
@@ -36,9 +37,28 @@ python3 capture.py front >front.raw
 sh camera.sh stop
 ```
 
-使用实景前先确保镜头朝向合适，注意视频节点对其他进程的访问权限。显式加载 `sh camera.sh live` 后，对应命令为 `python3 capture.py main --live` 或 `python3 capture.py front --live`，需将标准输出重定向至私有文件。结束运行 `sh camera.sh stop`。当前仅支持一次读满一帧，输出是紧密排列的 V4L2 packed RAW10，不包含 DMA 补齐字节。若返回 DMA 排空失败并保留映射，不强制卸载，重启后检查。
+使用实景前先确保镜头朝向合适，注意视频节点对其他进程的访问权限。显式加载 `sh camera.sh live` 后，对应命令为 `python3 capture.py main --live` 或 `python3 capture.py front --live`，需将标准输出重定向至私有文件。结束运行 `sh camera.sh stop`。单帧模式一次读满一帧，输出是紧密排列的 V4L2 packed RAW10，不包含 DMA 补齐字节。若返回 DMA 排空失败并保留映射，不强制卸载，重启后检查。
 
 实机两次通过节点采集的彩条 SHA-256 如下，每帧均核对过行数、保护区和八条色带。
 
 - 主摄 `f57a06c6bfd9542280a6e88c692bc25714709743aa9d60f06e7c1a30e1aebb23`
 - 前摄 `cee5b35b45230dd7778d40575902527519b95315eb9b03666220499994b532c5`
+
+## 前摄 720p30 录像
+
+在匹配的 Cannon 内核和设备树上使用套件。需要 Python 3 和 libturbojpeg.so.0。以下示例用四秒彩条验证，录像时只注册前摄节点。实景需要将两处 bars 都替换成 live，并确认前摄拍摄范围。请使用私有输出目录并预留空间。
+
+```sh
+umask 077
+sh camera.sh bars 120
+trap 'sh camera.sh stop' EXIT
+python3 record.py bars front.avi
+sh camera.sh stop
+trap - EXIT
+```
+
+第二个参数是帧数，每次打开文件后从第一次读取开始采集，0 表示单帧照片模式。读取至 EOF 会等待最后一帧的停机检查。提前关闭会取消采集。只支持阻塞式 read，未提供 MMAP 和 STREAMON。每帧 1152000 字节，V4L2 紧密打包 RAW10。录像脚本在手机上完成去马赛克、简单白平衡、暗部提亮、相邻帧弱降噪和 MJPEG 编码。无音轨。使用传统 AVI 索引，避免单个文件达到 4 GiB。正式录制前应检查可用空间。长时间性能尚未验证。
+
+前摄采用原厂高速模式的中央裁切和 2×2 合并，视角比拍照模式窄。帧长改为 3268 行，行长 4896，像素时钟 480 MHz。完成中断后在下一帧写入前将已验证的 DMA 区复制到 16 帧软件队列。发生超时、队列溢出或跨帧覆盖时返回错误。实景自动曝光按绿通道采样，最多约 30 ms、16 倍模拟增益。每六帧更新一次，优先采用 10 ms 的整数倍。关闭 auto_exposure 后可用 V4L2 曝光和增益控制设置会话初值。
+
+真机验证 1280×720 实景连续拍摄 120 帧。硬件首末帧开始时间相隔 3967095 微秒，119 个间隔，最大间隔 33452 微秒。120 帧均完成，原生 AVI 解码 120 帧，时长 4 秒。低照度下保留噪点，未标定前摄色彩。

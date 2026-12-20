@@ -12,7 +12,8 @@ extern int cannon_mt6853_camsv_quiesce(void __iomem *, void __iomem *, unsigned 
 struct shot_irq {
 	struct completion done;
 	void __iomem *sv;
-	u32 seen;
+	u32 seen, limit, sof, finished;
+	u64 first_ns, last_ns, max_gap;
 	int result;
 };
 
@@ -23,6 +24,31 @@ static irqreturn_t shot_interrupt(int irq, void *data)
 	bool started = q->seen & SHOT_SOF;
 
 	q->seen |= st;
+	if (q->limit) {
+		if (st & SHOT_SOF) {
+			u64 now = ktime_get_ns();
+
+			if (!q->sof)
+				q->first_ns = now;
+			else
+				q->max_gap = max(q->max_gap, now - q->last_ns);
+			q->last_ns = now;
+			if (++q->sof >= q->limit)
+				writel(0, q->sv + 0x134);
+		}
+		if ((st & SHOT_ERR) || q->sof > q->limit ||
+		    ((st & SHOT_DONE) && q->sof != q->finished + 1)) {
+			writel(0, q->sv + 0x134);
+			writel(0, q->sv + 0x18);
+			q->result = -EIO;
+			complete(&q->done);
+		} else if (st & SHOT_DONE) {
+			q->finished++;
+			q->result = 0;
+			complete(&q->done);
+		}
+		return IRQ_HANDLED;
+	}
 	if (st & SHOT_SOF)
 		writel(0, q->sv + 0x134);
 	if ((st & SHOT_ERR) || (started && (st & SHOT_SOF)) || (st & SHOT_DONE)) {
@@ -47,11 +73,12 @@ static void free_image(void *p)
 }
 
 struct shot_mode {
-	u32 width, height, pitch, stride_flags;
+	u32 width, height, pitch, stride_flags, count;
 	u16 addr;
 	bool scene, dual;
 	const char *name;
 	int (*deliver)(const u8 *src, u32 pitch, u32 bytes, u32 rows);
+	int (*meter)(struct i2c_adapter *ad, u16 addr, u32 frame);
 	bool *quarantined;
 	int (*check)(struct i2c_adapter *, u16);
 	int (*stream)(struct i2c_adapter *, u16, bool);
@@ -108,7 +135,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	struct device *owner;
 	struct module *mod;
 	struct cam_shot *s;
-	struct shot_irq q = { .sv = sv, .result = -ETIMEDOUT };
+	struct shot_irq q = { .sv = sv, .limit = m->count, .result = -ETIMEDOUT };
 	typeof(&cannon_mt6853_camsv_quiesce) drain;
 	int ret = -ENODEV, irq, stop, idle;
 	u32 addr, frames, en;
@@ -208,7 +235,29 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 			writel(1, sv + 0x134);
 		}
 	}
-	if (!ret)
+	if (!ret && m->count) {
+		u8 *pixels = s->buf + SHOT_PAD;
+
+		for (u32 i = 1; i <= m->count; i++) {
+			if (!wait_for_completion_timeout(&q.done, msecs_to_jiffies(150))) {
+				ret = -ETIMEDOUT;
+				break;
+			}
+			ret = READ_ONCE(q.result);
+			if (ret || READ_ONCE(q.sof) != i) {
+				ret = ret ?: -EOVERFLOW;
+				break;
+			}
+			dma_rmb();
+			ret = m->deliver(pixels, m->pitch, bytes, m->height);
+			if (READ_ONCE(q.sof) != i)
+				ret = -EOVERFLOW;
+			if (!ret && m->meter && i + 2 < m->count)
+				ret = m->meter(ad, m->addr, i);
+			if (ret)
+				break;
+		}
+	} else if (!ret)
 		ret = wait_for_completion_timeout(&q.done, msecs_to_jiffies(90)) ?
 			q.result : -ETIMEDOUT;
 	writel(0, sv + 0x134);
@@ -223,7 +272,11 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	msleep(40);
 	frames = ((readl(sv + 0x16c) >> 16) - frames) & 255;
 	dev_info(dev, "CAMSV shot irq=%08x frames=%u ret=%d stop=%d\n", q.seen, frames, ret, stop);
-	if (stop || read_byte(ad, m->addr, 0x0100) || frames != 1)
+	if (m->count)
+		dev_info(dev, "HD sof=%u done=%u span_us=%llu gap_us=%llu err=%d\n",
+			 q.sof, q.finished, (q.last_ns - q.first_ns) / 1000, q.max_gap / 1000, ret);
+	if (stop || read_byte(ad, m->addr, 0x0100) ||
+	    (!ret && frames != ((m->count ?: 1) & 255)))
 		ret = -EIO;
 finish:
 	free_irq(irq, &q);
@@ -252,7 +305,16 @@ finish:
 			rows += !!memchr_inv(s->buf + SHOT_PAD + i * m->pitch, 0xa5, bytes);
 		dev_info(dev, "CAMSV shot diagnostic rows=%d\n", rows);
 	} else if (!ret) {
-		ret = publish_bars(dev, s, m);
+		if (m->count) {
+			size_t used = m->pitch * m->height;
+
+			if (memchr_inv(s->buf, 0xa5, SHOT_PAD) ||
+			    memchr_inv(s->buf + SHOT_PAD + used, 0xa5,
+				       s->capacity - used + SHOT_PAD))
+				ret = -EOVERFLOW;
+		} else {
+			ret = publish_bars(dev, s, m);
+		}
 	}
 done:
 	symbol_put(cannon_mt6853_camsv_quiesce);

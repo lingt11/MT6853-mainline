@@ -73,9 +73,11 @@ static int tg_bars(struct device *dev, struct link_ctx *ctx, u32 expected)
 	if (single || video) {
 		const struct shot_mode mode = {
 			.width = expected & 65535, .height = expected >> 16,
-			.pitch = ctx->port == 1 ? 5056 : 5312, .stride_flags = 0x08030000,
+			.pitch = ctx->port == 1 ? 5056 : hd_frames ? 1600 : 5312, .stride_flags = 0x08030000,
 			.addr = ctx->addr, .dual = true, .scene = scene,
-			.deliver = video ? deliver_frame : NULL,
+			.deliver = hd_frames ? queue_hd : video ? deliver_frame : NULL,
+			.count = hd_frames,
+			.meter = scene && hd_frames && auto_exposure ? meter_hd : NULL,
 			.quarantined = &quarantined,
 			.name = "cannon-samsung-bars",
 			.check = samsung_check, .stream = samsung_gate,
@@ -171,7 +173,8 @@ static int samsung_route(struct device *dev, struct link_ctx *ctx)
 {
 	void __iomem *r = ctx->top;
 	void __iomem *m = r + 0xd00;
-	const u32 expected = ctx->port == 1 ? (3000U << 16) | 4000 : (3120U << 16) | 4208;
+	const u32 expected = ctx->port == 1 ? (3000U << 16) | 4000 :
+		hd_frames ? (720U << 16) | 1280 : (3120U << 16) | 4208;
 	u32 top = readl(r + 0x10), ctl = readl(m), src = readl(m + 4);
 	u32 pol = readl(m + 8), old = readl(m + 0x20);
 	u32 size, err, status;

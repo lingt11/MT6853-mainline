@@ -60,7 +60,14 @@ static int samsung_bars(struct device *dev, struct i2c_adapter *ad, u16 addr)
 	msleep(7);
 	ret = main ? TABLE(reg_init) : TABLE(reg_init_3l6);
 	if (!ret)
-		ret = main ? TABLE(reg_preview) : TABLE(reg_cap_3l6);
+		ret = main ? TABLE(reg_preview) :
+			(hd_frames ? TABLE(reg_hs_video) : TABLE(reg_cap_3l6));
+	/* 480 MHz / 4896 / 3268 = 30 fps (nominal). */
+	if (!ret && hd_frames)
+		ret = send_reg(ad, addr, 0x340, 3268, false);
+	if (!ret && hd_frames && (get_id(ad, addr, 0x340) != 3268 ||
+				    get_id(ad, addr, 0x342) != 4896))
+		return -EIO;
 	if (!ret && !scene)
 		ret = main ? TABLE(gm_pattern) : TABLE(front_pattern);
 	if (!ret && scene && main)
@@ -80,7 +87,7 @@ static int samsung_bars(struct device *dev, struct i2c_adapter *ad, u16 addr)
 	h = get_id(ad, addr, 0x34e);
 	pat = get_id(ad, addr, 0x600);
 	dev_info(dev, "Samsung bars %dx%d pattern=%d\n", w, h, pat);
-	if (pat != (scene ? 0 : 2) || w != (main ? 4000 : 4208) || h != (main ? 3000 : 3120) ||
+	if (pat != (scene ? 0 : 2) || w != (main ? 4000 : hd_frames ? 1280 : 4208) || h != (main ? 3000 : hd_frames ? 720 : 3120) ||
 	    read_byte(ad, addr, 0x100) != 0)
 		return -EINVAL;
 	return (receiver || video) ? test_link(dev, ad, addr) : samsung_stream(dev, ad, addr);
