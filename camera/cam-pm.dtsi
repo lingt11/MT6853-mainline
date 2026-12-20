@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/ {
+	cam_bridges: clock-controller@1a000000 {
+		compatible = "mediatek,mt6853-cam-bridges";
+		reg = <0 0x1a000000 0 0x1000>;
+		#clock-cells = <1>;
+		clocks = <&topckgen 10>;
+	};
+};
+
+&disp_pm {
+	power-domain@0 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		power-domain@1 {
+			reg = <1>;
+			mediatek,infracfg = <&infracfg>;
+			clocks = <&topckgen 10>, <&cam_bridges 0>,
+				 <&cam_bridges 1>, <&cam_bridges 2>, <&cam_bridges 3>;
+			clock-names = "cam", "cam-larb13", "cam-larb14",
+				      "cam-ccu", "cam-cam2mm";
+		};
+	};
+};

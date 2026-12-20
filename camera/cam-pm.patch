@@ -1,0 +1,210 @@
+--- a/include/dt-bindings/power/mt6853-power.h
++++ b/include/dt-bindings/power/mt6853-power.h
+@@ -4,4 +4,6 @@
+ 
+ #define MT6853_POWER_DOMAIN_DISP	0
+ 
++#define MT6853_POWER_DOMAIN_CAM	1
++
+ #endif /* _DT_BINDINGS_POWER_MT6853_POWER_H */
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.h
+@@ -164,6 +164,7 @@
+  * @ext_buck_iso_mask: The mask for external buck isolation
+  * @caps: The flag for active wake-up action.
+  * @rtff_type: The power domain RTFF HW type
++ * @bp_release: Optional one-based release order, zero terminated.
+  * @bp_cfg: bus protection configuration for any subsystem
+  */
+ struct scpsys_domain_data {
+@@ -177,6 +178,7 @@
+ 	u32 ext_buck_iso_mask;
+ 	u16 caps;
+ 	enum scpsys_rtff_type rtff_type;
++	const u8 bp_release[SPM_MAX_BUS_PROT_DATA];
+ 	const struct scpsys_bus_prot_data bp_cfg[SPM_MAX_BUS_PROT_DATA];
+ 	int pwr_sta_offs;
+ 	int pwr_sta2nd_offs;
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -283,9 +283,21 @@
+ 
+ static int scpsys_bus_protect_disable(struct scpsys_domain *pd, u8 flags)
+ {
+-	for (int i = SPM_MAX_BUS_PROT_DATA - 1; i >= 0; i--) {
+-		const struct scpsys_bus_prot_data *bpd = &pd->data->bp_cfg[i];
++	const u8 *order = pd->data->bp_release;
++
++	for (int i = 0; i < SPM_MAX_BUS_PROT_DATA; i++) {
++		const struct scpsys_bus_prot_data *bpd;
++		int idx = SPM_MAX_BUS_PROT_DATA - 1 - i;
+ 		int ret;
++
++		if (order[0]) {
++			if (!order[i])
++				break;
++			if (order[i] > SPM_MAX_BUS_PROT_DATA)
++				return -EINVAL;
++			idx = order[i] - 1;
++		}
++		bpd = &pd->data->bp_cfg[idx];
+ 
+ 		if (!bpd->bus_prot_set_clr_mask)
+ 			continue;
+--- a/drivers/pmdomain/mediatek/mt6853-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6853-pm-domains.h
+@@ -55,6 +55,40 @@
+ 				MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
+ 		},
+ 	},
++	[MT6853_POWER_DOMAIN_CAM] = {
++		.name = "cam",
++		.sta_mask = BIT(23),
++		.ctl_offs = 0x035c,
++		.pwr_sta_offs = 0x016c,
++		.pwr_sta2nd_offs = 0x0170,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++		/* Reverse the two stages, preserving order inside each stage. */
++		.bp_release = { 3, 4, 5, 1, 2 },
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA, BIT(0),
++				MT8192_TOP_AXI_PROT_EN_2_SET,
++				MT8192_TOP_AXI_PROT_EN_2_CLR,
++				MT8192_TOP_AXI_PROT_EN_2_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(0) | BIT(2),
++				MT8192_TOP_AXI_PROT_EN_MM_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(22),
++				MT8192_TOP_AXI_PROT_EN_1_SET,
++				MT8192_TOP_AXI_PROT_EN_1_CLR,
++				MT8192_TOP_AXI_PROT_EN_1_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(1) | BIT(3),
++				MT8192_TOP_AXI_PROT_EN_MM_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(19),
++				MT8192_TOP_AXI_PROT_EN_VDNR_SET,
++				MT8192_TOP_AXI_PROT_EN_VDNR_CLR,
++				MT8192_TOP_AXI_PROT_EN_VDNR_STA1),
++		},
++	},
+ };
+ 
+ static const struct scpsys_soc_data mt6853_scpsys_data = {
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -34,7 +34,7 @@
+ obj-$(CONFIG_COMMON_CLK_MT6797_MMSYS) += clk-mt6797-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6797_VDECSYS) += clk-mt6797-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT6797_VENCSYS) += clk-mt6797-venc.o
+-obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-mm.o
++obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-mm.o clk-mt6853-cam.o
+ obj-$(CONFIG_COMMON_CLK_MT2701) += clk-mt2701.o
+ obj-$(CONFIG_COMMON_CLK_MT2701_AUDSYS) += clk-mt2701-aud.o
+ obj-$(CONFIG_COMMON_CLK_MT2701_BDPSYS) += clk-mt2701-bdp.o
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6853-cam.c
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/platform_device.h>
++
++struct cam_gate {
++	struct clk_hw hw;
++	void __iomem *base;
++	u32 mask;
++};
++
++/* Only genpd may request these bridge gates, between power-on and isolation.
++ * No is_enabled callback: debugfs must never touch a powered-off CAM bank.
++ */
++static int cam_enable(struct clk_hw *hw)
++{
++	struct cam_gate *g = container_of(hw, struct cam_gate, hw);
++	u32 val;
++	int ret;
++
++	writel(g->mask, g->base + 8);
++	ret = readl_poll_timeout_atomic(g->base, val, !(val & g->mask), 1, 100);
++	if (ret)
++		writel(g->mask, g->base + 4);
++	return ret;
++}
++
++static void cam_disable(struct clk_hw *hw)
++{
++	struct cam_gate *g = container_of(hw, struct cam_gate, hw);
++
++	writel(g->mask, g->base + 4);
++	readl(g->base);
++}
++
++static const struct clk_ops cam_ops = {
++	.enable = cam_enable,
++	.disable = cam_disable,
++};
++
++static int cam_probe(struct platform_device *pdev)
++{
++	static const struct {
++		const char *name;
++		u8 bit;
++	} gates[] = {
++		{ "cam_m_larb13", 0 }, { "cam_m_larb14", 2 },
++		{ "cam_m_ccu_gals", 18 }, { "cam_m_cam2mm_gals", 19 },
++	};
++	const struct clk_parent_data parent = { .index = 0 };
++	struct device *dev = &pdev->dev;
++	struct clk_hw_onecell_data *data;
++	void __iomem *base;
++	int ret;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++	data = devm_kzalloc(dev, struct_size(data, hws, ARRAY_SIZE(gates)), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	data->num = ARRAY_SIZE(gates);
++	for (unsigned int i = 0; i < data->num; i++) {
++		struct clk_init_data init = {
++			.name = gates[i].name,
++			.ops = &cam_ops,
++			.flags = CLK_IGNORE_UNUSED,
++			.parent_data = &parent,
++			.num_parents = 1,
++		};
++		struct cam_gate *g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++
++		if (!g)
++			return -ENOMEM;
++		g->base = base;
++		g->mask = BIT(gates[i].bit);
++		g->hw.init = &init;
++		ret = devm_clk_hw_register(dev, &g->hw);
++		if (ret)
++			return ret;
++		data->hws[i] = &g->hw;
++	}
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
++}
++
++static const struct of_device_id cam_match[] = {
++	{ .compatible = "mediatek,mt6853-cam-bridges" },
++	{}
++};
++
++static struct platform_driver cam_driver = {
++	.probe = cam_probe,
++	.driver = {
++		.name = "mt6853-cam-bridges",
++		.of_match_table = cam_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(cam_driver);
