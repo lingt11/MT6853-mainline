@@ -644,8 +644,8 @@
 +	if (!base)
 +		return -EINVAL;
 +	ctl = base + CAMSV_SW_CTL;
-+	/* Do not accept a stale acknowledgement from an unfinished reset. */
-+	if (readl(ctl) & (CAMSV_IMGO_RST_TRIG | CAMSV_IMGO_RST_ST | CAMSV_SW_RST))
++	/* IMGO_RST_ST alone is high at idle on CAMSV3. Check both commands. */
++	if (readl(ctl) & (CAMSV_IMGO_RST_TRIG | CAMSV_SW_RST))
 +		return -EBUSY;
 +	writel(CAMSV_IMGO_RST_TRIG, ctl);
 +	ret = readl_poll_timeout(ctl, value,
@@ -702,7 +702,7 @@
 +	v = readl(base + CAMSV_TG_SEN_MODE);
 +	writel(v & ~BIT(0), base + CAMSV_TG_SEN_MODE);
 +	if ((readl(base + CAMSV_TG_SEN_MODE) & BIT(0)) ||
-+	    (readl(base + CAMSV_SW_CTL) & GENMASK(2, 0)))
++	    (readl(base + CAMSV_SW_CTL) & (CAMSV_IMGO_RST_TRIG | CAMSV_SW_RST)))
 +		return -EIO;
 +	ret = readl_poll_timeout(larb13 + LARB_STAT, state,
 +				 !state && !readl(larb13 + LARB_OSTD_MON(port)),

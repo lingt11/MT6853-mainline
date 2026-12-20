@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include "tg-test.h"
 /* CAM_MUX index 3 is a routing test, not proof of CAMSV instance ID. */
 static bool cam_mux;
 module_param(cam_mux, bool, 0400);
@@ -7,45 +8,48 @@ static int downstream_bars(struct device *dev, struct i2c_adapter *ad,
 			   void __iomem *r, u32 expected)
 {
 	void __iomem *c = r + 0x400;
-	u32 src = readl(c), enabled = readl(c + 0x10);
-	u32 mode = readl(c + 0x130), old = readl(c + 0x134);
+	unsigned int idx = tg_test ? 5 : 3;
+	void __iomem *sel = c + 4 * (idx / 4), *chk = c + 0x100 + 16 * idx;
+	u32 mask = 15U << (8 * (idx % 4));
+	u32 src = readl(sel), enabled = readl(c + 0x10);
+	u32 mode = readl(chk), old = readl(chk + 4);
 	u32 size, err, irq;
 	int ret = -EIO;
 
-	if ((enabled && (enabled != 0xffff || src != 0x03020100)) || (readl(c + 0x2c) & 3) ||
-	    readl(c + 0x138) || readl(c + 0x13c) ||
-	    (readl(c + 0xa0) & GENMASK(7, 6)))
+	if ((enabled && (enabled != 0xffff || src != (tg_test ? 0x07060504 : 0x03020100))) || (readl(c + 0x20 + idx * 4) & 3) ||
+	    readl(chk + 8) || readl(chk + 12) ||
+	    (readl(c + 0xa0) & (3U << (idx * 2))))
 		return -EBUSY;
 	/* Reset leaves all selectors enabled. Preserve every other route. */
-	writel(enabled & ~BIT(3), c + 0x10);
-	if (readl(c + 0x10) != (enabled & ~BIT(3))) {
+	writel(enabled & ~BIT(idx), c + 0x10);
+	if (readl(c + 0x10) != (enabled & ~BIT(idx))) {
 		writel(enabled, c + 0x10);
 		return -EIO;
 	}
-	change_field(c, GENMASK(27, 24), 0);
-	change_field(c + 0x130, 3, 0);
-	writel(expected, c + 0x134);
-	writel(enabled | BIT(3), c + 0x10);
-	if (readl(c + 0x10) != (enabled | BIT(3)) || readl(c + 0x134) != expected ||
-	    readl(c + 0x138))
+	change_field(sel, mask, 0);
+	change_field(chk, 3, 0);
+	writel(expected, chk + 4);
+	writel(enabled | BIT(idx), c + 0x10);
+	if (readl(c + 0x10) != (enabled | BIT(idx)) || readl(chk + 4) != expected ||
+	    readl(chk + 8))
 		goto restore;
-	ret = stream_bars(dev, ad, r);
-	size = readl(c + 0x138);
-	err = readl(c + 0x13c);
-	irq = readl(c + 0xa0) & GENMASK(7, 6);
-	dev_info(dev, "CAM2 CAM_MUX3 size=%08x err=%08x irq=%08x\n",
-		 size, err, irq);
+	ret = tg_test ? tg_bars(dev, ad, r) : stream_bars(dev, ad, r, NULL);
+	size = readl(chk + 8);
+	err = readl(chk + 12);
+	irq = readl(c + 0xa0) & (3U << (idx * 2));
+	dev_info(dev, "CAM2 CAM_MUX%u size=%08x err=%08x irq=%08x\n",
+		 idx, size, err, irq);
 	if (!ret && (size != expected || err || irq))
 		ret = -EBADMSG;
 restore:
-	writel(enabled & ~BIT(3), c + 0x10);
-	writel(old, c + 0x134);
-	change_field(c + 0x130, 3, mode);
-	change_field(c, GENMASK(27, 24), src);
+	writel(enabled & ~BIT(idx), c + 0x10);
+	writel(old, chk + 4);
+	change_field(chk, 3, mode);
+	change_field(sel, mask, src);
 	writel(enabled, c + 0x10);
-	if (readl(c + 0x10) != enabled || readl(c + 0x134) != old ||
-	    ((readl(c + 0x130) ^ mode) & 3) ||
-	    ((readl(c) ^ src) & GENMASK(27, 24)))
+	if (readl(c + 0x10) != enabled || readl(chk + 4) != old ||
+	    ((readl(chk) ^ mode) & 3) ||
+	    ((readl(sel) ^ src) & mask))
 		return -EIO;
 	return ret;
 }
@@ -74,7 +78,7 @@ static int measure_bars(struct device *dev, struct i2c_adapter *ad, void __iomem
 	    readl(m + 0x20) != expected || readl(m + 0x30))
 		goto restore;
 	ret = cam_mux ? downstream_bars(dev, ad, r, expected) :
-			stream_bars(dev, ad, r);
+			stream_bars(dev, ad, r, NULL);
 	size = readl(m + 0x30);
 	err = readl(m + 0x34);
 	status = readl(m + 0x18);

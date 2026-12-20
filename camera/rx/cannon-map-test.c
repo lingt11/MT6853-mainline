@@ -9,9 +9,14 @@
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 
+#include "shot.h"
+static bool prepare;
+module_param(prepare, bool, 0400);
+
 static int check_pages(struct device *dev, struct iommu_domain *domain)
 {
-	const size_t len = PAGE_ALIGN(2048U * 1224U);
+	const size_t len = prepare ? SHOT_ALLOC : SHOT_SIZE;
+	struct cam_shot *shot = dev_get_drvdata(dev);
 	struct sg_table sgt = {};
 	struct sg_page_iter it;
 	dma_addr_t dma;
@@ -44,7 +49,13 @@ static int check_pages(struct device *dev, struct iommu_domain *domain)
 free_sg:
 	sg_free_table(&sgt);
 free_buf:
-	dma_free_coherent(dev, len, buf, dma);
+	if (!ret && prepare) {
+		memset(buf, 0xa5, len);
+		shot->buf = buf;
+		shot->dma = dma;
+	} else {
+		dma_free_coherent(dev, len, buf, dma);
+	}
 	dev_info(dev, "CAMSV map verified %zu/%zu pages ret=%d\n",
 		 off / PAGE_SIZE, len / PAGE_SIZE, ret);
 	return ret;
@@ -53,6 +64,7 @@ free_buf:
 static int map_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct cam_shot *shot;
 	struct iommu_fwspec *spec = dev_iommu_fwspec_get(dev);
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	struct platform_device *larb;
@@ -62,6 +74,10 @@ static int map_probe(struct platform_device *pdev)
 	u32 port, limit;
 	int ret;
 
+	shot = devm_kzalloc(dev, sizeof(*shot), GFP_KERNEL);
+	if (!shot)
+		return -ENOMEM;
+	platform_set_drvdata(pdev, shot);
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!of_machine_is_compatible("xiaomi,cannon") || !dev->pm_domain ||
 	    !res || res->start != 0x1a092000 || !spec || spec->num_ids != 1 ||
@@ -95,10 +111,26 @@ static int map_probe(struct platform_device *pdev)
 		ret = -EIO;
 	else
 		ret = check_pages(dev, domain);
+	if (!ret && prepare) {
+		shot->larb = base;
+		shot->supplier = larb;
+		return 0;
+	}
 	pm_runtime_put_sync(&larb->dev);
 put:
 	platform_device_put(larb);
 	return ret;
+}
+
+static void map_remove(struct platform_device *pdev)
+{
+	struct cam_shot *shot = platform_get_drvdata(pdev);
+
+	if (shot->buf) {
+		dma_free_coherent(&pdev->dev, SHOT_ALLOC, shot->buf, shot->dma);
+		pm_runtime_put_sync(&shot->supplier->dev);
+		platform_device_put(shot->supplier);
+	}
 }
 
 static const struct of_device_id map_match[] = {
@@ -107,7 +139,9 @@ static const struct of_device_id map_match[] = {
 };
 
 static struct platform_driver map_driver = {
+	.remove = map_remove,
 	.driver = {
+		.suppress_bind_attrs = true,
 		.name = "cannon-map-test",
 		.of_match_table = map_match,
 	},

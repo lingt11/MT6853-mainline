@@ -89,7 +89,7 @@ static int link_run(struct device *dev, void __iomem *d, void __iomem *r, void *
 	if ((readl(a) & 3) == 3 && (readl(d) & 0xf03) == 0xf03 &&
 	    (readl(d + 4) & 0x777777) == 0x532041 && before != U32_MAX) {
 		ret = mux_size ? measure_bars(dev, ctx->ad, r) :
-			stream_bars(dev, ctx->ad, r);
+			stream_bars(dev, ctx->ad, r, NULL);
 		after = readl(r + 0xadc);
 		irq = readl(r + 0xac8);
 		dev_info(dev, "CAM2 stopped packets=%08x irq=%08x\n", after, irq);

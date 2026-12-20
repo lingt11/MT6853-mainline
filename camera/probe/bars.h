@@ -19,7 +19,7 @@ static int write_byte(void *ctx, unsigned short reg, unsigned char value)
 	return 0;
 }
 
-static int stream_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *rx)
+static int stream_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *rx, void __iomem *sv)
 {
 	int ret, stop, final, mode, test;
 	u32 prev = 0, changes = 0, unexpected = 0;
@@ -37,6 +37,9 @@ static int stream_bars(struct device *dev, struct i2c_adapter *ad, void __iomem 
 
 				msleep(24);
 				packets = readl(rx + 0xadc);
+				if (sv)
+					dev_info(dev, "CAM2 TG live%u st=%08x ts=%08x irq=%08x\n",
+						 i, readl(sv + 0x16c), readl(sv + 0x1a0), readl(sv + 0x1c));
 				irq = readl(rx + 0xac8);
 				/* SeninfDrvImp::debug excludes bits in 0x324. */
 				unexpected |= irq & ~0x324U;
@@ -97,5 +100,5 @@ static int test_bars(struct device *dev, struct i2c_adapter *ad, int id,
 	    hts != CANNON_OV8856_HTS || vts != CANNON_OV8856_VTS ||
 	    read_byte(ad, 0x36, 0x0100) != 0)
 		return -EINVAL;
-	return link_test ? test_link(dev, ad) : stream_bars(dev, ad, NULL);
+	return link_test ? test_link(dev, ad) : stream_bars(dev, ad, NULL, NULL);
 }
