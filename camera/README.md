@@ -98,3 +98,5 @@ camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP
 在 cam-pm.patch 基础上应用 cam-smi.patch。MT6853 的 SMI 表按 MTK_LARB_NR_MAX 分配，补齐原厂 smi_larb13_init_pair 的 12 项。按顺序追加 cam-pm.dtsi、rx/pm-test.dtsi、camsv.dtsi、cam-smi.dtsi、rx/map-test.dtsi。最后一项仅用于诊断，单独启用 CAMSV3 地址的测试节点，不能绑定采集驱动。其余 CAMSV 保持关闭。
 
 手动加载 cannon-map-test 核对 LARB13 端口 6 的地址转换使能、bank 和 OSTD，分配 2048 × 1224 字节的临时缓冲区，逐页比对 IOMMU 页表与分配器返回的物理页，然后释放。不会设置采集地址或触发 DMA。此检查不覆盖实际总线传输、子公共模块配置、硬件故障归属或停机排空，不能据此单独放行 DMA。
+
+真机映射检查通过。LARB13 端口 6 读回 MMU=1、bank=0、OSTD=6，612/612 页一致。卸载后 LARB13 暂停，CAM 域关闭。测试期间没有新增 IOMMU 故障记录。尚未让 CAMSV 写入缓冲区。
