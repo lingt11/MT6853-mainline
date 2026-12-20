@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include <linux/vmalloc.h>
+#include <media/videobuf2-vmalloc.h>
+#include <media/videobuf2-v4l2.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-ioctl.h>
@@ -12,7 +14,13 @@ struct cannon_node {
 	struct platform_device *pdev;
 	struct v4l2_pix_format pix;
 	struct v4l2_ctrl_handler ctrls;
-	struct v4l2_ctrl *exposure, *gain;
+	struct v4l2_ctrl *exposure, *gain, *ae;
+	struct vb2_queue queue;
+	struct mutex queue_lock, read_lock;
+	struct list_head queued;
+	spinlock_t qlock;
+	struct v4l2_ioctl_ops ioctl;
+	u32 reads;
 };
 static DEFINE_MUTEX(camera_lock);
 
@@ -44,6 +52,15 @@ static int cannon_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	return 0;
 }
 
+static int cannon_set_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	if (n->vdev.queue && vb2_is_busy(n->vdev.queue))
+		return -EBUSY;
+	return cannon_fmt(file, priv, f);
+}
+
 static int cannon_size(struct file *file, void *priv, struct v4l2_frmsizeenum *s)
 {
 	struct cannon_node *n = video_drvdata(file);
@@ -61,7 +78,7 @@ static const struct v4l2_ioctl_ops cannon_ioctl = {
 	.vidioc_enum_fmt_vid_cap = cannon_enum,
 	.vidioc_enum_framesizes = cannon_size,
 	.vidioc_g_fmt_vid_cap = cannon_fmt,
-	.vidioc_s_fmt_vid_cap = cannon_fmt,
+	.vidioc_s_fmt_vid_cap = cannon_set_fmt,
 	.vidioc_try_fmt_vid_cap = cannon_fmt,
 };
 
@@ -120,8 +137,6 @@ static ssize_t cannon_read(struct file *file, char __user *data, size_t len, lof
 		return -EMSGSIZE;
 	if (file->f_flags & O_NONBLOCK)
 		return -EAGAIN;
-	if (hd_frames)
-		return read_hd(file, data);
 	if (mutex_lock_interruptible(&camera_lock))
 		return -ERESTARTSYS;
 	if (!n->pdev || quarantined) {
@@ -152,7 +167,7 @@ static ssize_t cannon_read(struct file *file, char __user *data, size_t len, lof
 static const struct v4l2_file_operations cannon_fops = {
 	.owner = THIS_MODULE,
 	.open = v4l2_fh_open,
-	.release = close_hd,
+	.release = v4l2_fh_release,
 	.read = cannon_read,
 	.unlocked_ioctl = video_ioctl2,
 };
@@ -198,7 +213,11 @@ static int probe_cam(struct platform_device *pdev)
 		return ret;
 	}
 	if (scene) {
-		v4l2_ctrl_handler_init(&n->ctrls, 2);
+		v4l2_ctrl_handler_init(&n->ctrls, 3);
+		if (hd_frames)
+			n->ae = v4l2_ctrl_new_std_menu(&n->ctrls, NULL, V4L2_CID_EXPOSURE_AUTO,
+				V4L2_EXPOSURE_MANUAL, 0, auto_exposure ?
+				V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL);
 		n->exposure = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_EXPOSURE,
 					       4, main ? 3190 : hd_frames ? 3264 : 3256, 1, hd_frames ? 2940 : 1600);
 		n->gain = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_ANALOGUE_GAIN,
@@ -220,7 +239,12 @@ static int probe_cam(struct platform_device *pdev)
 	snprintf(n->vdev.name, sizeof(n->vdev.name), "Cannon %s %s",
 		 main ? "GM1ST" : "3L6", scene ? "live" : "bars");
 	video_set_drvdata(&n->vdev, n);
-	ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, -1);
+	ret = hd_frames ? hd_init(n) : 0;
+	if (!ret) {
+		ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, -1);
+		if (ret && hd_frames)
+			vb2_queue_release(&n->queue);
+	}
 	if (ret) {
 		v4l2_device_unregister(&n->v4l);
 		v4l2_device_put(&n->v4l);
@@ -236,11 +260,13 @@ static void remove_cam(struct platform_device *pdev)
 	if (!video || !v)
 		return;
 	n = container_of(v, struct cannon_node, v4l);
-	shutdown_hd(n);
+	if (hd_frames)
+		vb2_video_unregister_device(&n->vdev);
+	else
+		video_unregister_device(&n->vdev);
 	mutex_lock(&camera_lock);
 	n->pdev = NULL;
 	mutex_unlock(&camera_lock);
-	video_unregister_device(&n->vdev);
 	v4l2_device_unregister(v);
 	v4l2_device_put(v);
 }

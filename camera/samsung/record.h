@@ -1,29 +1,62 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #define HD_BYTES (1600U * 720)
-#define HD_SLOTS 16
-static DEFINE_MUTEX(reader_lock);
-static DECLARE_WAIT_QUEUE_HEAD(hd_wait);
-static struct file *reader;
+struct hd_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head link;
+};
+
 static struct cannon_node *source;
-static u8 *ring;
-static unsigned int produced, consumed;
-static bool cancelled, finished;
-static int hd_error;
+static struct hd_buffer *pending;
+static u8 *scratch;
+static bool cancelled;
+
+static struct hd_buffer *next_buffer(struct cannon_node *n)
+{
+	struct hd_buffer *b;
+
+	spin_lock(&n->qlock);
+	b = list_first_entry_or_null(&n->queued, struct hd_buffer, link);
+	if (b)
+		list_del(&b->link);
+	spin_unlock(&n->qlock);
+	return b;
+}
 
 static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 {
-	u32 index = produced;
-	u8 *dst = ring + (index % HD_SLOTS) * HD_BYTES;
-
 	if (READ_ONCE(cancelled))
 		return -ECANCELED;
-	if (index - smp_load_acquire(&consumed) >= HD_SLOTS)
-		return -ENOBUFS;
 	if (pitch != 1600 || bytes != 1600 || rows != 720)
 		return -EINVAL;
-	cannon_pack10(dst, src, HD_BYTES / 5);
-	smp_store_release(&produced, index + 1);
-	wake_up_interruptible(&hd_wait);
+	/* No user-visible data until the capture path checks the next SOF. */
+	memcpy(scratch, src, HD_BYTES);
+	return 0;
+}
+
+static int publish_hd(u32 frame, u64 stamp)
+{
+	struct hd_buffer *b = next_buffer(source);
+	struct vb2_buffer *vb;
+	u8 *dst;
+
+	if (!b)
+		return -ENOBUFS;
+	pending = b;
+	vb = &b->vb.vb2_buf;
+	dst = vb2_plane_vaddr(vb, 0);
+	if (!dst)
+		return -EFAULT;
+	cannon_pack10(dst, scratch, HD_BYTES / 5);
+	vb2_set_plane_payload(vb, 0, HD_BYTES);
+	vb->timestamp = stamp;
+	b->vb.sequence = frame - 1;
+	b->vb.field = V4L2_FIELD_NONE;
+	if (frame == hd_frames) {
+		b->vb.flags |= V4L2_BUF_FLAG_LAST;
+	} else {
+		pending = NULL;
+		vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
+	}
 	return 0;
 }
 
@@ -32,16 +65,21 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
  */
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
-	const u8 *p = ring + ((frame - 1) % HD_SLOTS) * HD_BYTES;
+	const u8 *p = scratch;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
 	int ret = 0;
 
+	if (v4l2_ctrl_g_ctrl(source->ae) == V4L2_EXPOSURE_MANUAL) {
+		lines = v4l2_ctrl_g_ctrl(source->exposure);
+		gain = v4l2_ctrl_g_ctrl(source->gain);
+		goto apply;
+	}
 	if ((frame - 1) % 6)
 		return 0;
 	for (u32 y = 0; y < 720; y += 12)
 		for (u32 x = 0; x < 1600; x += 20) {
 			const u8 *q = p + y * 1600 + x;
-			u32 v = (q[0] << 2) | (q[4] & 3);
+			u32 v = q[0] | ((q[1] & 3) << 8);
 
 			sum += v;
 			clipped += v > 985;
@@ -57,6 +95,7 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 	if (lines >= 980)
 		lines = lines / 980 * 980;
 	gain = clamp(DIV_ROUND_CLOSEST(goal, lines), 32U, 512U);
+apply:
 	if (lines == line_count && gain == gain_code)
 		return 0;
 	if (lines != line_count)
@@ -73,89 +112,171 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 static void hd_worker(struct work_struct *work)
 {
 	struct cannon_node *n = source;
+	int ret;
 
 	mutex_lock(&camera_lock);
 	if (scene) {
 		line_count = v4l2_ctrl_g_ctrl(n->exposure);
 		gain_code = v4l2_ctrl_g_ctrl(n->gain);
 	}
-	hd_error = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
-	if (scene)
+	ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
+	if (scene && n->pdev)
 		dev_info(&n->pdev->dev, "HD end exposure=%u gain=%u\n", line_count, gain_code);
 	mutex_unlock(&camera_lock);
-	smp_store_release(&finished, true);
-	wake_up_interruptible(&hd_wait);
+	if (pending) {
+		vb2_buffer_done(&pending->vb.vb2_buf,
+				ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+		pending = NULL;
+	}
+	if (ret && !READ_ONCE(cancelled))
+		vb2_queue_error(&n->queue);
 }
 static DECLARE_WORK(record_work, hd_worker);
 
-static ssize_t read_hd(struct file *file, char __user *data)
+static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
+		    unsigned int sizes[], struct device *alloc_devs[])
+{
+	if (*np)
+		return *np == 1 && sizes[0] >= HD_BYTES ? 0 : -EINVAL;
+	*np = 1;
+	sizes[0] = HD_BYTES;
+	return 0;
+}
+
+static void hd_enqueue(struct vb2_buffer *vb)
+{
+	struct cannon_node *n = vb2_get_drv_priv(vb->vb2_queue);
+	struct hd_buffer *b = container_of(to_vb2_v4l2_buffer(vb), struct hd_buffer, vb);
+
+	b->vb.flags &= ~V4L2_BUF_FLAG_LAST;
+	spin_lock(&n->qlock);
+	list_add_tail(&b->link, &n->queued);
+	spin_unlock(&n->qlock);
+}
+
+static void hd_return(struct cannon_node *n, enum vb2_buffer_state state)
+{
+	struct hd_buffer *b;
+
+	while ((b = next_buffer(n)))
+		vb2_buffer_done(&b->vb.vb2_buf, state);
+}
+
+static int hd_start(struct vb2_queue *q, unsigned int count)
+{
+	struct cannon_node *n = vb2_get_drv_priv(q);
+
+	scratch = vzalloc(HD_BYTES);
+	if (!scratch) {
+		hd_return(n, VB2_BUF_STATE_QUEUED);
+		return -ENOMEM;
+	}
+	source = n;
+	n->reads = 0;
+	cancelled = false;
+	queue_work(system_highpri_wq, &record_work);
+	return 0;
+}
+
+static void hd_stop(struct vb2_queue *q)
+{
+	struct cannon_node *n = vb2_get_drv_priv(q);
+
+	WRITE_ONCE(cancelled, true);
+	flush_work(&record_work);
+	hd_return(n, VB2_BUF_STATE_ERROR);
+	vfree(scratch);
+	scratch = NULL;
+	source = NULL;
+}
+
+static const struct vb2_ops hd_ops = {
+	.queue_setup = hd_setup,
+	.buf_queue = hd_enqueue,
+	.start_streaming = hd_start,
+	.stop_streaming = hd_stop,
+};
+
+static ssize_t read_hd(struct file *file, char __user *data, size_t len, loff_t *pos)
 {
 	struct cannon_node *n = video_drvdata(file);
 	ssize_t ret;
 
-	if (mutex_lock_interruptible(&reader_lock))
+	if (!len)
+		return 0;
+	if (len < HD_BYTES)
+		return -EMSGSIZE;
+	if (mutex_lock_interruptible(&n->read_lock))
 		return -ERESTARTSYS;
-	ret = -ENODEV;
-	if (!n->pdev)
-		goto out;
-	if (!reader) {
-		ring = vzalloc(HD_BYTES * HD_SLOTS);
-		if (!ring) {
-			ret = -ENOMEM;
-			goto out;
-		}
-		reader = file;
-		source = n;
-		produced = consumed = 0;
-		cancelled = finished = false;
-		queue_work(system_highpri_wq, &record_work);
-	}
-	ret = -EBUSY;
-	if (reader != file)
-		goto out;
-	ret = wait_event_interruptible(hd_wait, smp_load_acquire(&finished) ||
-				       smp_load_acquire(&produced) != consumed);
-	if (ret)
-		goto out;
-	if (smp_load_acquire(&produced) == consumed) {
-		ret = hd_error;
-		goto out;
-	}
-	ret = -EFAULT;
-	if (!copy_to_user(data, ring + (consumed % HD_SLOTS) * HD_BYTES, HD_BYTES)) {
-		smp_store_release(&consumed, consumed + 1);
-		ret = HD_BYTES;
-	}
-out:
-	mutex_unlock(&reader_lock);
+	if (n->queue.owner == file->private_data && n->reads == hd_frames)
+		ret = 0;
+	else
+		ret = vb2_fop_read(file, data, HD_BYTES, pos);
+	if (ret == HD_BYTES)
+		n->reads++;
+	mutex_unlock(&n->read_lock);
 	return ret;
 }
 
-static void end_hd(void)
+static const struct v4l2_file_operations hd_fops = {
+	.owner = THIS_MODULE, .open = v4l2_fh_open, .release = vb2_fop_release,
+	.read = read_hd, .mmap = vb2_fop_mmap, .poll = vb2_fop_poll,
+	.unlocked_ioctl = video_ioctl2,
+};
+
+static int hd_interval(struct file *file, void *priv, struct v4l2_frmivalenum *v)
 {
-	WRITE_ONCE(cancelled, true);
-	flush_work(&record_work);
-	vfree(ring);
-	ring = NULL;
-	reader = NULL;
-	source = NULL;
+	struct cannon_node *n = video_drvdata(file);
+
+	if (v->index || v->width != 1280 || v->height != 720 ||
+	    v->pixel_format != n->pix.pixelformat)
+		return -EINVAL;
+	v->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	v->discrete = (struct v4l2_fract){1, 30};
+	return 0;
 }
 
-static void shutdown_hd(struct cannon_node *n)
+static int hd_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
 {
-	mutex_lock(&reader_lock);
-	if (n == source)
-		end_hd();
-	if (hd_frames)
-		n->pdev = NULL;
-	mutex_unlock(&reader_lock);
+	p->parm.capture = (struct v4l2_captureparm) {
+		.capability = V4L2_CAP_TIMEPERFRAME,
+		.timeperframe = {1, 30},
+	};
+	return 0;
 }
 
-static int close_hd(struct file *file)
+static int hd_init(struct cannon_node *n)
 {
-	mutex_lock(&reader_lock);
-	if (reader == file)
-		end_hd();
-	mutex_unlock(&reader_lock);
-	return v4l2_fh_release(file);
+	mutex_init(&n->queue_lock);
+	mutex_init(&n->read_lock);
+	spin_lock_init(&n->qlock);
+	INIT_LIST_HEAD(&n->queued);
+	n->queue = (struct vb2_queue) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.io_modes = VB2_MMAP | VB2_READ,
+		.drv_priv = n, .buf_struct_size = sizeof(struct hd_buffer),
+		.ops = &hd_ops, .mem_ops = &vb2_vmalloc_memops,
+		.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE,
+		.lock = &n->queue_lock, .dev = &n->pdev->dev,
+		.max_num_buffers = 32, .min_queued_buffers = 1, .min_reqbufs_allocation = 8,
+	};
+	n->ioctl = cannon_ioctl;
+	n->ioctl.vidioc_enum_frameintervals = hd_interval;
+	n->ioctl.vidioc_g_parm = hd_parm;
+	n->ioctl.vidioc_s_parm = hd_parm;
+	n->ioctl.vidioc_reqbufs = vb2_ioctl_reqbufs;
+	n->ioctl.vidioc_create_bufs = vb2_ioctl_create_bufs;
+	n->ioctl.vidioc_prepare_buf = vb2_ioctl_prepare_buf;
+	n->ioctl.vidioc_remove_bufs = vb2_ioctl_remove_bufs;
+	n->ioctl.vidioc_querybuf = vb2_ioctl_querybuf;
+	n->ioctl.vidioc_qbuf = vb2_ioctl_qbuf;
+	n->ioctl.vidioc_dqbuf = vb2_ioctl_dqbuf;
+	n->ioctl.vidioc_streamon = vb2_ioctl_streamon;
+	n->ioctl.vidioc_streamoff = vb2_ioctl_streamoff;
+	n->vdev.ioctl_ops = &n->ioctl;
+	n->vdev.device_caps |= V4L2_CAP_STREAMING;
+	n->vdev.queue = &n->queue;
+	n->vdev.fops = &hd_fops;
+	n->vdev.lock = &n->queue_lock;
+	return vb2_queue_init(&n->queue);
 }

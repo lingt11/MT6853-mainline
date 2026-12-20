@@ -78,6 +78,7 @@ struct shot_mode {
 	bool scene, dual;
 	const char *name;
 	int (*deliver)(const u8 *src, u32 pitch, u32 bytes, u32 rows);
+	int (*publish)(u32 frame, u64 stamp);
 	int (*meter)(struct i2c_adapter *ad, u16 addr, u32 frame);
 	bool *quarantined;
 	int (*check)(struct i2c_adapter *, u16);
@@ -239,6 +240,8 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		u8 *pixels = s->buf + SHOT_PAD;
 
 		for (u32 i = 1; i <= m->count; i++) {
+			u64 stamp;
+
 			if (!wait_for_completion_timeout(&q.done, msecs_to_jiffies(150))) {
 				ret = -ETIMEDOUT;
 				break;
@@ -248,10 +251,13 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 				ret = ret ?: -EOVERFLOW;
 				break;
 			}
+			stamp = READ_ONCE(q.last_ns);
 			dma_rmb();
 			ret = m->deliver(pixels, m->pitch, bytes, m->height);
 			if (READ_ONCE(q.sof) != i)
 				ret = -EOVERFLOW;
+			if (!ret)
+				ret = m->publish(i, stamp);
 			if (!ret && m->meter && i + 2 < m->count)
 				ret = m->meter(ad, m->addr, i);
 			if (ret)

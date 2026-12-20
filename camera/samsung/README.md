@@ -20,6 +20,9 @@ for d in bus power rx samsung; do
     make -C "$KDIR" M="$PWD/camera/$d" KBUILD_EXTRA_SYMBOLS="$PMIC_DIR/Module.symvers" modules || exit 1
 done
 mkdir -p kit
+for v in common memops vmalloc v4l2; do
+    cp "$KDIR/drivers/media/common/videobuf2/videobuf2-$v.ko" kit/
+done
 cp camera/bus/cannon-camera-i2c.ko camera/power/cannon-cam-power.ko kit/
 cp camera/rx/cannon-cam-cycle.ko camera/rx/cannon-map-test.ko kit/
 cp "$KDIR/drivers/media/platform/cannon-camsv/mt6853-camsv-reset.ko" kit/
@@ -57,8 +60,10 @@ sh camera.sh stop
 trap - EXIT
 ```
 
-第二个参数是帧数，每次打开文件后从第一次读取开始采集，0 表示单帧照片模式。读取至 EOF 会等待最后一帧的停机检查。提前关闭会取消采集。只支持阻塞式 read，未提供 MMAP 和 STREAMON。每帧 1152000 字节，V4L2 紧密打包 RAW10。录像脚本在手机上完成去马赛克、简单白平衡、暗部提亮、相邻帧弱降噪和 MJPEG 编码。无音轨。使用传统 AVI 索引，避免单个文件达到 4 GiB。正式录制前应检查可用空间。长时间性能尚未验证。
+第二个参数是帧数，每次打开文件后从第一次读取开始采集，0 表示单帧照片模式。读取至 EOF 会等待最后一帧的停机检查。提前关闭会取消采集。录像支持 read 和 V4L2 MMAP 流式采集。首次读取或 STREAMON 启动硬件。每帧 1152000 字节，V4L2 紧密打包 RAW10。录像脚本在手机上完成去马赛克、简单白平衡、暗部提亮、相邻帧弱降噪和 MJPEG 编码。无音轨。使用传统 AVI 索引，避免单个文件达到 4 GiB。正式录制前应检查可用空间。长时间性能尚未验证。
 
-前摄采用原厂高速模式的中央裁切和 2×2 合并，视角比拍照模式窄。帧长改为 3268 行，行长 4896，像素时钟 480 MHz。完成中断后在下一帧写入前将已验证的 DMA 区复制到 16 帧软件队列。发生超时、队列溢出或跨帧覆盖时返回错误。实景自动曝光按绿通道采样，最多约 30 ms、16 倍模拟增益。每六帧更新一次，优先采用 10 ms 的整数倍。关闭 auto_exposure 后可用 V4L2 曝光和增益控制设置会话初值。
+前摄采用原厂高速模式的中央裁切和 2×2 合并，视角比拍照模式窄。帧长改为 3268 行，行长 4896，像素时钟 480 MHz。完成中断后在下一帧写入前将已验证的 DMA 区复制到 临时缓冲区，检查通过后打包到 videobuf2 队列。发生超时、队列溢出或跨帧覆盖时返回错误。实景自动曝光按绿通道采样，最多约 30 ms、16 倍模拟增益。每六帧更新一次，优先采用 10 ms 的整数倍。实景录像可通过 V4L2 切换手动曝光，例如在对应节点执行 `v4l2-ctl --set-ctrl=auto_exposure=1,exposure=1600,analogue_gain=96`，恢复自动曝光用 `v4l2-ctl --set-ctrl=auto_exposure=0`。
 
 真机验证 1280×720 实景连续拍摄 120 帧。硬件首末帧开始时间相隔 3967095 微秒，119 个间隔，最大间隔 33452 微秒。120 帧均完成，原生 AVI 解码 120 帧，时长 4 秒。低照度下保留噪点，未标定前摄色彩。
+
+在上述彩条模式加载后，可用 `v4l2-ctl --stream-mmap=8 --stream-count=120 --stream-to=/dev/null` 验证默认节点。若设备号不同，使用 -d 指定前摄节点。请求帧数不应超过加载时的上限。已在真机彩条模式提前停止并重开，MMAP 和 AVI 各完成 120 帧。实景数据来自之前的 read 版本。

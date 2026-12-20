@@ -59,6 +59,7 @@ static int deliver_frame(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 static bool auto_exposure = true;
 module_param(auto_exposure, bool, 0400);
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame);
+static int publish_hd(u32 frame, u64 stamp);
 static int queue_hd(const u8 *, u32, u32, u32);
 #include "pattern.h"
 
