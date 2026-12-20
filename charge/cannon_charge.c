@@ -25,8 +25,12 @@ static void bus_close(void)
 #include "pio.inc"
 #include "read.inc"
 #include "guard.inc"
+#include "fled.inc"
+static bool fled_ready;
 static void cleanup(void)
 {
+	if (fled_ready)
+		device_remove_groups(parent, fled_groups);
 	stop_guard();
 	if (wrap)
 		iounmap(wrap);
@@ -38,6 +42,7 @@ static int __init start(void)
 {
 	void __iomem *gpio;
 	u32 pins;
+	struct chip_state st;
 	int ret;
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    !of_machine_is_compatible("mediatek,mt6853"))
@@ -63,7 +68,7 @@ static int __init start(void)
 			readw(bus + 16), readw(bus + 32), readw(bus + 0x2c),
 			readw(bus + 0x30), readw(bus + 0x48), readw(bus + 0x34),
 			readw(bus + 0xf4));
-		struct chip_state st;
+
 		if (pins != 0x11 || readw(bus + 0x34) != 0)
 			ret = -ENODEV;
 		else
@@ -72,8 +77,20 @@ static int __init start(void)
 			report(&st);
 	}
 	bus_close();
-	if (!ret && guard)
-		ret = start_guard();
+	if (!ret && guard) {
+		if (resume_hold) {
+			if (st.ctrl & 1)
+				ret = -EBUSY;
+			else
+				owned = holding = true;
+		}
+		if (!ret)
+			ret = start_guard();
+		if (!ret) {
+			ret = device_add_groups(parent, fled_groups);
+			fled_ready = !ret;
+		}
+	}
 	if (ret)
 		cleanup();
 	return ret;

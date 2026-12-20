@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* MT6360 PMU FLED1. Share I2C5 ownership with the charging guard.
+ * Writes are bounded pulses; no persistent enable on process exit.
+ */
+static bool resume_hold;
+module_param(resume_hold, bool, 0400);
+MODULE_PARM_DESC(resume_hold, "Transfer a verified paused guard during live replacement");
+
+static int fled_write(u8 reg, u8 val)
+{
+	if (transfer(reg, val) || get_reg(reg) != val)
+		return -EIO;
+	return 0;
+}
+
+static int fled_pulse(bool flash, unsigned int ms)
+{
+	int en, cur, timeout, ret = -EIO, i, temp, uv;
+	u8 reg = flash ? 0x74 : 0x75;
+	u8 mask = flash ? 0x7f : 0x1f;
+	u8 mode = flash ? 6 : 10;
+	bool off = false;
+
+	if (error || !samples || fault || READ_ONCE(thermal_inhibit) ||
+	    sensor(bat, POWER_SUPPLY_PROP_TEMP, &temp) || temp < 100 || temp >= 400 ||
+	    sensor(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) || uv < 3500000)
+		return -EAGAIN;
+	if (bus_open())
+		goto close;
+	en = get_reg(0x7e);
+	cur = get_reg(reg);
+	timeout = get_reg(0x73);
+	if ((get_reg(0) & 0xf0) != 0x50 || en < 0 || (en & 15) ||
+	    cur < 0 || timeout < 0)
+		goto close;
+	if (fled_write(reg, cur & ~mask))
+		goto restore;
+	if (flash && fled_write(0x73, timeout & 0x80))
+		goto restore;
+	ret = fled_write(0x7e, en | mode);
+	if (!ret)
+		msleep(ms);
+	for (i = 0; i < 4; i++) {
+		if (!fled_write(0x7e, en)) {
+			off = true;
+			break;
+		}
+		usleep_range(1000, 2000);
+	}
+	if (!off) {
+		pr_err("cannon-fled: shutdown unconfirmed\n");
+		ret = -EIO;
+		goto close;
+	}
+restore:
+	if (flash && fled_write(0x73, timeout))
+		ret = -EIO;
+	if (fled_write(reg, cur))
+		ret = -EIO;
+	pr_info("cannon-fled: mode=%x duration=%ums off=%d result=%d\n",
+		mode, ms, off, ret);
+close:
+	bus_close();
+	return ret;
+}
+
+static ssize_t torch_ms_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	unsigned int ms;
+	int ret;
+
+	if (kstrtouint(buf, 10, &ms) || !ms || ms > 1000)
+		return -EINVAL;
+	mutex_lock(&state_lock);
+	ret = fled_pulse(false, ms);
+	mutex_unlock(&state_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(torch_ms);
+
+static ssize_t flash_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	int ret;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	mutex_lock(&state_lock);
+	ret = fled_pulse(true, 40);
+	mutex_unlock(&state_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(flash);
+
+static struct attribute *fled_attrs[] = {
+	&dev_attr_torch_ms.attr, &dev_attr_flash.attr, NULL
+};
+ATTRIBUTE_GROUPS(fled);
