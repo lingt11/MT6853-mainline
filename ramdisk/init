@@ -133,7 +133,14 @@ if insmod /cannon_battery.ko publish=1; then
 else
  say "cannon12: telemetry unavailable, continuing"
 fi
-if [ -e /sys/firmware/devicetree/base/gpu@13000000/status ]; then
+gpu_node=/sys/firmware/devicetree/base/gpu@13000000
+if [ -e "$gpu_node/cannon,kbase-cold-test" ]; then
+ if insmod /cannon_power.ko enable=1 && insmod /cannon_bind.ko && [ -c /dev/mali0 ]; then
+  say 'cannon-kbase: /dev/mali0 present (driver probe only)'
+ else
+  say 'cannon-kbase: probe not ready; no Panfrost fallback this boot'
+ fi
+elif [ -e "$gpu_node/status" ]; then
  if insmod /cannon_power.ko enable=1 && insmod /cannon_bind.ko && [ -c /dev/dri/renderD128 ]; then
   say 'cannon11: Panfrost renderD128 ready'
  else
@@ -153,7 +160,7 @@ fi
 if [ ! -d /sys/module/cannon_cpufreq ] || ! load24 cannon_soc /v24; then
  load24 cannon_soc /wifi13
 fi
-if [ -d /sys/class/devfreq/13000000.gpu ]; then
+if [ ! -e "$gpu_node/cannon,kbase-cold-test" ] && [ -d /sys/class/devfreq/13000000.gpu ]; then
  load24 cannon_gpu_temp /v24
 fi
 load24 cannon_bl /v24
@@ -194,6 +201,11 @@ if [ -r /home/archroot/etc/os-release ] && grep -Eq '^ID=(arch|archarm)' /home/a
  say 'booting Arch rootfs from /home/archroot'
  prepare_arch_root
  cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
+ # Match the modules to this boot without overwriting the recovery set.
+ extra=/arch/usr/lib/cannon-151
+ mount --bind "$extra/modules" /arch/usr/lib/modules/7.4.0-rc6 || fail modules151
+ mount --bind "$extra/load-gauge" /arch/usr/local/lib/cannon-std/load-gauge || fail gauge148
+ mount --bind "$extra/load-rng" /arch/usr/local/lib/cannon-rng144/load || fail rng148
  if [ -r /camera/boot-camera.sh ]; then . /camera/boot-camera.sh; fi
  for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
  exec switch_root /arch /usr/local/sbin/cannon-boot

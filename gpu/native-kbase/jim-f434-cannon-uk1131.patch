@@ -1,0 +1,200 @@
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -33,6 +33,11 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#ifdef PANVK_CANNON_UK1131
++#include <stdio.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#endif
+ 
+ #include <pthread.h>
+ #include <time.h>
+@@ -301,7 +306,15 @@
+ };
+ 
+ static void kbase_queue_init(struct kbase_queue *q);
++enum kbase_atom_layout {
++   KBASE_ATOM_SEQ_NR_FIRST = 0,
++   KBASE_ATOM_V2_FRAME_NR,
++   KBASE_ATOM_SEQ_NR_72,
++};
++
++#ifndef PANVK_CANNON_UK1131
+ static int kbase_probe_atom_layout_fd(int fd);
++#endif
+ static void kbase_queue_finish(struct kbase_kmod_dev *kdev);
+ static bool kbase_csf_dev_init(struct kbase_kmod_dev *kdev);
+ static void kbase_csf_dev_finish(struct kbase_kmod_dev *kdev);
+@@ -485,6 +498,72 @@
+    return true;
+ }
+ 
++#ifdef PANVK_CANNON_UK1131
++/* glibc-only private ICD profile. Never infer atom layout from a submitted
++ * object. Match the actual opened device via its sysfs character association. */
++static bool
++cannon_kbase_sysfs_value(const char *path, const char *expected, size_t size)
++{
++   char buf[128], excess;
++   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++   if (fd < 0)
++      return false;
++
++   const ssize_t n = read(fd, buf, sizeof(buf));
++   bool ok = n == (ssize_t)size && (!size || !memcmp(buf, expected, size)) &&
++             read(fd, &excess, 1) == 0;
++   close(fd);
++   return ok;
++}
++
++static bool
++cannon_kbase_device_is_cold_test(int fd)
++{
++   static const char canonical[] =
++      "/sys/firmware/devicetree/base/gpu@13000000";
++   static const char expected[] = "cannon,mt6853-mali-kbase";
++   char base[128], path[160];
++   struct stat dev, of_node, exact;
++
++   if (fstat(fd, &dev) || !S_ISCHR(dev.st_mode))
++      return false;
++   int n = snprintf(base, sizeof(base), "/sys/dev/char/%u:%u/device/of_node",
++                    major(dev.st_rdev), minor(dev.st_rdev));
++   if (n < 0 || (size_t)n >= sizeof(base) || stat(base, &of_node) ||
++       stat(canonical, &exact) || !S_ISDIR(of_node.st_mode) ||
++       of_node.st_dev != exact.st_dev || of_node.st_ino != exact.st_ino)
++      return false;
++   n = snprintf(path, sizeof(path), "%s/compatible", base);
++   if (n < 0 || (size_t)n >= sizeof(path) ||
++       !cannon_kbase_sysfs_value(path, expected, sizeof(expected)))
++      return false;
++   n = snprintf(path, sizeof(path), "%s/cannon,kbase-cold-test", base);
++   return n >= 0 && (size_t)n < sizeof(path) &&
++          cannon_kbase_sysfs_value(path, NULL, 0);
++}
++
++struct cannon_kbase_ddk_query {
++   uint64_t version_buffer;
++   uint32_t size;
++   uint32_t padding;
++};
++#define CANNON_KBASE_GET_DDK_VERSION _IOW(KBASE_IOCTL_TYPE, 13, struct cannon_kbase_ddk_query)
++
++static bool
++cannon_kbase_ddk_matches(int fd)
++{
++   static const char expected[] = "K:r32p1-00bet5(GPL)";
++   char version[sizeof(expected)] = {0};
++   struct cannon_kbase_ddk_query query = {
++      .version_buffer = (uintptr_t)version,
++      .size = sizeof(version),
++   };
++
++   return pan_kmod_ioctl(fd, CANNON_KBASE_GET_DDK_VERSION, &query) == (int)sizeof(expected) &&
++          !memcmp(version, expected, sizeof(expected));
++}
++#endif
++
+ static struct pan_kmod_dev *
+ kbase_kmod_dev_create(int fd, uint32_t flags, const struct pan_kmod_allocator *allocator)
+ {
+@@ -496,6 +575,19 @@
+    memset(kbase_dev, 0, sizeof(*kbase_dev));
+    kbase_dev->tracking_page = MAP_FAILED;
+ 
++#ifdef PANVK_CANNON_UK1131
++   if (!cannon_kbase_device_is_cold_test(fd)) {
++      mesa_loge("kbase: not the Cannon cold-test GPU device");
++      goto err_free_dev;
++   }
++   struct kbase_ioctl_version_check vc = {.major = 11, .minor = 31};
++   if (pan_kmod_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &vc) != 0 ||
++       vc.major != 11 || vc.minor != 31) {
++      mesa_loge("kbase: Cannon requires fresh JM ABI 11.31");
++      goto err_free_dev;
++   }
++   const bool fresh_context = true;
++#else
+    /* The handshake, in the order the vendor driver performs it. VERSION_CHECK VALIDATES rather
+     * than reports: the payload comes back unchanged, so a mismatched pair is refused by the
+     * kernel rather than negotiated down. 11.31 is what the r32p1 DDK asks for on the reference
+@@ -517,6 +609,7 @@
+       vc = (struct kbase_ioctl_version_check){.major = 11, .minor = 31};
+       fresh_context = pan_kmod_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &vc) == 0;
+    }
++#endif
+ 
+    if (fresh_context) {
+       struct kbase_ioctl_set_flags sf = {.create_flags = 0};
+@@ -524,6 +617,13 @@
+          mesa_loge("kbase: SET_FLAGS failed (err=%d)", errno);
+          goto err_free_dev;
+       }
++
++#ifdef PANVK_CANNON_UK1131
++      if (!cannon_kbase_ddk_matches(fd)) {
++         mesa_loge("kbase: Cannon DDK mismatch");
++         goto err_free_dev;
++      }
++#endif
+ 
+       /* THE ORDER IS SET_FLAGS FIRST, THEN THE TRACKING PAGE, and it is not cosmetic. Mapping
+        * it first is refused with EPERM and leaves the context half initialised, after which
+@@ -575,6 +675,14 @@
+       goto err_free_dev;
+    }
+ 
++#ifdef PANVK_CANNON_UK1131
++   if ((kbase_dev->base.props.gpu_id >> 16) != 0x9093) {
++      mesa_loge("kbase: Cannon G57 GPU ID mismatch");
++      pan_kmod_dev_cleanup(&kbase_dev->base);
++      goto err_free_dev;
++   }
++#endif
++
+    kbase_dev->next_handle = 1;
+    kbase_queue_init(&kbase_dev->queue);
+ 
+@@ -588,7 +696,11 @@
+          goto err_free_dev;
+       }
+    } else {
++#ifdef PANVK_CANNON_UK1131
++      kbase_dev->atom_layout = KBASE_ATOM_SEQ_NR_FIRST;
++#else
+       kbase_dev->atom_layout = kbase_probe_atom_layout_fd(fd);
++#endif
+    }
+    return &kbase_dev->base;
+ 
+@@ -1742,11 +1854,6 @@
+  * Huawei's kbase (Kirin 990, HarmonyOS 4.2, JM UAPI 11.38) refuses 64 bytes with EINVAL and takes
+  * 72: seq_nr first, then the v2 fields and a longer tail (mali-panvk PR 21, measured on a P40
+  * Pro). Which one a kernel uses is measured once per context (kbase_probe_atom_layout). */
+-enum kbase_atom_layout {
+-   KBASE_ATOM_SEQ_NR_FIRST = 0,
+-   KBASE_ATOM_V2_FRAME_NR,
+-   KBASE_ATOM_SEQ_NR_72,
+-};
+ #define KBASE_ATOM_STRIDE     64
+ #define KBASE_ATOM_STRIDE_MAX 72
+ 
+@@ -1816,6 +1923,7 @@
+ #define KBASE_JD_DEP_ORDER              2u
+ #define KBASE_JD_REQ_SOFT_FENCE_TRIGGER 0x202u /* BASE_JD_REQ_SOFT_JOB | 0x2 */
+ #define KBASE_ATOM_TAG                  0x50414e564bull /* "PANVK", comes back in the event */
++#ifndef PANVK_CANNON_UK1131
+ #define KBASE_ATOM_PROBE_TAG            0x45424f5250ull /* "PROBE" */
+ 
+ /* Which 64-byte atom layout this kernel reads (see enum kbase_atom_layout): one dependency-only
+@@ -1883,6 +1991,7 @@
+ {
+    return kbase_probe_atom_layout(fd);
+ }
++#endif
+ 
+ 
+ struct kbase_sub {

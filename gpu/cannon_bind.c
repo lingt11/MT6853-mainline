@@ -28,6 +28,10 @@
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include "cannon_kbase_cold_board.h"
+#include "cannon_kbase_provider_stage.h"
 #include <linux/pm_domain.h>
 #include "gpu.inc"
 
@@ -461,6 +465,63 @@ static int mfg_pd_power_off(struct generic_pm_domain *pd)
 	return mfg_pd_power_off_raw(pd);
 }
 
+#if IS_ENABLED(CONFIG_MALI_CANNON_COLD_TEST)
+extern int cannon_power_cold_status(struct device *dev);
+extern int cannon_kbase_cold_claim(struct device_node *np, struct module *owner,
+				 int (*power_ready)(struct device *));
+static int (*cold_power_status)(struct device *);
+static struct cannon_kbase_provider_stage cold_suppliers;
+
+static int cannon_bind_cold_ready(struct device *dev)
+{
+ if(!cold_suppliers.providers_registered || !cold_power_status)
+  return -EHOSTDOWN;
+ return cold_power_status(dev);
+}
+
+static int cannon_bind_cold(struct device_node *np)
+{
+ struct device_node *pd_node;
+ struct platform_device *existing;
+ int err;
+
+ existing=of_find_device_by_node(np);
+ if(existing){
+  put_device(&existing->dev);
+  return -EBUSY;
+ }
+ err=cannon_kbase_board_supply(np,&pd_node);
+ if(err) return err;
+
+ cold_power_status=symbol_get(cannon_power_cold_status);
+ if(!cold_power_status){err=-EPROBE_DEFER;goto put_pd;}
+ err=cold_power_status(NULL);
+ if(err) goto drop_power;
+
+ /* Keep both software providers live, even if publication fails. */
+ if(!try_module_get(THIS_MODULE)){err=-EBUSY;goto drop_power;}
+ err=cannon_kbase_stage_providers(&cold_suppliers,pd_node,390000000);
+ of_node_put(pd_node);
+ if(err) goto retained;
+ err=cannon_kbase_cold_claim(np,THIS_MODULE,cannon_bind_cold_ready);
+ if(err) goto retained;
+ err=of_overlay_fdt_apply(gpu_dtbo,sizeof(gpu_dtbo),&overlay,NULL);
+ if(err) goto retained;
+ pr_info("cannon-mfg: cold Kbase node published; check driver probe\n");
+ return 0;
+
+retained:
+ pr_err("cannon-mfg: cold Kbase publication failed: %d; no warm retry\n",err);
+ return 0;
+drop_power:
+ symbol_put(cannon_power_cold_status);
+ cold_power_status=NULL;
+put_pd:
+ of_node_put(pd_node);
+ return err;
+}
+#endif
+
 static int __init bind_gpu(void)
 {
 	struct device_node *np, *pd_node;
@@ -474,7 +535,14 @@ static int __init bind_gpu(void)
 	np = of_find_node_by_path("/gpu@13000000");
 	if (!np)
 		return -ENODEV;
-	err = of_device_is_available(np) ? -EBUSY : 0;
+	err = cannon_kbase_board_select(np);
+#if IS_ENABLED(CONFIG_MALI_CANNON_COLD_TEST)
+	if (err > 0) {
+		err = cannon_bind_cold(np);
+		of_node_put(np);
+		return err;
+	}
+#endif
 	of_node_put(np);
 	if (err)
 		return err;
