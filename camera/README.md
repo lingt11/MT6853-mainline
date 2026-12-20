@@ -61,7 +61,7 @@ probe/ 用于已经核对过设备树和引脚状态的 Cannon。单独构建需
 
 同机型 [厂商库](https://github.com/AOSP-on-Cannon/vendor_xiaomi_cannon/tree/b239779ce47f5fafeeb82a241924e07ab1c802e9/proprietary/vendor/lib64) 的静态核对结果如下。
 
-- 运行 `python3 camera/check-cam2.py /path/to/vendor/lib64` 可核对配置表。CAM2 的偏移 +8 字段为 4，CSI 查询表对应记录为 (4, 0, 8)。同一构建的 HalSensor::configure 通过命令 0x5006 取该字段并调用 getCSIInfo。端口 4 对应 SENINF_TOP +0x60、CSI2 0x1a004a00、DPHY 0x11c82000 和 MIPI 0x11c83000。不能把 4 直接用作 CAMSV 实例号，寄存器地址由同机型库静态推导，未在运行中读写。
+- 运行 `python3 camera/check-cam2.py /path/to/vendor/lib64` 可核对配置表。CAM2 的偏移 +8 字段为 4，CSI 查询表对应记录为 (4, 0, 8)。同一构建的 HalSensor::configure 通过命令 0x5006 取该字段并调用 getCSIInfo。端口 4 对应 SENINF_TOP +0x60、CSI2 0x1a004a00、DPHY 0x11c82000 和 MIPI 0x11c83000。不能把 4 直接用作 CAMSV 实例号，寄存器地址由同机型库静态推导，已读取 SENINF1 空闲中断状态。
 - `libimageio_plat_drv.so` 的 DMAO_CAMSV_B 配置路径使用 0x430 和 0x434 写入两个减一的尺寸字段，0x438 同时包含步长和总线控制位。setBaseAddr 路径清零 0x428 并写入 0x420。当前代码仅允许已观察到的控制位组合，未为手机选定默认值。
 - 实际启流仍需确认 CSI 物理通道、PHY 时序、复用路由、RAW10 排列、CAMSV 总线模式和 SMI 写入结束条件。板级后端未注册，不能仅通过加载这批模块取得图像。
 
@@ -77,6 +77,8 @@ CAMSV 停机遵循原厂 ISP_StopSVHW，先关取景、等 TG 空闲、执行局
 
 在已应用 kernel/cannon.patch 的源码上用 patch -p1 应用 camera/cam-pm.patch，构建设备树时把 camera/cam-pm.dtsi 追加到 kernel/cannon-linux.dts。两者配套使用。CAM 是 DISP 子域，使用 <&disp_pm 1>，保持默认关闭。仅电源管理驱动使用四个桥时钟。按原厂 clk-mt6853-pg.c 的顺序分两阶段隔离，解除时交换阶段并保留各阶段内部顺序。共用的 MM 保护位要求父域保持上电。
 
-camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP 两路状态均为 1，CAM 均为 0，CAM_PWR_CON 为 0x1112。按 EN_2、MM、EN_1、VDNR 顺序取 CAM 掩码后，请求为 0/0/0/0，应答为 1/5/0/0。不能从应答单独判断总线可访问。新域和桥时钟只经过编译检查，尚未部署。需先验证运行时电源管理的开关和门控，再接入 SENINF，不能直接访问断电的相机寄存器。
+camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP 两路状态均为 1，CAM 均为 0，CAM_PWR_CON 为 0x1112。按 EN_2、MM、EN_1、VDNR 顺序取 CAM 掩码后，请求为 0/0/0/0，应答为 1/5/0/0。不能从应答单独判断总线可访问。首次上电后再关电，保护请求与应答均为 1/f/400000/80000。不能直接访问断电的相机寄存器。
 
 仅在测试设备树末尾追加 rx/pm-test.dtsi。cannon-cam-cycle 不自动加载。手动加载使平台总线请求 CAM 子域并核对两路电源状态、SRAM、隔离、复位及四个桥门控。卸载后等待域关闭，再用 cannon-rx 和 pm_genpd_summary 复核。此检查不配置传感器或数据通路。
+
+实机已完成两轮 CAM 上下电。控制字从 0x1112 变为 0x0d，关电后恢复。第二轮加载 cannon-cam-cycle 时传入 check_rx=1，仅在三个顶层时钟已开且局部门控关闭时短暂打开 SENINF。门控由 0x3fffa 变为 0x3fefa，SENINF1 + 0xac8 空闲读数为 0。退出前恢复局部门控。该读数不能证明 PHY 锁定或收帧成功。

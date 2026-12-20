@@ -4,6 +4,41 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+static bool check_rx;
+module_param(check_rx, bool, 0400);
+
+/* Test tree only. Do not change the bootloader's top muxes. */
+static int check_seninf(struct device *dev, void __iomem *cam)
+{
+	void __iomem *top, *rx;
+	u32 irq;
+	int ret = 0;
+
+	top = devm_ioremap(dev, 0x10000000, SZ_4K);
+	rx = devm_ioremap(dev, 0x1a004000, SZ_4K);
+	if (!top || !rx)
+		return -ENOMEM;
+	if ((readl(top + 0xb0) & (BIT(23) | BIT(31))) ||
+	    (readl(top + 0xc0) & BIT(7)) || !(readl(cam) & BIT(8)))
+		return -EBUSY;
+
+	writel(BIT(8), cam + 8);
+	if (readl(cam) & BIT(8)) {
+		ret = -EIO;
+	} else {
+		/* MT6853 seninf_irq.c reads CSI CRC/ECC status here. */
+		irq = readl(rx + 0xac8);
+		dev_info(dev, "SENINF1 gates=%08x CSI status=%08x\n",
+			 readl(cam), irq);
+		if (irq == U32_MAX)
+			ret = -EIO;
+	}
+	writel(BIT(8), cam + 4);
+	if (!(readl(cam) & BIT(8)))
+		return -EIO;
+	return ret;
+}
+
 static int cycle_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -32,7 +67,9 @@ static int cycle_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	gates = readl(cam);
 	dev_info(dev, "CAM gates=%08x bridges=%08x\n", gates, gates & bridges);
-	return gates & bridges ? -EIO : 0;
+	if (gates & bridges)
+		return -EIO;
+	return check_rx ? check_seninf(dev, cam) : 0;
 }
 
 static const struct of_device_id cycle_match[] = {
