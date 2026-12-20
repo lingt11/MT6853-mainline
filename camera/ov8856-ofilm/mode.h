@@ -23,6 +23,32 @@ struct cannon_ov8856_reg { unsigned short addr; unsigned char value; };
 #define CANNON_OV8856_HTS        1932U
 #define CANNON_OV8856_VTS        2482U
 
+/* Fixed preview VTS. Exposure is in lines, gain in 1/128 units. */
+#define OFILM_EXP_DEFAULT 1230U
+#define OFILM_GAIN_DEFAULT 384U
+#define OFILM_EXP_MAX (CANNON_OV8856_VTS - 6)
+static inline int ofilm_exposure(void *ctx, unsigned int lines, unsigned int gain,
+		int (*write8)(void *, unsigned short, unsigned char))
+{
+	const struct cannon_ov8856_reg regs[] = {
+		{ 0x3500, lines >> 12 }, { 0x3501, (lines >> 4) & 255 },
+		{ 0x3502, (lines & 15) << 4 }, { 0x3508, gain >> 8 },
+		{ 0x3509, gain & 255 },
+	};
+	unsigned int i;
+
+	if (!write8 || lines < 6 || lines > OFILM_EXP_MAX ||
+	    gain < 128 || gain > 1920 || (gain & 1))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		int ret = write8(ctx, regs[i].addr, regs[i].value);
+
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /*
  * The first write is destructive software reset (0x0103). Before any
  * I2C write the caller must already own electrical isolation and prove

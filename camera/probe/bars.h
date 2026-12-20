@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "../ov8856-ofilm/mode.h"
 
+static unsigned int exposure = OFILM_EXP_DEFAULT, gain = OFILM_GAIN_DEFAULT;
+module_param(exposure, uint, 0400);
+module_param(gain, uint, 0400);
 static bool scene;
 module_param(scene, bool, 0400);
 MODULE_PARM_DESC(scene, "Explicit single real frame, requires single and full receiver chain");
@@ -96,6 +99,16 @@ static int test_bars(struct device *dev, struct i2c_adapter *ad, int id,
 			return -EIO;
 	if (scene && read_byte(ad, 0x36, 0x5e00) != 0)
 		return -EIO;
+	if (scene) {
+		ret = ofilm_exposure(ad, exposure, gain, write_byte);
+		if (ret)
+			return ret;
+		if (read_byte(ad, 0x36, 0x3500) != 0 ||
+		    get_id(ad, 0x36, 0x3501) != (exposure << 4) ||
+		    get_id(ad, 0x36, 0x3508) != gain)
+			return -EIO;
+		dev_info(dev, "CAM2 shot exposure=%u gain=%u verified\n", exposure, gain);
+	}
 	width = get_id(ad, 0x36, 0x3808);
 	height = get_id(ad, 0x36, 0x380a);
 	hts = get_id(ad, 0x36, 0x380c);

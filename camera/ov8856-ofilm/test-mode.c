@@ -45,5 +45,23 @@ int main(void)
 		assert(RUN(&log, 24000000, 2, 0x885a) == -EIO);
 		assert(log.count == fail);
 	}
+	log.count = log.fail = 0;
+	assert(ofilm_exposure(&log, 5, 128, write8) == -EINVAL);
+	assert(ofilm_exposure(&log, 2477, 128, write8) == -EINVAL);
+	assert(ofilm_exposure(&log, 2400, 127, write8) == -EINVAL);
+	assert(ofilm_exposure(&log, 2400, 129, write8) == -EINVAL);
+	assert(ofilm_exposure(&log, 2400, 1922, write8) == -EINVAL);
+	assert(!log.count);
+	assert(ofilm_exposure(&log, 2400, 1536, write8) == 0);
+	assert(log.count == 5 && !log.map[0x3500]);
+	assert(REG16(log, 0x3501) == 0x9600 && REG16(log, 0x3508) == 0x600);
+	assert(ofilm_exposure(&log, 2476, 1920, write8) == 0);
+	assert(ofilm_exposure(&log, 6, 128, write8) == 0);
+	for (fail = 1; fail <= 5; fail++) {
+		log.count = 0;
+		log.fail = fail;
+		assert(ofilm_exposure(&log, 1230, 384, write8) == -EIO);
+		assert(log.count == fail);
+	}
 	return 0;
 }

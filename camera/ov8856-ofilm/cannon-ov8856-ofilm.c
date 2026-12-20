@@ -40,6 +40,7 @@ struct ofilm {
 	struct v4l2_subdev sd;
 	struct media_pad pad;
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *exposure, *gain;
 	struct v4l2_mbus_config_mipi_csi2 csi2;
 	struct device_node *peer;
 	struct device_node *peer_parent;
@@ -153,15 +154,14 @@ static int ofilm_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ofilm *s = container_of(ctrl->handler, struct ofilm, ctrls);
 
-	if (ctrl->id != V4L2_CID_TEST_PATTERN)
-		return -EINVAL;
 	if (s->removing || s->streaming)
 		return -EBUSY;
-	s->bars = !!ctrl->val;
+	if (ctrl->id == V4L2_CID_TEST_PATTERN)
+		s->bars = !!ctrl->val;
 	return 0;
 }
 
-static const struct v4l2_ctrl_ops pattern_ops = {
+static const struct v4l2_ctrl_ops ofilm_ctrl_ops = {
 	.s_ctrl = ofilm_set_ctrl,
 };
 
@@ -307,6 +307,9 @@ static int ofilm_start(struct ofilm *s)
 	if (ret)
 		return ret;
 	ret = ofilm_normal_orientation(s);
+	if (ret)
+		return ret;
+	ret = ofilm_exposure(s, s->exposure->val, s->gain->val, ofilm_write);
 	if (ret)
 		return ret;
 	if (s->bars) {
@@ -560,9 +563,13 @@ static int ofilm_probe(struct i2c_client *client)
 	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
 	if (ret)
 		return ret;
-	v4l2_ctrl_handler_init(&s->ctrls, 3);
+	v4l2_ctrl_handler_init(&s->ctrls, 5);
 	s->ctrls.lock = &s->lock;
-	v4l2_ctrl_new_std_menu_items(&s->ctrls, &pattern_ops, V4L2_CID_TEST_PATTERN,
+	s->exposure = v4l2_ctrl_new_std(&s->ctrls, &ofilm_ctrl_ops, V4L2_CID_EXPOSURE,
+				       6, OFILM_EXP_MAX, 1, OFILM_EXP_DEFAULT);
+	s->gain = v4l2_ctrl_new_std(&s->ctrls, &ofilm_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+				   128, 1920, 2, OFILM_GAIN_DEFAULT);
+	v4l2_ctrl_new_std_menu_items(&s->ctrls, &ofilm_ctrl_ops, V4L2_CID_TEST_PATTERN,
 				     1, 0, 0, patterns);
 	control = v4l2_ctrl_new_int_menu(&s->ctrls, NULL, V4L2_CID_LINK_FREQ,
 					 0, 0, freqs);
