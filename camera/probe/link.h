@@ -14,6 +14,11 @@ static void change_field(void __iomem *addr, u32 mask, u32 val)
 	writel((readl(addr) & ~mask) | (val & mask), addr);
 }
 
+#include "mux-size.h"
+
+static bool mux_size;
+module_param(mux_size, bool, 0400);
+
 static void phy_off(void __iomem *a)
 {
 	int i;
@@ -26,7 +31,7 @@ static void phy_off(void __iomem *a)
 }
 
 /* Port 4 uses the first half of PHY A. Only the CSI receiver is enabled.
- * No output mux, CAMSV, interrupts or DMA addresses are programmed.
+ * No CAMSV, interrupts or DMA addresses are programmed.
  */
 static int link_run(struct device *dev, void __iomem *d, void __iomem *r, void *arg)
 {
@@ -83,7 +88,8 @@ static int link_run(struct device *dev, void __iomem *d, void __iomem *r, void *
 		 readl(a), readl(d), readl(d + 4), before, readl(r + 0xac8));
 	if ((readl(a) & 3) == 3 && (readl(d) & 0xf03) == 0xf03 &&
 	    (readl(d + 4) & 0x777777) == 0x532041 && before != U32_MAX) {
-		ret = stream_bars(dev, ctx->ad, r);
+		ret = mux_size ? measure_bars(dev, ctx->ad, r) :
+			stream_bars(dev, ctx->ad, r);
 		after = readl(r + 0xadc);
 		irq = readl(r + 0xac8);
 		dev_info(dev, "CAM2 stopped packets=%08x irq=%08x\n", after, irq);
@@ -151,6 +157,8 @@ static int test_link(struct device *dev, struct i2c_adapter *ad)
 	if (!top || !cam || !rx || !a || !ctx.mipi ||
 	    (readl(top + 0xb0) & (BIT(23) | BIT(31))) ||
 	    (readl(top + 0xc0) & BIT(7)) || !(readl(cam) & BIT(8)))
+		goto out;
+	if (cam_mux && (readl(cam) & GENMASK(12, 10)) != GENMASK(12, 10))
 		goto out;
 	writel(BIT(8), cam + 8);
 	if (readl(cam) & BIT(8))

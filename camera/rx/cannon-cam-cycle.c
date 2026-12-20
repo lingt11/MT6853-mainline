@@ -34,6 +34,10 @@ static int check_seninf(struct device *dev, void __iomem *cam)
 	} else {
 		/* MT6853 seninf_irq.c reads CSI CRC/ECC status here. */
 		irq = readl(rx + 0xac8);
+		dev_info(dev, "CAM_MUX3 enable=%08x vc=%08x size=%08x err=%08x irq=%08x mode=%08x src=%08x\n",
+			 readl(rx + 0x410), readl(rx + 0x42c), readl(rx + 0x538),
+			 readl(rx + 0x53c), readl(rx + 0x4a0), readl(rx + 0x530),
+			 readl(rx + 0x400));
 		dev_info(dev, "SENINF1 gates=%08x CSI status=%08x\n",
 			 readl(cam), irq);
 		if (irq == U32_MAX)
