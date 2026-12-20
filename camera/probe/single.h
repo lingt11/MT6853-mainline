@@ -46,16 +46,25 @@ static int publish_bars(struct device *dev, struct cam_shot *s)
 	struct debugfs_blob_wrapper *blob;
 	struct dentry *entry;
 	u8 *p = s->buf + SHOT_PAD;
-	int rows = 0;
+	int rows = 0, zero = 0, mismatches = 0;
 
 	dma_rmb();
 	if (memchr_inv(s->buf, 0xa5, SHOT_PAD) ||
 	    memchr_inv(p + SHOT_SIZE, 0xa5, SHOT_PAD))
 		return -EOVERFLOW;
-	for (int i = 0; i < 1224; i++)
-		rows += !!memchr_inv(p + i * 2048, 0xa5, 2040);
-	dev_info(dev, "CAM2 shot changed rows=%d guards intact\n", rows);
-	if (rows != 1224)
+	/* Standard vertical bars repeat every two Bayer rows. */
+	for (int i = 0; i < 1224; i++) {
+		u8 *line = p + i * 2048;
+
+		if (memchr_inv(line + 2040, 0xa5, 8))
+			return -EOVERFLOW;
+		rows += !!memchr_inv(line, 0xa5, 2040);
+		zero += !memchr_inv(line, 0, 2040);
+		mismatches += !!memcmp(line, p + (i & 1) * 2048, 2040);
+	}
+	dev_info(dev, "CAM2 shot rows=%d zero=%d mismatches=%d guards intact\n",
+		 rows, zero, mismatches);
+	if (rows != 1224 || zero || mismatches || !memcmp(p, p + 2048, 2040))
 		return -ENODATA;
 	blob = devm_kzalloc(dev, sizeof(*blob), GFP_KERNEL);
 	if (!blob)
@@ -126,9 +135,10 @@ static int capture_one(struct device *dev, struct i2c_adapter *ad, void __iomem 
 	writel(2039, sv + 0x430);
 	writel(1223, sv + 0x434);
 	writel(0x08010800, sv + 0x438);
-	writel(0x80000300, sv + 0x43c);
-	writel(0x01800120, sv + 0x440);
-	writel(0x00c00060, sv + 0x444);
+	/* CAMSV3: 0x300 produced four zero lines per six. */
+	writel(0x80000100, sv + 0x43c);
+	writel(0x00800060, sv + 0x440);
+	writel(0x00400020, sv + 0x444);
 	writel(0, sv + 0x448);
 	writel(0, sv + 0x428);
 	writel(addr, sv + 0x420);

@@ -1477,7 +1477,7 @@
 +No shared LARB sleep request or IOMMU configuration is written here.
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/camsv-frame.c
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Single-shot CAMSV buffer, packed RAW10 only. No autonomous MMIO writes. */
 +#include <linux/interrupt.h>
@@ -1614,6 +1614,7 @@
 +		return -ECANCELED;
 +	switch (bus_flags) {
 +	case 0x08000000:
++	case 0x08010000:
 +	case 0x08030000:
 +	case 0x08070000:
 +	case 0x080f0000:
