@@ -11,24 +11,31 @@ struct cam_bus {
 	struct i2c_adapter adap;
 	void __iomem *io, *wrap, *gpio;
 	bool power;
+	u8 samsung, scl, gate;
 };
 
-static int check_msg(bool power, struct i2c_msg *m, int n)
+static int check_msg(struct cam_bus *b, struct i2c_msg *m, int n)
 {
 	int addrlen;
 
 	if ((n != 1 && n != 2) || (m[0].flags & ~I2C_M_DMA_SAFE))
 		return -EOPNOTSUPP;
-	if (power && m[0].addr == 0x35)
-		addrlen = 1;
-	else if (!power && m[0].addr == 0x36)
+	if (b->samsung) {
+		if (m[0].addr != b->samsung)
+			return -EOPNOTSUPP;
 		addrlen = 2;
-	else if (!power && m[0].addr == 0x3c)
+	} else if (b->power && m[0].addr == 0x35)
 		addrlen = 1;
-	else if (!power && n == 2 && (m[0].addr == 0x50 || m[0].addr == 0x51))
+	else if (!b->power && m[0].addr == 0x36)
+		addrlen = 2;
+	else if (!b->power && m[0].addr == 0x3c)
+		addrlen = 1;
+	else if (!b->power && n == 2 && (m[0].addr == 0x50 || m[0].addr == 0x51))
 		addrlen = 2;
 	else
 		return -EOPNOTSUPP;
+	if (b->samsung && n == 1)
+		return m[0].len == 3 || m[0].len == 4 ? 0 : -EOPNOTSUPP;
 	if (n == 1)
 		return m[0].len == addrlen + 1 ? 0 : -EOPNOTSUPP;
 	if (m[0].len != addrlen || m[1].addr != m[0].addr || m[1].len != 1 ||
@@ -86,16 +93,16 @@ static int cam_fifo(void __iomem *io, struct i2c_msg *m, int n)
 static int cam_xfer(struct i2c_adapter *adap, struct i2c_msg *msg, int n)
 {
 	struct cam_bus *b = i2c_get_adapdata(adap);
-	u32 mask = b->power ? BIT(3) : BIT(2);
-	u32 lines = b->power ? GENMASK(14, 13) : GENMASK(18, 17);
+	u32 mask = BIT(b->gate);
+	u32 lines = 3U << (b->scl % 32);
 	u32 mode, gated, v;
-	int ret = check_msg(b->power, msg, n);
+	int ret = check_msg(b, msg, n);
 
 	if (ret)
 		return ret;
-	mode = b->power ? readl(b->gpio + 0x410) >> 20 : readl(b->gpio + 0x3e0) >> 4;
+	mode = readl(b->gpio + 0x300 + 16 * (b->scl / 8)) >> (4 * (b->scl % 8));
 	if ((mode & 255) != 0x11 ||
-	    (readl(b->gpio + (b->power ? 0x240 : 0x230)) & lines) != lines)
+	    (readl(b->gpio + 0x200 + 16 * (b->scl / 32)) & lines) != lines)
 		return -EBUSY;
 	gated = readl(b->wrap + 0xe00) & mask;
 	if (gated)
@@ -123,7 +130,7 @@ static const struct i2c_algorithm cam_algo = {
 static const struct i2c_adapter_quirks cam_quirks = {
 	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
 	.max_num_msgs = 2,
-	.max_write_len = 3,
+	.max_write_len = 4,
 	.max_read_len = 1,
 	.max_comb_1st_msg_len = 2,
 	.max_comb_2nd_msg_len = 1,
@@ -138,7 +145,8 @@ static int cam_probe(struct platform_device *pdev)
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    !of_machine_is_compatible("mediatek,mt6853") ||
 	    !res || resource_size(res) != 4096 ||
-	    (res->start != 0x11d02000 && res->start != 0x11d03000))
+	    (res->start != 0x11d02000 && res->start != 0x11d03000 &&
+	     res->start != 0x11d21000 && res->start != 0x11d22000))
 		return -ENODEV;
 	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
 	if (!b)
@@ -146,17 +154,28 @@ static int cam_probe(struct platform_device *pdev)
 	b->io = devm_ioremap_resource(dev, res);
 	if (IS_ERR(b->io))
 		return PTR_ERR(b->io);
-	b->wrap = devm_ioremap(dev, 0x11d04000, 4096);
+	if (res->start == 0x11d21000 || res->start == 0x11d22000) {
+		bool main = res->start == 0x11d21000;
+
+		b->samsung = main ? 0x10 : 0x2d;
+		b->scl = main ? 101 : 105;
+		b->gate = main ? 1 : 2;
+		b->wrap = devm_ioremap(dev, 0x11d23000, 4096);
+	} else {
+		b->power = res->start == 0x11d03000;
+		b->scl = b->power ? 141 : 113;
+		b->gate = b->power ? 3 : 2;
+		b->wrap = devm_ioremap(dev, 0x11d04000, 4096);
+	}
 	b->gpio = devm_ioremap(dev, 0x10005000, 4096);
 	if (!b->wrap || !b->gpio)
 		return -ENOMEM;
-	b->power = res->start == 0x11d03000;
 	b->adap.owner = THIS_MODULE;
 	b->adap.algo = &cam_algo;
 	b->adap.quirks = &cam_quirks;
 	b->adap.dev.parent = dev;
 	b->adap.dev.of_node = dev->of_node;
-	snprintf(b->adap.name, sizeof(b->adap.name), "Cannon camera I2C%d", b->power ? 9 : 8);
+	snprintf(b->adap.name, sizeof(b->adap.name), "Cannon camera I2C%d", b->samsung ? 2 * b->gate : (b->power ? 9 : 8));
 	i2c_set_adapdata(&b->adap, b);
 	return devm_i2c_add_adapter(dev, &b->adap);
 }

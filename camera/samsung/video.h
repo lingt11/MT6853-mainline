@@ -1,0 +1,239 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include <linux/vmalloc.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-fh.h>
+#include "../rx/session.h"
+
+struct cannon_node {
+	struct v4l2_device v4l;
+	struct video_device vdev;
+	struct platform_device *pdev;
+	struct v4l2_pix_format pix;
+	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *exposure, *gain;
+};
+static DEFINE_MUTEX(camera_lock);
+
+static int cannon_query(struct file *file, void *priv, struct v4l2_capability *cap)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	strscpy(cap->driver, "cannon-samsung", sizeof(cap->driver));
+	strscpy(cap->card, n->vdev.name, sizeof(cap->card));
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", n->v4l.name);
+	return 0;
+}
+
+static int cannon_enum(struct file *file, void *priv, struct v4l2_fmtdesc *f)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = n->pix.pixelformat;
+	return 0;
+}
+
+static int cannon_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	f->fmt.pix = n->pix;
+	return 0;
+}
+
+static int cannon_size(struct file *file, void *priv, struct v4l2_frmsizeenum *s)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	if (s->index || s->pixel_format != n->pix.pixelformat)
+		return -EINVAL;
+	s->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	s->discrete.width = n->pix.width;
+	s->discrete.height = n->pix.height;
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops cannon_ioctl = {
+	.vidioc_querycap = cannon_query,
+	.vidioc_enum_fmt_vid_cap = cannon_enum,
+	.vidioc_enum_framesizes = cannon_size,
+	.vidioc_g_fmt_vid_cap = cannon_fmt,
+	.vidioc_s_fmt_vid_cap = cannon_fmt,
+	.vidioc_try_fmt_vid_cap = cannon_fmt,
+};
+
+/* Caller holds camera_lock. Pin both suppliers on unconfirmed DMA drain. */
+static int take_frame(struct device *dev)
+{
+	typeof(&cannon_session_power) power;
+	typeof(&cannon_session_map) map;
+	void *group;
+	int ret;
+
+	power = symbol_get(cannon_session_power);
+	if (!power)
+		return -ENODEV;
+	map = symbol_get(cannon_session_map);
+	if (!map) {
+		symbol_put(cannon_session_power);
+		return -ENODEV;
+	}
+	ret = power(true);
+	if (ret)
+		goto put;
+	ret = map(true);
+	if (ret)
+		goto off;
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	if (group) {
+		ret = acquire_cam(to_platform_device(dev));
+		devres_release_group(dev, group);
+	} else {
+		ret = -ENOMEM;
+	}
+	if (quarantined)
+		return -EIO;
+	map(false);
+off:
+	power(false);
+put:
+	symbol_put(cannon_session_map);
+	symbol_put(cannon_session_power);
+	return ret;
+}
+
+static ssize_t cannon_read(struct file *file, char __user *data, size_t len, loff_t *pos)
+{
+	struct cannon_node *n = video_drvdata(file);
+	size_t size = n->pix.sizeimage;
+	u8 *buf;
+	int ret;
+
+	if (!len)
+		return 0;
+	if (len < size)
+		return -EMSGSIZE;
+	if (file->f_flags & O_NONBLOCK)
+		return -EAGAIN;
+	if (mutex_lock_interruptible(&camera_lock))
+		return -ERESTARTSYS;
+	if (!n->pdev || quarantined) {
+		mutex_unlock(&camera_lock);
+		return -ENODEV;
+	}
+	buf = vzalloc(size);
+	if (!buf) {
+		mutex_unlock(&camera_lock);
+		return -ENOMEM;
+	}
+	if (scene) {
+		line_count = v4l2_ctrl_g_ctrl(n->exposure);
+		gain_code = v4l2_ctrl_g_ctrl(n->gain);
+	}
+	frame_out = buf;
+	frame_len = size;
+	ret = take_frame(&n->pdev->dev);
+	frame_out = NULL;
+	frame_len = 0;
+	mutex_unlock(&camera_lock);
+	if (!ret && copy_to_user(data, buf, size))
+		ret = -EFAULT;
+	vfree(buf);
+	return ret ? ret : (ssize_t)size;
+}
+
+static const struct v4l2_file_operations cannon_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = v4l2_fh_release,
+	.read = cannon_read,
+	.unlocked_ioctl = video_ioctl2,
+};
+
+static void release_node(struct v4l2_device *v)
+{
+	struct cannon_node *n = container_of(v, struct cannon_node, v4l);
+
+	if (scene)
+		v4l2_ctrl_handler_free(&n->ctrls);
+	kfree(n);
+}
+
+static int probe_cam(struct platform_device *pdev)
+{
+	bool main = of_device_is_compatible(pdev->dev.of_node, "xiaomi,cannon-main-id");
+	struct cannon_node *n;
+	int ret;
+
+	if (!of_machine_is_compatible("xiaomi,cannon") || (scene && !video))
+		return -EINVAL;
+	if (!video)
+		return acquire_cam(pdev);
+	if (target || single || bars || receiver || route)
+		return -EINVAL;
+	n = kzalloc(sizeof(*n), GFP_KERNEL);
+	if (!n)
+		return -ENOMEM;
+	n->pdev = pdev;
+	n->pix.width = main ? 4000 : 4208;
+	n->pix.height = main ? 3000 : 3120;
+	n->pix.bytesperline = n->pix.width * 5 / 4;
+	n->pix.sizeimage = n->pix.bytesperline * n->pix.height;
+	n->pix.pixelformat = scene && !main ? V4L2_PIX_FMT_SGBRG10P : V4L2_PIX_FMT_SGRBG10P;
+	n->pix.colorspace = V4L2_COLORSPACE_RAW;
+	n->pix.field = V4L2_FIELD_NONE;
+	n->v4l.release = release_node;
+	ret = v4l2_device_register(&pdev->dev, &n->v4l);
+	if (ret) {
+		kfree(n);
+		return ret;
+	}
+	if (scene) {
+		v4l2_ctrl_handler_init(&n->ctrls, 2);
+		n->exposure = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_EXPOSURE,
+					       4, main ? 3190 : 3256, 1, 1600);
+		n->gain = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_ANALOGUE_GAIN,
+					   32, 512, 1, 96);
+		if (n->ctrls.error) {
+			ret = n->ctrls.error;
+			v4l2_device_unregister(&n->v4l);
+			v4l2_device_put(&n->v4l);
+			return ret;
+		}
+		n->vdev.ctrl_handler = &n->ctrls;
+	}
+	n->vdev.v4l2_dev = &n->v4l;
+	n->vdev.fops = &cannon_fops;
+	n->vdev.ioctl_ops = &cannon_ioctl;
+	n->vdev.release = video_device_release_empty;
+	n->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE;
+	n->vdev.vfl_dir = VFL_DIR_RX;
+	snprintf(n->vdev.name, sizeof(n->vdev.name), "Cannon %s %s",
+		 main ? "GM1ST" : "3L6", scene ? "live" : "bars");
+	video_set_drvdata(&n->vdev, n);
+	ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, -1);
+	if (ret) {
+		v4l2_device_unregister(&n->v4l);
+		v4l2_device_put(&n->v4l);
+	}
+	return ret;
+}
+
+static void remove_cam(struct platform_device *pdev)
+{
+	struct v4l2_device *v = platform_get_drvdata(pdev);
+	struct cannon_node *n;
+
+	if (!video || !v)
+		return;
+	n = container_of(v, struct cannon_node, v4l);
+	mutex_lock(&camera_lock);
+	n->pdev = NULL;
+	mutex_unlock(&camera_lock);
+	video_unregister_device(&n->vdev);
+	v4l2_device_unregister(v);
+	v4l2_device_put(v);
+}

@@ -10,12 +10,14 @@
 #include <linux/scatterlist.h>
 
 #include "shot.h"
+static bool large;
+module_param(large, bool, 0400);
 static bool prepare;
 module_param(prepare, bool, 0400);
 
 static int check_pages(struct device *dev, struct iommu_domain *domain)
 {
-	const size_t len = prepare ? SHOT_ALLOC : SHOT_SIZE;
+	const size_t len = prepare ? (large ? SHOT_LARGE : SHOT_SIZE) + 2 * SHOT_PAD : SHOT_SIZE;
 	struct cam_shot *shot = dev_get_drvdata(dev);
 	struct sg_table sgt = {};
 	struct sg_page_iter it;
@@ -51,6 +53,7 @@ free_sg:
 free_buf:
 	if (!ret && prepare) {
 		memset(buf, 0xa5, len);
+		shot->capacity = len - 2 * SHOT_PAD;
 		shot->buf = buf;
 		shot->dma = dma;
 	} else {
@@ -127,7 +130,7 @@ static void map_remove(struct platform_device *pdev)
 	struct cam_shot *shot = platform_get_drvdata(pdev);
 
 	if (shot->buf) {
-		dma_free_coherent(&pdev->dev, SHOT_ALLOC, shot->buf, shot->dma);
+		dma_free_coherent(&pdev->dev, shot->capacity + 2 * SHOT_PAD, shot->buf, shot->dma);
 		pm_runtime_put_sync(&shot->supplier->dev);
 		platform_device_put(shot->supplier);
 	}
@@ -139,6 +142,7 @@ static const struct of_device_id map_match[] = {
 };
 
 static struct platform_driver map_driver = {
+	.probe = map_probe,
 	.remove = map_remove,
 	.driver = {
 		.suppress_bind_attrs = true,
@@ -146,6 +150,8 @@ static struct platform_driver map_driver = {
 		.of_match_table = map_match,
 	},
 };
-module_platform_driver_probe(map_driver, map_probe);
+#define SESSION_DRIVER map_driver
+#define SESSION_FN cannon_session_map
+#include "scoped.h"
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon CAMSV mapping check without starting hardware");

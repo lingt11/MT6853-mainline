@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Fixed-selector supplies. Never program voltage selectors or GPIO82. */
+/* The Samsung rails restore their previous selectors after disable. */
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -13,7 +13,8 @@ extern int cannon_pmic_write16(u16 reg, u16 val);
 
 struct cam_rail {
 	struct regmap *fan;
-	bool analog;
+	unsigned int ldo, saved;
+	bool changed;
 };
 
 static int check_selector(struct cam_rail *r)
@@ -21,7 +22,9 @@ static int check_selector(struct cam_rail *r)
 	unsigned int v;
 	int ret;
 
-	if (r->analog) {
+	if (r->ldo && r->ldo != 6)
+		return 0;
+	if (r->ldo) {
 		ret = regmap_read(r->fan, 9, &v);
 		if (ret)
 			return ret;
@@ -39,12 +42,12 @@ static int state(struct cam_rail *r)
 	unsigned int v;
 	int ret;
 
-	if (!r->analog) {
+	if (!r->ldo) {
 		ret = cannon_pmic_read16(0x1c56);
 		return ret < 0 ? ret : ret & 1;
 	}
 	ret = regmap_read(r->fan, 3, &v);
-	return ret ? ret : !!(v & BIT(5));
+	return ret ? ret : !!(v & BIT(r->ldo - 1));
 }
 
 static int enabled(struct regulator_dev *rd)
@@ -56,8 +59,8 @@ static int set_rail(struct cam_rail *r, bool on)
 {
 	int v, ret, i;
 
-	if (r->analog) {
-		ret = regmap_update_bits(r->fan, 3, BIT(5), on ? BIT(5) : 0);
+	if (r->ldo) {
+		ret = regmap_update_bits(r->fan, 3, BIT(r->ldo - 1), on ? BIT(r->ldo - 1) : 0);
 	} else {
 		v = cannon_pmic_read16(0x1c52);
 		if (v < 0)
@@ -79,6 +82,25 @@ static int set_rail(struct cam_rail *r, bool on)
 	return -ETIMEDOUT;
 }
 
+static int restore_selector(struct cam_rail *r)
+{
+	unsigned int readback;
+	int ret;
+
+	if (!r->changed)
+		return 0;
+	if (state(r))
+		return -EBUSY;
+	ret = regmap_write(r->fan, r->ldo + 3, r->saved);
+	if (ret)
+		return ret;
+	ret = regmap_read(r->fan, r->ldo + 3, &readback);
+	if (ret || readback != r->saved)
+		return ret ?: -EIO;
+	r->changed = false;
+	return 0;
+}
+
 static int cam_enable(struct regulator_dev *rd)
 {
 	struct cam_rail *r = rdev_get_drvdata(rd);
@@ -89,15 +111,36 @@ static int cam_enable(struct regulator_dev *rd)
 	ret = state(r);
 	if (ret)
 		return ret < 0 ? ret : -EBUSY;
+	if (r->ldo && r->ldo != 6) {
+		unsigned int val, target = r->ldo <= 2 ? 137 : 179;
+
+		if (r->changed)
+			return -EBUSY;
+		ret = regmap_read(r->fan, r->ldo + 3, &r->saved);
+		if (ret)
+			return ret;
+		if (r->saved != target) {
+			r->changed = true;
+			ret = regmap_write(r->fan, r->ldo + 3, target);
+			if (!ret)
+				ret = regmap_read(r->fan, r->ldo + 3, &val);
+			if (ret || val != target) {
+				restore_selector(r);
+				return ret ?: -EIO;
+			}
+		}
+	}
 	ret = set_rail(r, true);
-	if (ret && set_rail(r, false))
+	if (ret && (set_rail(r, false) || restore_selector(r)))
 		dev_err(&rd->dev, "camera rail shutdown unconfirmed\n");
 	return ret;
 }
 
 static int cam_disable(struct regulator_dev *rd)
 {
-	return set_rail(rdev_get_drvdata(rd), false);
+	struct cam_rail *r = rdev_get_drvdata(rd);
+
+	return set_rail(r, false) ?: restore_selector(r);
 }
 
 static const struct regulator_ops cam_ops = {
@@ -109,12 +152,22 @@ static const struct regulator_ops cam_ops = {
 static const struct regulator_desc desc[] = {
 	{ .name = "cam-vcamio", .id = 0, .ops = &cam_ops, .owner = THIS_MODULE,
 	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 1800000 },
-	{ .name = "cam-l6", .id = 1, .ops = &cam_ops, .owner = THIS_MODULE,
+	{ .name = "cam-l6", .id = 6, .ops = &cam_ops, .owner = THIS_MODULE,
+	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
+	{ .name = "cam-l1", .id = 1, .ops = &cam_ops, .owner = THIS_MODULE,
+	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 1104000 },
+	{ .name = "cam-l2", .id = 2, .ops = &cam_ops, .owner = THIS_MODULE,
+	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 1104000 },
+	{ .name = "cam-l3", .id = 3, .ops = &cam_ops, .owner = THIS_MODULE,
+	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
+	{ .name = "cam-l5", .id = 5, .ops = &cam_ops, .owner = THIS_MODULE,
+	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
+	{ .name = "cam-l7", .id = 7, .ops = &cam_ops, .owner = THIS_MODULE,
 	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
 };
 
 static const struct regmap_config fan_cfg = {
-	.reg_bits = 8, .val_bits = 8, .max_register = 9,
+	.reg_bits = 8, .val_bits = 8, .max_register = 10,
 };
 
 static int cam_power_probe(struct i2c_client *client)
@@ -141,7 +194,11 @@ static int cam_power_probe(struct i2c_client *client)
 	if (!rails)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(desc); i++) {
-		rails[i].analog = i == 1;
+		cfg.of_node = of_get_child_by_name(dev->of_node, desc[i].name);
+		if (!cfg.of_node)
+			continue;
+		of_node_put(cfg.of_node);
+		rails[i].ldo = desc[i].id;
 		rails[i].fan = map;
 		ret = check_selector(&rails[i]);
 		if (ret)
@@ -153,7 +210,7 @@ static int cam_power_probe(struct i2c_client *client)
 	for (i = 0; i < ARRAY_SIZE(desc); i++) {
 		cfg.of_node = of_get_child_by_name(dev->of_node, desc[i].name);
 		if (!cfg.of_node)
-			return -EINVAL;
+			continue;
 		cfg.driver_data = &rails[i];
 		rd = devm_regulator_register(dev, &desc[i], &cfg);
 		of_node_put(cfg.of_node);

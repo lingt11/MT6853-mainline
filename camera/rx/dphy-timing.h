@@ -6,7 +6,7 @@
  * Stock DPHY init uses all four timing slots even for a half-port.
  * At 720 Mbit/s the low-rate bit (below 800 Mbit/s) is set.
  */
-static int check_route(struct device *dev, void __iomem *base, void __iomem *rx)
+static inline int check_route(struct device *dev, void __iomem *base, void __iomem *rx)
 {
 	/* Only program selectors while the PHY and receiver are idle.
 	 * Do not latch DPHY + 4 bit 31 or power the analog front end.
@@ -56,7 +56,7 @@ static int check_route(struct device *dev, void __iomem *base, void __iomem *rx)
 	return restored ? ret : -EIO;
 }
 
-static int check_timing(struct device *dev, void __iomem *rx, bool route,
+static int check_port_timing(unsigned int port, struct device *dev, void __iomem *rx, bool route,
 			int (*run)(struct device *, void __iomem *, void __iomem *, void *),
 			void *ctx)
 {
@@ -76,9 +76,9 @@ static int check_timing(struct device *dev, void __iomem *rx, bool route,
 	int i, j, ret = 0;
 	bool restored = true;
 
-	if (!devm_request_mem_region(dev, 0x11c82000, SZ_4K, "cam2-dphy"))
+	if (!devm_request_mem_region(dev, 0x11c82000 + port * SZ_16K, SZ_4K, "cam2-dphy"))
 		return -EBUSY;
-	base = devm_ioremap(dev, 0x11c82000, SZ_4K);
+	base = devm_ioremap(dev, 0x11c82000 + port * SZ_16K, SZ_4K);
 	if (!base)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(reg); i++) {
@@ -91,9 +91,11 @@ static int check_timing(struct device *dev, void __iomem *rx, bool route,
 	for (j = 0; j < ARRAY_SIZE(steps); j++) {
 		for (i = steps[j].first; i < steps[j].end; i++) {
 			v = readl(base + reg[i]);
-			v = (v & ~steps[j].mask) | steps[j].value;
+			u32 val = port && steps[j].mask == BIT(29) ? 0 : steps[j].value;
+
+			v = (v & ~steps[j].mask) | val;
 			writel(v, base + reg[i]);
-			if ((readl(base + reg[i]) & steps[j].mask) != steps[j].value) {
+			if ((readl(base + reg[i]) & steps[j].mask) != val) {
 				ret = -EIO;
 				goto restore;
 			}
@@ -117,4 +119,5 @@ restore:
 	dev_info(dev, "DPHY restored=%d\n", restored);
 	return restored ? ret : -EIO;
 }
+#define check_timing(...) check_port_timing(0, __VA_ARGS__)
 #endif

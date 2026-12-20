@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/pinctrl@10005000";
+		__overlay__ {
+			main_clk: main-run { pins { pinmux = <0x3401>; }; };
+			main_off: main-stop { pins { pinmux = <0x3400>; output-low; }; };
+			front_clk: front-run { pins { pinmux = <0x3201>; }; };
+			front_off: front-stop { pins { pinmux = <0x3200>; output-low; }; };
+		};
+	};
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+			main_bus: i2c@11d21000 {
+				compatible = "xiaomi,cannon-camera-i2c";
+				reg = <0 0x11d21000 0 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+			front_bus: i2c@11d22000 {
+				compatible = "xiaomi,cannon-camera-i2c";
+				reg = <0 0x11d22000 0 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+			i2c@11d03000 {
+				compatible = "xiaomi,cannon-camera-i2c";
+				reg = <0 0x11d03000 0 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				camera-power@35 {
+					compatible = "xiaomi,cannon-cam-power";
+					reg = <0x35>;
+					cam_io: cam-vcamio { regulator-name = "cam-vcamio"; };
+					l1: cam-l1 { regulator-name = "cam-l1"; };
+					l2: cam-l2 { regulator-name = "cam-l2"; };
+					l3: cam-l3 { regulator-name = "cam-l3"; };
+					l5: cam-l5 { regulator-name = "cam-l5"; };
+					l7: cam-l7 { regulator-name = "cam-l7"; };
+				};
+			};
+			main-identify {
+				compatible = "xiaomi,cannon-main-id";
+				pinctrl-names = "run", "stop";
+				pinctrl-0 = <&main_clk>;
+				pinctrl-1 = <&main_off>;
+				clocks = <0x10 18>;
+				clock-names = "xclk";
+				reset-gpios = <0x1e 54 1>;
+				core-gpios = <0x1e 82 0>;
+				dovdd-supply = <&cam_io>;
+				avdd-supply = <&l3>;
+				dvdd-supply = <&l2>;
+				i2c-bus = <&main_bus>;
+				afvdd-supply = <&l7>;
+			};
+			front-identify {
+				compatible = "xiaomi,cannon-front-id";
+				pinctrl-names = "run", "stop";
+				pinctrl-0 = <&front_clk>;
+				pinctrl-1 = <&front_off>;
+				clocks = <0x10 16>;
+				clock-names = "xclk";
+				reset-gpios = <0x1e 60 1>;
+				core-gpios = <0x1e 82 0>;
+				dovdd-supply = <&cam_io>;
+				avdd-supply = <&l5>;
+				dvdd-supply = <&l1>;
+				i2c-bus = <&front_bus>;
+			};
+		};
+	};
+};

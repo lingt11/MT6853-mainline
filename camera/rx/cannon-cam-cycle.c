@@ -90,11 +90,14 @@ static const struct of_device_id cycle_match[] = {
 };
 
 static struct platform_driver cycle_driver = {
+	.probe = cycle_probe,
 	.driver = {
 		.name = "cannon-cam-cycle",
 		.of_match_table = cycle_match,
 	},
 };
-module_platform_driver_probe(cycle_driver, cycle_probe);
+#define SESSION_DRIVER cycle_driver
+#define SESSION_FN cannon_session_power
+#include "scoped.h"
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon CAM domain and bridge readback during platform probe");
