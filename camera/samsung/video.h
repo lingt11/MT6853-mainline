@@ -14,7 +14,7 @@ struct cannon_node {
 	struct platform_device *pdev;
 	struct v4l2_pix_format pix;
 	struct v4l2_ctrl_handler ctrls;
-	struct v4l2_ctrl *exposure, *gain, *ae;
+	struct v4l2_ctrl *exposure, *gain, *ae, *af, *focus;
 	struct vb2_queue queue;
 	struct mutex queue_lock, read_lock;
 	struct list_head queued;
@@ -213,7 +213,7 @@ static int probe_cam(struct platform_device *pdev)
 		return ret;
 	}
 	if (scene) {
-		v4l2_ctrl_handler_init(&n->ctrls, 3);
+		v4l2_ctrl_handler_init(&n->ctrls, 5);
 		if (hd_frames)
 			n->ae = v4l2_ctrl_new_std_menu(&n->ctrls, NULL, V4L2_CID_EXPOSURE_AUTO,
 				V4L2_EXPOSURE_MANUAL, 0, auto_exposure ?
@@ -222,6 +222,10 @@ static int probe_cam(struct platform_device *pdev)
 					       4, hd_frames ? (main ? 6513 : 3264) : main ? 3190 : 3256, 1, hd_frames ? (main ? 5877 : 2940) : 1600);
 		n->gain = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_ANALOGUE_GAIN,
 					   32, 512, 1, hd_frames ? 256 : 96);
+		if (main && hd_frames) {
+			n->af = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_FOCUS_AUTO, 0, 1, 1, 1);
+			n->focus = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_FOCUS_ABSOLUTE, 320, 800, 1, 448);
+		}
 		if (n->ctrls.error) {
 			ret = n->ctrls.error;
 			v4l2_device_unregister(&n->v4l);

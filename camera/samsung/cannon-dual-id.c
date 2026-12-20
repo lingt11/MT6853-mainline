@@ -64,6 +64,7 @@ module_param(auto_exposure, bool, 0400);
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame);
 static int publish_hd(u32 frame, u64 stamp);
 static int queue_hd(const u8 *, u32, u32, u32);
+#include "focus.h"
 #include "pattern.h"
 
 static unsigned int target;
@@ -154,8 +155,12 @@ static int acquire_cam(struct platform_device *pdev)
 	usleep_range(2000, 2500);
 	id = get_id(ad, addr, 0);
 	ret = id < 0 ? id : id == (main ? 0xf8d1 : 0x30c6) ? 0 : -ENODEV;
+	if (!ret && main && scene && hd_frames)
+		ret = lens_start(ad);
 	if (!ret && (bars || video))
 		ret = samsung_bars(dev, ad, addr);
+	if (lens.active && lens_stop(ad) && !ret)
+		ret = -EIO;
 	clk_disable_unprepare(clk);
 hold:
 	cleanup |= pinctrl_select_state(pins, stop);

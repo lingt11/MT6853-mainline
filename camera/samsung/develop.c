@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* 1280x720 S5K3L6 packed Bayer to RGB. One instance per recorder. */
+/* 1280x720 S5K3L6 / GM1ST packed Bayer to RGB. One instance per recorder. */
 typedef unsigned char u8;
 typedef unsigned short u16;
 #define W 1280
@@ -43,6 +43,10 @@ void develop(const u8 *raw,u8 *rgb,int mode)
 	for(int c=0;c<3;c++)
 		for(int v=0;v<1024;v++) {
 			double t=(v-base)*gains[c]*scale/9600000.0;
+			if(mode==2 && t>0.55) {
+				double d=t-0.55;
+				t=0.55+0.45*d/(0.45+d);
+			}
 			table[c][v]=bars?v>>2:t<=0?0:t>=1?255:(int)(255*pow(t,0.48)+0.5);
 		}
 	initialized=1;

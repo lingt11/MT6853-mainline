@@ -9,6 +9,7 @@ static struct cannon_node *source;
 static struct hd_buffer *pending;
 static u8 *scratch;
 static bool cancelled;
+#include "autofocus.h"
 
 static struct hd_buffer *next_buffer(struct cannon_node *n)
 {
@@ -60,7 +61,7 @@ static int publish_hd(u32 frame, u64 stamp)
 	return 0;
 }
 
-/* Sample green sites after the DMA copy. At 4896 clocks per line,
+/* Sample green sites after the DMA copy. For both line times,
  * prefer multiples of 10 ms under 50 Hz lighting, up to 30 ms.
  */
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
@@ -68,8 +69,14 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 	const u8 *p = scratch;
 	const u32 step = hd_main ? 1959 : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
+	u16 histogram[64] = {};
 	int ret = 0;
 
+	if (hd_main) {
+		ret = lens_meter(ad, frame);
+		if (ret)
+			return ret;
+	}
 	if (v4l2_ctrl_g_ctrl(source->ae) == V4L2_EXPOSURE_MANUAL) {
 		lines = v4l2_ctrl_g_ctrl(source->exposure);
 		gain = v4l2_ctrl_g_ctrl(source->gain);
@@ -82,15 +89,32 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 			const u8 *q = p + y * 1600 + x;
 			u32 v = q[0] | ((q[1] & 3) << 8);
 
+			histogram[v >> 4]++;
 			sum += v;
 			clipped += v > 985;
 		}
 	mean = sum / 4800;
-	if (mean >= 235 && mean <= 330 && clipped < 96)
-		return 0;
-	goal = line_count * gain_code * 210 / max(8, (int)mean - 64);
-	if (clipped >= 96)
-		goal = min(goal, line_count * gain_code * 3 / 4);
+	if (hd_main) {
+		/* Protect the brightest 2% without chasing isolated hot pixels. */
+		u32 total = 0, old = line_count * gain_code;
+		int bin = 63;
+
+		while (bin && (total += histogram[bin]) < 96)
+			bin--;
+		goal = min(old * 210 / max(8, (int)mean - 64),
+			   old * 700 / max(8, bin * 16 + 8 - 64));
+		if (clipped >= 96)
+			goal = min(goal, old * 2 / 3);
+		if (abs((int)goal - (int)old) < old / 10)
+			return 0;
+		goal = min(goal, old * 2);
+	} else {
+		if (mean >= 235 && mean <= 330 && clipped < 96)
+			return 0;
+		goal = line_count * gain_code * 210 / max(8, (int)mean - 64);
+		if (clipped >= 96)
+			goal = min(goal, line_count * gain_code * 3 / 4);
+	}
 	goal = clamp(goal, 4U * 32, (3U * step) * 512);
 	lines = min(goal / 32, (3U * step));
 	if (lines >= step)
