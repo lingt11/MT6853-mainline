@@ -92,3 +92,9 @@ camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP
 两轮真机联测均观察到 SENINF1 +0xadc 包计数从零开始变化，停流时为 0x04c904c9。第二轮五次采样相邻值均有变化，+0xac8 在原厂 debug 排除 0x324 位后未观察到其余置位。模拟前端使用缺少 atag,devinfo 时的默认值，未验证温度和长时间运行下的可靠性。已确认停流、时序恢复和关电。此测试不启用 CAMSV 或 DMA，不能验证像素、色彩或帧完整性。
 
 在彩条联测参数上增加 mux_size=1 可验证 SENINF MUX0，再加 cam_mux=1 可验证 CAM_MUX3。CAMSV 三个门控均关闭时，CAM_MUX 使能寄存器复位值为 0xffff。测试仅临时切换第 3 路并恢复。两级实际尺寸寄存器分别在 SENINF1 +0xd30、+0x538，启流前为零，停流后均为 0x04c80660（1632 × 1224），错误尺寸及对应状态位均为零。此结果不确定下游 CAMSV 实例编号，也未验证像素写入。
+
+### LARB13 映射检查
+
+在 cam-pm.patch 基础上应用 cam-smi.patch。MT6853 的 SMI 表按 MTK_LARB_NR_MAX 分配，补齐原厂 smi_larb13_init_pair 的 12 项。按顺序追加 cam-pm.dtsi、rx/pm-test.dtsi、camsv.dtsi、cam-smi.dtsi、rx/map-test.dtsi。最后一项仅用于诊断，单独启用 CAMSV3 地址的测试节点，不能绑定采集驱动。其余 CAMSV 保持关闭。
+
+手动加载 cannon-map-test 核对 LARB13 端口 6 的地址转换使能、bank 和 OSTD，分配 2048 × 1224 字节的临时缓冲区，逐页比对 IOMMU 页表与分配器返回的物理页，然后释放。不会设置采集地址或触发 DMA。此检查不覆盖实际总线传输、子公共模块配置、硬件故障归属或停机排空，不能据此单独放行 DMA。

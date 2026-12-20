@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Expose port 6 to the diagnostic module only. No capture driver match. */
+&camsv3 {
+	compatible = "xiaomi,cannon-camsv-map-test";
+	mediatek,larb = <&cam_larb13>;
+	status = "okay";
+};
