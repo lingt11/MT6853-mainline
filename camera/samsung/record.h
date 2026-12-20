@@ -5,6 +5,8 @@ struct hd_buffer {
 	struct list_head link;
 };
 
+#include "yuyv.h"
+static DEFINE_MUTEX(stream_lock);
 static struct cannon_node *source;
 static struct hd_buffer *pending;
 static u8 *scratch;
@@ -41,14 +43,17 @@ static int publish_hd(u32 frame, u64 stamp)
 	u8 *dst;
 
 	if (!b)
-		return -ENOBUFS;
+		return standard ? 0 : -ENOBUFS;
 	pending = b;
 	vb = &b->vb.vb2_buf;
 	dst = vb2_plane_vaddr(vb, 0);
 	if (!dst)
 		return -EFAULT;
-	cannon_pack10(dst, scratch, HD_BYTES / 5);
-	vb2_set_plane_payload(vb, 0, HD_BYTES);
+	if (standard)
+		make_yuyv(dst, scratch, source->rear || !scene);
+	else
+		cannon_pack10(dst, scratch, HD_BYTES / 5);
+	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
 	vb->timestamp = stamp;
 	b->vb.sequence = frame - 1;
 	b->vb.field = V4L2_FIELD_NONE;
@@ -67,12 +72,12 @@ static int publish_hd(u32 frame, u64 stamp)
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
 	const u8 *p = scratch;
-	const u32 step = hd_main ? 1959 : 980;
+	const u32 step = source->rear ? 1959 : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
 	u16 histogram[64] = {};
 	int ret = 0;
 
-	if (hd_main) {
+	if (source->rear) {
 		ret = lens_meter(ad, frame);
 		if (ret)
 			return ret;
@@ -94,7 +99,7 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 			clipped += v > 985;
 		}
 	mean = sum / 4800;
-	if (hd_main) {
+	if (source->rear) {
 		/* Protect the brightest 2% without chasing isolated hot pixels. */
 		u32 total = 0, old = line_count * gain_code;
 		int bin = 63;
@@ -161,10 +166,12 @@ static DECLARE_WORK(record_work, hd_worker);
 static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
 		    unsigned int sizes[], struct device *alloc_devs[])
 {
+	struct cannon_node *n = vb2_get_drv_priv(q);
+
 	if (*np)
-		return *np == 1 && sizes[0] >= HD_BYTES ? 0 : -EINVAL;
+		return *np == 1 && sizes[0] >= n->pix.sizeimage ? 0 : -EINVAL;
 	*np = 1;
-	sizes[0] = HD_BYTES;
+	sizes[0] = n->pix.sizeimage;
 	return 0;
 }
 
@@ -191,12 +198,22 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 {
 	struct cannon_node *n = vb2_get_drv_priv(q);
 
+	mutex_lock(&stream_lock);
+	if (source) {
+		mutex_unlock(&stream_lock);
+		hd_return(n, VB2_BUF_STATE_QUEUED);
+		return -EBUSY;
+	}
 	scratch = vzalloc(HD_BYTES);
 	if (!scratch) {
+		mutex_unlock(&stream_lock);
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -ENOMEM;
 	}
 	source = n;
+	if (standard)
+		init_curve();
+	mutex_unlock(&stream_lock);
 	n->reads = 0;
 	cancelled = false;
 	queue_work(system_highpri_wq, &record_work);
@@ -207,12 +224,19 @@ static void hd_stop(struct vb2_queue *q)
 {
 	struct cannon_node *n = vb2_get_drv_priv(q);
 
+	mutex_lock(&stream_lock);
+	if (source != n) {
+		mutex_unlock(&stream_lock);
+		hd_return(n, VB2_BUF_STATE_ERROR);
+		return;
+	}
 	WRITE_ONCE(cancelled, true);
 	flush_work(&record_work);
 	hd_return(n, VB2_BUF_STATE_ERROR);
 	vfree(scratch);
 	scratch = NULL;
 	source = NULL;
+	mutex_unlock(&stream_lock);
 }
 
 static const struct vb2_ops hd_ops = {
@@ -229,15 +253,15 @@ static ssize_t read_hd(struct file *file, char __user *data, size_t len, loff_t 
 
 	if (!len)
 		return 0;
-	if (len < HD_BYTES)
+	if (len < n->pix.sizeimage)
 		return -EMSGSIZE;
 	if (mutex_lock_interruptible(&n->read_lock))
 		return -ERESTARTSYS;
 	if (n->queue.owner == file->private_data && n->reads == hd_frames)
 		ret = 0;
 	else
-		ret = vb2_fop_read(file, data, HD_BYTES, pos);
-	if (ret == HD_BYTES)
+		ret = vb2_fop_read(file, data, n->pix.sizeimage, pos);
+	if (ret == n->pix.sizeimage)
 		n->reads++;
 	mutex_unlock(&n->read_lock);
 	return ret;

@@ -1,5 +1,18 @@
 # Cannon 主摄和前摄
 
+## 标准双摄模式
+
+启动镜像通过 ramdisk/init 中的可选入口加载 /camera/boot-camera.sh。它只执行一次，加载内核模块与设备树覆盖层，无需 systemd 相机服务。将配套的 camera/samsung/boot-camera.sh 和 kit 中的 11 个 .ko 放入 initramfs 的 /camera，保留原有 regmap-i2c 和电池模块。仅适配已核对的 Cannon 设备树与模组。
+
+前后摄各注册一个 V4L2 节点。按 /sys/class/video4linux/video*/name 区分 GM1ST 主摄与 3L6 前摄，编号取决于注册顺序。两者提供 YUYV 1280×720、30 fps、BT.601 有限范围，每帧 1843200 字节。驱动对 Bayer 单元做简单插值和固定色彩增益，细节和色彩与完整 ISP 有差距。无需专用录像脚本。
+
+打开节点查询格式不启动传感器。STREAMON 或首次读取时上电，STREAMOFF 或关闭采集句柄时断电。双摄共用一条采集链，同时取流返回 EBUSY，切换前需先停流。应用来不及归还缓冲区时跳过该帧。标准模式按应用停流，旧的定帧数 RAW10 模式仍可单独加载。
+
+未加载相机模块的开发系统可以用 `sh camera.sh standard-bars` 验证内置彩条，或用 `sh camera.sh standard` 注册实景节点。仅用 `sh camera.sh stop` 卸载由该工具加载的模块。已在启动镜像中启用时不要重复加载。
+
+## 独立 RAW10 模式
+
+
 提供阻塞式 V4L2 read 单帧采集和双摄分时 720p 连续采集。两个节点共享 CAMSV3 和 LARB13，串行工作，单帧模式每次读取重新上电，录像模式每次会话只上电一次。模块加载默认只识别。video=1 默认只输出传感器内置彩条，实景需要在加载时显式设置 scene=1。不要同时加载超广角诊断模块。录像模式支持自动曝光。未实现自动对焦或闪光同步。
 
 | 模组 | 总线与七位地址 | CSI 端口 | 分辨率 | DMA 行距 | V4L2 每行字节 |

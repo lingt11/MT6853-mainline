@@ -140,7 +140,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	typeof(&cannon_mt6853_camsv_quiesce) drain;
 	int ret = -ENODEV, irq, stop, idle;
 	u32 addr, frames, en;
-	bool keep = false;
+	bool keep = false, stopped = false;
 	u32 expected = (m->height << 16) | m->width;
 	u32 bytes = m->width * 5 / 4;
 	u32 stride = m->stride_flags | m->pitch;
@@ -256,6 +256,11 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 			ret = m->deliver(pixels, m->pitch, bytes, m->height);
 			if (READ_ONCE(q.sof) != i)
 				ret = -EOVERFLOW;
+			if (ret == -ECANCELED) {
+				stopped = true;
+				ret = 0;
+				break;
+			}
 			if (!ret)
 				ret = m->publish(i, stamp);
 			if (!ret && m->meter && i + 2 < m->count)
@@ -282,7 +287,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		dev_info(dev, "HD sof=%u done=%u span_us=%llu gap_us=%llu err=%d\n",
 			 q.sof, q.finished, (q.last_ns - q.first_ns) / 1000, q.max_gap / 1000, ret);
 	if (stop || read_byte(ad, m->addr, 0x0100) ||
-	    (!ret && frames != ((m->count ?: 1) & 255)))
+	    (!ret && !stopped && frames != ((m->count ?: 1) & 255)))
 		ret = -EIO;
 finish:
 	free_irq(irq, &q);

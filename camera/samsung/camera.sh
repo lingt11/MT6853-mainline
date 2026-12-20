@@ -21,11 +21,14 @@ unload() {
     done
     rmdir "$state"
 }
+standard=0
 case "${1:-}" in
     stop) unload; exit ;;
     bars) scene=0 ;;
+    standard) scene=1; standard=1 ;;
+    standard-bars) scene=0; standard=1 ;;
     live) scene=1 ;;
-    *) echo "usage: $0 bars|live|stop [frames] [front|main]" >&2; exit 2 ;;
+    *) echo "usage: $0 standard|standard-bars|bars|live|stop [frames] [front|main]" >&2; exit 2 ;;
 esac
 frames=${2:-0}
 case "${3:-front}" in
@@ -35,6 +38,7 @@ case "${3:-front}" in
 esac
 case "$frames" in *[!0-9]*) exit 2;; esac
 [ "$frames" -le 18000 ] || exit 2
+if [ "$standard" = 1 ]; then frames=0; rear=0; fi
 for name in $modules cannon_cam_probe cannon_cam_overlay; do
     [ ! -d "/sys/module/$name" ] || { echo "$name already loaded" >&2; exit 1; }
 done
@@ -59,7 +63,7 @@ test -L /sys/bus/i2c/devices/*-0035/driver
 insmod cannon-cam-cycle.ko scoped=1
 insmod mt6853-camsv-reset.ko
 insmod cannon-map-test.ko scoped=1 large=1 prepare=1
-insmod cannon-dual-id.ko video=1 scene="$scene" hd_frames="$frames" hd_main="$rear"
-[ "$frames" -gt 0 ] && [ "$rear" = 0 ] || grep -H "^Cannon GM1ST " /sys/class/video4linux/video*/name
+insmod cannon-dual-id.ko video=1 scene="$scene" hd_frames="$frames" hd_main="$rear" standard="$standard"
+[ "$standard" = 0 ] && [ "$frames" -gt 0 ] && [ "$rear" = 0 ] || grep -H "^Cannon GM1ST " /sys/class/video4linux/video*/name
 [ "$rear" = 1 ] || grep -H "^Cannon 3L6 " /sys/class/video4linux/video*/name
 trap - EXIT

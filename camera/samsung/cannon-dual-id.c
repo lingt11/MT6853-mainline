@@ -40,6 +40,9 @@ module_param(video, bool, 0400);
 module_param(scene, bool, 0400);
 MODULE_PARM_DESC(video, "Enable on-demand V4L2 read nodes");
 MODULE_PARM_DESC(scene, "Permit live sensor input for V4L2 reads instead of bars");
+static bool standard;
+module_param(standard, bool, 0400);
+MODULE_PARM_DESC(standard, "Register both 720p YUYV nodes with exclusive streaming");
 static bool hd_main;
 module_param(hd_main, bool, 0400);
 MODULE_PARM_DESC(hd_main, "Use the GM1ST rear camera for 720p recording");
@@ -199,6 +202,21 @@ static struct platform_driver cam = {
 	.probe = probe_cam,
 	.remove = remove_cam,
 };
-module_platform_driver(cam);
+static int __init cannon_camera_init(void)
+{
+	if (standard) {
+		if (hd_frames || hd_main || !video)
+			return -EINVAL;
+		hd_frames = INT_MAX;
+	}
+	return platform_driver_register(&cam);
+}
+module_init(cannon_camera_init);
+
+static void __exit cannon_camera_exit(void)
+{
+	platform_driver_unregister(&cam);
+}
+module_exit(cannon_camera_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Cannon Samsung sensor identification and internal bars");
+MODULE_DESCRIPTION("Cannon Samsung dual V4L2 capture");

@@ -20,6 +20,7 @@ struct cannon_node {
 	struct list_head queued;
 	spinlock_t qlock;
 	struct v4l2_ioctl_ops ioctl;
+	bool rear;
 	u32 reads;
 };
 static DEFINE_MUTEX(camera_lock);
@@ -30,7 +31,7 @@ static int cannon_query(struct file *file, void *priv, struct v4l2_capability *c
 
 	strscpy(cap->driver, "cannon-samsung", sizeof(cap->driver));
 	strscpy(cap->card, n->vdev.name, sizeof(cap->card));
-	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", n->v4l.name);
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", n->rear ? "cannon-rear" : "cannon-front");
 	return 0;
 }
 
@@ -189,7 +190,7 @@ static int probe_cam(struct platform_device *pdev)
 
 	if (!of_machine_is_compatible("xiaomi,cannon") || (scene && !video))
 		return -EINVAL;
-	if (hd_frames && (!video || main != hd_main || hd_frames > 18000))
+	if (!standard && hd_frames && (!video || main != hd_main || hd_frames > 18000))
 		return -ENODEV;
 	if (!video)
 		return acquire_cam(pdev);
@@ -199,6 +200,7 @@ static int probe_cam(struct platform_device *pdev)
 	if (!n)
 		return -ENOMEM;
 	n->pdev = pdev;
+	n->rear = main;
 	n->pix.width = hd_frames ? 1280 : main ? 4000 : 4208;
 	n->pix.height = hd_frames ? 720 : main ? 3000 : 3120;
 	n->pix.bytesperline = n->pix.width * 5 / 4;
@@ -206,6 +208,15 @@ static int probe_cam(struct platform_device *pdev)
 	n->pix.pixelformat = scene && !main ? V4L2_PIX_FMT_SGBRG10P : V4L2_PIX_FMT_SGRBG10P;
 	n->pix.colorspace = V4L2_COLORSPACE_RAW;
 	n->pix.field = V4L2_FIELD_NONE;
+	if (standard) {
+		n->pix.pixelformat = V4L2_PIX_FMT_YUYV;
+		n->pix.bytesperline = 2560;
+		n->pix.sizeimage = 2560 * 720;
+		n->pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
+		n->pix.ycbcr_enc = V4L2_YCBCR_ENC_601;
+		n->pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
+		n->pix.xfer_func = V4L2_XFER_FUNC_709;
+	}
 	n->v4l.release = release_node;
 	ret = v4l2_device_register(&pdev->dev, &n->v4l);
 	if (ret) {

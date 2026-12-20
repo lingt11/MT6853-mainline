@@ -194,6 +194,7 @@ if [ -r /home/archroot/etc/os-release ] && grep -Eq '^ID=(arch|archarm)' /home/a
  say 'booting Arch rootfs from /home/archroot'
  prepare_arch_root
  cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
+ if [ -r /camera/boot-camera.sh ]; then . /camera/boot-camera.sh; fi
  for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
  exec switch_root /arch /usr/local/sbin/cannon-boot
 fi
