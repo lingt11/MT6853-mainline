@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/ {
+	cam-pm-test {
+		compatible = "xiaomi,cannon-cam-pm-test";
+		power-domains = <&disp_pm 1>;
+	};
+};

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 / {
 	cam_bridges: clock-controller@1a000000 {
+		phandle = <0x500>;
 		compatible = "mediatek,mt6853-cam-bridges";
 		reg = <0 0x1a000000 0 0x1000>;
 		#clock-cells = <1>;

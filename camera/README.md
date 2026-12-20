@@ -78,3 +78,5 @@ CAMSV 停机遵循原厂 ISP_StopSVHW，先关取景、等 TG 空闲、执行局
 在已应用 kernel/cannon.patch 的源码上用 patch -p1 应用 camera/cam-pm.patch，构建设备树时把 camera/cam-pm.dtsi 追加到 kernel/cannon-linux.dts。两者配套使用。CAM 是 DISP 子域，使用 <&disp_pm 1>，保持默认关闭。仅电源管理驱动使用四个桥时钟。按原厂 clk-mt6853-pg.c 的顺序分两阶段隔离，解除时交换阶段并保留各阶段内部顺序。共用的 MM 保护位要求父域保持上电。
 
 camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP 两路状态均为 1，CAM 均为 0，CAM_PWR_CON 为 0x1112。按 EN_2、MM、EN_1、VDNR 顺序取 CAM 掩码后，请求为 0/0/0/0，应答为 1/5/0/0。不能从应答单独判断总线可访问。新域和桥时钟只经过编译检查，尚未部署。需先验证运行时电源管理的开关和门控，再接入 SENINF，不能直接访问断电的相机寄存器。
+
+仅在测试设备树末尾追加 rx/pm-test.dtsi。cannon-cam-cycle 不自动加载。手动加载使平台总线请求 CAM 子域并核对两路电源状态、SRAM、隔离、复位及四个桥门控。卸载后等待域关闭，再用 cannon-rx 和 pm_genpd_summary 复核。此检查不配置传感器或数据通路。
