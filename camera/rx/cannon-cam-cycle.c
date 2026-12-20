@@ -39,7 +39,7 @@ static int check_seninf(struct device *dev, void __iomem *cam)
 		if (irq == U32_MAX)
 			ret = -EIO;
 		else if (timing)
-			ret = check_timing(dev, rx, route);
+			ret = check_timing(dev, rx, route, NULL, NULL);
 	}
 	writel(BIT(8), cam + 4);
 	if (!(readl(cam) & BIT(8)))

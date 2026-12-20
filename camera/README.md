@@ -84,3 +84,9 @@ camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP
 实机已完成两轮 CAM 上下电。控制字从 0x1112 变为 0x0d，关电后恢复。第二轮加载 cannon-cam-cycle 时传入 check_rx=1，仅在三个顶层时钟已开且局部门控关闭时短暂打开 SENINF。门控由 0x3fffa 变为 0x3fefa，SENINF1 + 0xac8 空闲读数为 0。退出前恢复局部门控。该读数不能证明 PHY 锁定或收帧成功。
 
 接收端空闲检查使用 check_rx=1 timing=1 route=1。原厂 OV8856 预览为 144 Mpixel/s、RAW10、两条数据线，每线 720 Mbit/s。根据 hal_csirx_dphy_init 的非 CPHY 分支，使用默认 settle 0x1f、hs_trail 0x16，低于 800 Mbit/s 时置位 bit 29。端口 4 走 hal_csirx_dphy_setting 的半端口分支。实机读回数据时序 0x301f1602、选择字段 0x532041、CSI2 低四位 3、TOP 低两位 1。退出时逐字段回读确认恢复，再关闭 CAM 域。这只验证寄存器可配置，未置位 DPHY +4 bit 31，未上电 PHY A，未验证实际通道上的包或图像。
+
+### CAM2 彩条联测
+
+在上述电源测试树上加载总线、电源和控制覆盖层，先用默认参数加载 cannon-cam-cycle 保持 CAM 域，再加载 cannon-cam-probe 并明确设置 bars=1 link_test=1。仅此组合在校验 OV8856 待机、模式和内置彩条后打开接收端。不得与其他相机驱动并用。测试完先卸载探测模块，再卸载电源域检查模块。检查内核日志中的结果和清理状态，模块加载成功本身不能证明探测成功。
+
+两轮真机联测均观察到 SENINF1 +0xadc 包计数从零开始变化，停流时为 0x04c904c9。第二轮五次采样相邻值均有变化，+0xac8 在原厂 debug 排除 0x324 位后未观察到其余置位。模拟前端使用缺少 atag,devinfo 时的默认值，未验证温度和长时间运行下的可靠性。已确认停流、时序恢复和关电。此测试不启用 CAMSV 或 DMA，不能验证像素、色彩或帧完整性。

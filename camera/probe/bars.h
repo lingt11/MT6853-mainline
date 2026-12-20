@@ -19,13 +19,59 @@ static int write_byte(void *ctx, unsigned short reg, unsigned char value)
 	return 0;
 }
 
+static int stream_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *rx)
+{
+	int ret, stop, final, mode, test;
+	u32 prev = 0, changes = 0, unexpected = 0;
+
+	ret = write_byte(ad, 0x0100, 1);
+	if (!ret) {
+		mode = read_byte(ad, 0x36, 0x0100);
+		test = read_byte(ad, 0x36, 0x5e00);
+		dev_info(dev, "CAM2 bars mode=%d test=%d\n", mode, test);
+		if (mode != 1 || test != 0x80)
+			ret = -EIO;
+		else if (rx) {
+			for (int i = 0; i < 5; i++) {
+				u32 packets, irq;
+
+				msleep(24);
+				packets = readl(rx + 0xadc);
+				irq = readl(rx + 0xac8);
+				/* SeninfDrvImp::debug excludes bits in 0x324. */
+				unexpected |= irq & ~0x324U;
+				if (packets == U32_MAX)
+					ret = -EIO;
+				if (i && packets != prev)
+					changes++;
+				prev = packets;
+				dev_info(dev, "CAM2 t%d packets=%08x irq=%08x\n",
+					 i, packets, irq);
+			}
+			dev_info(dev, "CAM2 changes=%u unexpected=%08x\n",
+				 changes, unexpected);
+			if (!ret && (unexpected || !changes))
+				ret = unexpected ? -EIO : -ENODATA;
+		} else {
+			msleep(120);
+		}
+	}
+	stop = write_byte(ad, 0x0100, 0);
+	msleep(40);
+	final = read_byte(ad, 0x36, 0x0100);
+	dev_info(dev, "CAM2 bars stop=%d standby=%d\n", stop, final);
+	return ret ?: stop ?: (final ? -EIO : 0);
+}
+
+#include "link.h"
+
 static int test_bars(struct device *dev, struct i2c_adapter *ad, int id,
 		     unsigned long rate)
 {
 	static const struct cannon_ov8856_reg pattern[] = {
 		{ 0x5000, 0x57 }, { 0x5001, 0x02 }, { 0x5e00, 0x80 },
 	};
-	int ret, stop, final, mode, test, width, height, hts, vts;
+	int ret, width, height, hts, vts;
 	unsigned int i;
 
 	if (id != CANNON_OV8856_CHIP_ID || read_byte(ad, 0x36, 0x0100) != 0)
@@ -51,19 +97,5 @@ static int test_bars(struct device *dev, struct i2c_adapter *ad, int id,
 	    hts != CANNON_OV8856_HTS || vts != CANNON_OV8856_VTS ||
 	    read_byte(ad, 0x36, 0x0100) != 0)
 		return -EINVAL;
-	ret = write_byte(ad, 0x0100, 1);
-	if (!ret) {
-		mode = read_byte(ad, 0x36, 0x0100);
-		test = read_byte(ad, 0x36, 0x5e00);
-		dev_info(dev, "CAM2 bars mode=%d test=%d\n", mode, test);
-		if (mode != 1 || test != 0x80)
-			ret = -EIO;
-		else
-			msleep(120);
-	}
-	stop = write_byte(ad, 0x0100, 0);
-	msleep(40);
-	final = read_byte(ad, 0x36, 0x0100);
-	dev_info(dev, "CAM2 bars stop=%d standby=%d\n", stop, final);
-	return ret ?: stop ?: (final ? -EIO : 0);
+	return link_test ? test_link(dev, ad) : stream_bars(dev, ad, NULL);
 }

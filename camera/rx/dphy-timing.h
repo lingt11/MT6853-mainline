@@ -56,7 +56,9 @@ static int check_route(struct device *dev, void __iomem *base, void __iomem *rx)
 	return restored ? ret : -EIO;
 }
 
-static int check_timing(struct device *dev, void __iomem *rx, bool route)
+static int check_timing(struct device *dev, void __iomem *rx, bool route,
+			int (*run)(struct device *, void __iomem *, void __iomem *, void *),
+			void *ctx)
 {
 	static const u8 reg[] = { 0x10, 0x14, 0x20, 0x24, 0x28, 0x2c };
 	static const struct {
@@ -97,7 +99,9 @@ static int check_timing(struct device *dev, void __iomem *rx, bool route)
 			}
 		}
 	}
-	if (route)
+	if (run)
+		ret = run(dev, base, rx, ctx);
+	else if (route)
 		ret = check_route(dev, base, rx);
 restore:
 	dev_info(dev, "DPHY steps=%d data0=%08x\n", j, readl(base + 0x20));

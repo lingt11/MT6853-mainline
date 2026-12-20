@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* ID only by default. Optional internal test pattern, no receiver or DMA. */
+/* ID only by default. Optional internal test pattern, optional CSI counters, no DMA. */
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
