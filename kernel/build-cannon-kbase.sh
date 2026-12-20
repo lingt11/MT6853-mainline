@@ -20,7 +20,7 @@ build)
     [ "$(git -C "$src" rev-parse HEAD)" = "$expected" ] || { echo "需要 Linux $expected" >&2; exit 2; }
     [ -z "$(git -C "$src" status --porcelain)" ] || { echo "请用干净、单独的内核源码树" >&2; exit 2; }
     [ ! -e "$out/.config" ] || { echo "请用没有 .config 的新输出目录" >&2; exit 2; }
-    for p in kernel/cannon.patch camera/camsv.patch camera/cam-pm.patch camera/cam-smi.patch kernel/cannon-kbase-linux.patch kernel/cannon-kbase-vma-fix.patch; do
+    for p in kernel/cannon.patch camera/camsv.patch camera/cam-pm.patch camera/cam-smi.patch kernel/cannon-kbase-linux.patch kernel/cannon-kbase-vma-fix.patch kernel/cannon-kbase-compat.patch; do
         git -C "$src" apply --check "$repo/$p"
         git -C "$src" apply "$repo/$p"
     done

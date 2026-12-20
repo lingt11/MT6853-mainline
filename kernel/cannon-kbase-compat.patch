@@ -1,0 +1,75 @@
+--- a/drivers/gpu/cannon-kbase-core/mali_kbase_mem_linux.c
++++ b/drivers/gpu/cannon-kbase-core/mali_kbase_mem_linux.c
+@@ -2948,7 +2948,12 @@
+ 
+ 	if (!(vma->vm_flags & VM_READ))
+ 		vm_flags_clear(vma, VM_MAYREAD);
+-	/* Linux 7.4 forbids clearing MAYWRITE on an MM-managed VMA. */
++	/* Only the tracking token is MM-managed. Keep device mappings
++	 * read-only across mprotect when initially opened for reading.
++	 */
++	if (vma->vm_pgoff != PFN_DOWN(BASE_MEM_MAP_TRACKING_HANDLE) &&
++	    !(vma->vm_flags & VM_WRITE))
++		vm_flags_clear(vma, VM_MAYWRITE);
+ 
+ 	if (nr_pages == 0) {
+ 		err = -EINVAL;
+@@ -3372,7 +3377,14 @@
+ 	kbasep_os_process_page_usage_drain(kctx);
+ }
+ 
++static int cannon_tracking_mprotect(struct vm_area_struct *vma, unsigned long start,
++				    unsigned long end, unsigned long flags)
++{
++	return flags & (VM_READ | VM_WRITE | VM_EXEC) ? -EACCES : 0;
++}
++
+ static const struct vm_operations_struct kbase_vm_special_ops = {
++	.mprotect = cannon_tracking_mprotect,
+ 	.close = kbase_special_vm_close,
+ };
+ 
+--- a/drivers/gpu/cannon-kbase-core/mmu/backend/mali_kbase_mmu_jm.c
++++ b/drivers/gpu/cannon-kbase-core/mmu/backend/mali_kbase_mmu_jm.c
+@@ -435,7 +435,7 @@
+ 	kbdev->as[i].bf_data.addr = 0ULL;
+ 	kbdev->as[i].pf_data.addr = 0ULL;
+ 
+-	kbdev->as[i].pf_wq = alloc_workqueue("mali_mmu%d", 0, 1, i);
++	kbdev->as[i].pf_wq = alloc_workqueue("mali_mmu%d", WQ_PERCPU, 1, i);
+ 	if (!kbdev->as[i].pf_wq)
+ 		return -ENOMEM;
+ 
+--- a/drivers/gpu/cannon-kbase-core/backend/gpu/mali_kbase_jm_hw.c
++++ b/drivers/gpu/cannon-kbase-core/backend/gpu/mali_kbase_jm_hw.c
+@@ -1541,7 +1541,7 @@
+ int kbase_reset_gpu_init(struct kbase_device *kbdev)
+ {
+ 	kbdev->hwaccess.backend.reset_workq = alloc_workqueue(
+-						"Mali reset workqueue", 0, 1);
++						"Mali reset workqueue", WQ_PERCPU, 1);
+ 	if (kbdev->hwaccess.backend.reset_workq == NULL)
+ 		return -ENOMEM;
+ 
+--- a/drivers/gpu/cannon-kbase-core/mali_kbase_event.c
++++ b/drivers/gpu/cannon-kbase-core/mali_kbase_event.c
+@@ -233,7 +233,7 @@
+ 	INIT_LIST_HEAD(&kctx->event_coalesce_list);
+ 	mutex_init(&kctx->event_mutex);
+ 	kctx->event_coalesce_count = 0;
+-	kctx->event_workq = alloc_workqueue("kbase_event", WQ_MEM_RECLAIM, 1);
++	kctx->event_workq = alloc_workqueue("kbase_event", WQ_MEM_RECLAIM | WQ_PERCPU, 1);
+ 
+ 	if (kctx->event_workq == NULL)
+ 		return -EINVAL;
+--- a/drivers/gpu/cannon-kbase-core/mali_kbase_debug_job_fault.c
++++ b/drivers/gpu/cannon-kbase-core/mali_kbase_debug_job_fault.c
+@@ -496,7 +496,7 @@
+ 	spin_lock_init(&kbdev->job_fault_event_lock);
+ 
+ 	kbdev->job_fault_resume_workq = alloc_workqueue(
+-			"kbase_job_fault_resume_work_queue", WQ_MEM_RECLAIM, 1);
++			"kbase_fault_resume", WQ_MEM_RECLAIM | WQ_PERCPU, 1);
+ 	if (!kbdev->job_fault_resume_workq)
+ 		return -ENOMEM;
+ 
