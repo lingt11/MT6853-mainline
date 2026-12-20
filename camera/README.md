@@ -82,3 +82,5 @@ camera/rx 的只读诊断模块只访问 SPM 和 INFRACFG。真机空闲时 DISP
 仅在测试设备树末尾追加 rx/pm-test.dtsi。cannon-cam-cycle 不自动加载。手动加载使平台总线请求 CAM 子域并核对两路电源状态、SRAM、隔离、复位及四个桥门控。卸载后等待域关闭，再用 cannon-rx 和 pm_genpd_summary 复核。此检查不配置传感器或数据通路。
 
 实机已完成两轮 CAM 上下电。控制字从 0x1112 变为 0x0d，关电后恢复。第二轮加载 cannon-cam-cycle 时传入 check_rx=1，仅在三个顶层时钟已开且局部门控关闭时短暂打开 SENINF。门控由 0x3fffa 变为 0x3fefa，SENINF1 + 0xac8 空闲读数为 0。退出前恢复局部门控。该读数不能证明 PHY 锁定或收帧成功。
+
+接收端空闲检查使用 check_rx=1 timing=1 route=1。原厂 OV8856 预览为 144 Mpixel/s、RAW10、两条数据线，每线 720 Mbit/s。根据 hal_csirx_dphy_init 的非 CPHY 分支，使用默认 settle 0x1f、hs_trail 0x16，低于 800 Mbit/s 时置位 bit 29。端口 4 走 hal_csirx_dphy_setting 的半端口分支。实机读回数据时序 0x301f1602、选择字段 0x532041、CSI2 低四位 3、TOP 低两位 1。退出时逐字段回读确认恢复，再关闭 CAM 域。这只验证寄存器可配置，未置位 DPHY +4 bit 31，未上电 PHY A，未验证实际通道上的包或图像。

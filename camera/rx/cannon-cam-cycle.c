@@ -4,6 +4,12 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
+#include "dphy-timing.h"
+
+static bool route;
+module_param(route, bool, 0400);
+static bool timing;
+module_param(timing, bool, 0400);
 static bool check_rx;
 module_param(check_rx, bool, 0400);
 
@@ -32,6 +38,8 @@ static int check_seninf(struct device *dev, void __iomem *cam)
 			 readl(cam), irq);
 		if (irq == U32_MAX)
 			ret = -EIO;
+		else if (timing)
+			ret = check_timing(dev, rx, route);
 	}
 	writel(BIT(8), cam + 4);
 	if (!(readl(cam) & BIT(8)))
