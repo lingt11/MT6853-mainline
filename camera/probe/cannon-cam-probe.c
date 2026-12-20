@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* One power cycle, no sensor register writes or streaming. */
+/* ID only by default. Optional internal test pattern, no receiver or DMA. */
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -33,6 +33,8 @@ static int get_id(struct i2c_adapter *ad, u16 addr, u16 reg)
 	lo = read_byte(ad, addr, reg + 1);
 	return lo < 0 ? lo : (hi << 8) | lo;
 }
+
+#include "bars.h"
 
 static int probe_cam(struct platform_device *pdev)
 {
@@ -113,6 +115,8 @@ static int probe_cam(struct platform_device *pdev)
 	if (id == -ENXIO)
 		second = get_id(ad, 0x3c, 2);
 	dev_info(dev, "CAM2 OV8856=%d OV02B10=%d (negative means errno)\n", id, second);
+	if (bars)
+		ret = test_bars(dev, ad, id, clk_get_rate(clk));
 	clk_disable_unprepare(clk);
 hold:
 	cleanup |= pinctrl_select_state(pins, stop);

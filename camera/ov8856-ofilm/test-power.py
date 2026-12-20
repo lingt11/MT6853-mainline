@@ -51,7 +51,7 @@ struct ofilm {
     struct mock_client *client;
     struct { unsigned int num_data_lanes; } csi2;
     int lock;
-    bool streaming, removing, suspended;
+    bool streaming, removing, suspended, bars;
 	struct media_pad pad;
 	struct device_node *peer, *peer_parent;
 	struct regulator *rails[3];
@@ -109,6 +109,7 @@ static int ofilm_write(void *ctx, unsigned short addr, unsigned char value)
     return 0;
 }
 
+static int ofilm_pattern(struct ofilm *s) { assert(s->bars); return -EIO; }
 static int ofilm_normal_orientation(struct ofilm *s)
 {
     assert(s->lock && s->clock_on && !s->streaming);
@@ -400,13 +401,22 @@ static void check_stream(void)
     s.pad.remote = &sink;
     s.peer = &peer;
     s.peer_parent = &parent;
+    s.bars = true;
+    assert(ofilm_s_stream(&s.sd, 1) == -EIO);
+    assert(!starts && !s.streaming);
+    quiescent(&s);
+    s = fresh();
+    s.pad.pipeline = &primary;
+    s.pad.remote = &sink;
+    s.peer = &peer;
+    s.peer_parent = &parent;
     assert(!ofilm_s_stream(&s.sd, 1));
     assert(s.streaming && !s.lock && starts == 1 && table_writes == 241);
     assert(!ofilm_s_stream(&s.sd, 1) && starts == 1);
     assert(!ofilm_s_stream(&s.sd, 0));
     assert(stops == 1 && !s.streaming && !diagnostic_calls);
     quiescent(&s);
-    puts("stream: 251 failures leave the sensor off; happy path writes START once");
+    puts("stream: pattern rejection and 251 failures leave the sensor off; happy path writes START once");
 }
 
 int main(void)

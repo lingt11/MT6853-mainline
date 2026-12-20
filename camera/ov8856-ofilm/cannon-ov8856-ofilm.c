@@ -52,7 +52,7 @@ struct ofilm {
 	bool clock_on;
 	bool rate_locked;
 	bool reset_owned;
-	bool streaming;
+	bool streaming, bars;
 	bool suspended;
 	bool removing;
 };
@@ -78,16 +78,26 @@ static int ofilm_write(void *ctx, unsigned short addr, unsigned char value)
 
 static int ofilm_read(struct ofilm *s, u16 addr, u8 *data, u16 len)
 {
-	u8 command[] = { addr >> 8, addr & 0xff };
+	/* Cannon's FIFO adapter supports a single returned byte per transfer. */
+	u8 command[2];
 	struct i2c_msg msg[] = {
 		{ .addr = s->client->addr, .len = sizeof(command), .buf = command },
-		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = len, .buf = data },
+		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = 1 },
 	};
-	int ret = i2c_transfer(s->client->adapter, msg, ARRAY_SIZE(msg));
+	int ret;
 
-	if (ret == ARRAY_SIZE(msg))
-		return 0;
-	return ret < 0 ? ret : -EIO;
+	if (!len || len - 1 > 0xffff - addr)
+		return -EINVAL;
+	while (len--) {
+		command[0] = addr >> 8;
+		command[1] = addr & 255;
+		msg[1].buf = data++;
+		ret = i2c_transfer(s->client->adapter, msg, ARRAY_SIZE(msg));
+		if (ret != ARRAY_SIZE(msg))
+			return ret < 0 ? ret : -EIO;
+		addr++;
+	}
+	return 0;
 }
 
 static int ofilm_normal_orientation(struct ofilm *s)
@@ -116,6 +126,44 @@ static int ofilm_normal_orientation(struct ofilm *s)
 	}
 	return 0;
 }
+
+static int ofilm_pattern(struct ofilm *s)
+{
+	static const struct cannon_ov8856_reg regs[] = {
+		{ 0x5000, 0x57 }, { 0x5001, 0x02 }, { 0x5e00, 0x80 },
+	};
+	unsigned int i;
+	int ret;
+	u8 val;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = ofilm_write(s, regs[i].addr, regs[i].value);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = ofilm_read(s, regs[i].addr, &val, 1);
+		if (ret || val != regs[i].value)
+			return ret ?: -EIO;
+	}
+	return 0;
+}
+
+static int ofilm_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct ofilm *s = container_of(ctrl->handler, struct ofilm, ctrls);
+
+	if (ctrl->id != V4L2_CID_TEST_PATTERN)
+		return -EINVAL;
+	if (s->removing || s->streaming)
+		return -EBUSY;
+	s->bars = !!ctrl->val;
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops pattern_ops = {
+	.s_ctrl = ofilm_set_ctrl,
+};
 
 /* Caller holds lock. Keep ownership of any rail whose disable fails. */
 static int ofilm_power_off(struct ofilm *s)
@@ -261,6 +309,11 @@ static int ofilm_start(struct ofilm *s)
 	ret = ofilm_normal_orientation(s);
 	if (ret)
 		return ret;
+	if (s->bars) {
+		ret = ofilm_pattern(s);
+		if (ret)
+			return ret;
+	}
 	return ofilm_write(s, OFILM_MODE_SELECT, 1);
 }
 
@@ -449,6 +502,7 @@ put_ep:
 
 static int ofilm_probe(struct i2c_client *client)
 {
+	static const char * const patterns[] = { "Disabled", "Color Bars" };
 	static const s64 freqs[] = { OFILM_LINK_FREQ };
 	struct device *dev = &client->dev;
 	struct v4l2_ctrl *control;
@@ -506,7 +560,10 @@ static int ofilm_probe(struct i2c_client *client)
 	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
 	if (ret)
 		return ret;
-	v4l2_ctrl_handler_init(&s->ctrls, 2);
+	v4l2_ctrl_handler_init(&s->ctrls, 3);
+	s->ctrls.lock = &s->lock;
+	v4l2_ctrl_new_std_menu_items(&s->ctrls, &pattern_ops, V4L2_CID_TEST_PATTERN,
+				     1, 0, 0, patterns);
 	control = v4l2_ctrl_new_int_menu(&s->ctrls, NULL, V4L2_CID_LINK_FREQ,
 					 0, 0, freqs);
 	if (control)

@@ -61,6 +61,14 @@ probe/ 用于已经核对过设备树和引脚状态的 Cannon。单独构建需
 
 同机型 [厂商库](https://github.com/AOSP-on-Cannon/vendor_xiaomi_cannon/tree/b239779ce47f5fafeeb82a241924e07ab1c802e9/proprietary/vendor/lib64) 的静态核对结果如下。
 
-- 运行 `python3 camera/check-cam2.py /path/to/vendor/lib64` 可核对配置表。CAM2 的偏移 +8 字段为 4，CSI 查询表对应记录为 (4, 0, 8)。这只提供了候选映射，不能把 4 直接用作 CAMSV 实例号。
+- 运行 `python3 camera/check-cam2.py /path/to/vendor/lib64` 可核对配置表。CAM2 的偏移 +8 字段为 4，CSI 查询表对应记录为 (4, 0, 8)。同一构建的 HalSensor::configure 通过命令 0x5006 取该字段并调用 getCSIInfo。端口 4 对应 SENINF_TOP +0x60、CSI2 0x1a004a00、DPHY 0x11c82000 和 MIPI 0x11c83000。不能把 4 直接用作 CAMSV 实例号，寄存器地址由同机型库静态推导，未在运行中读写。
 - `libimageio_plat_drv.so` 的 DMAO_CAMSV_B 配置路径使用 0x430 和 0x434 写入两个减一的尺寸字段，0x438 同时包含步长和总线控制位。setBaseAddr 路径清零 0x428 并写入 0x420。当前代码仅允许已观察到的控制位组合，未为手机选定默认值。
 - 实际启流仍需确认 CSI 物理通道、PHY 时序、复用路由、RAW10 排列、CAMSV 总线模式和 SMI 写入结束条件。板级后端未注册，不能仅通过加载这批模块取得图像。
+
+## 彩条与停机验证范围
+
+临时识别模块默认只读芯片 ID。显式设置 `bars=1` 才会向已识别的 OV8856 写入预览表和内部彩条寄存器，核对待机、时序和测试模式后短时启流。此路径不配置接收器或 DMA。实机回读 1632 × 1224、HTS 1932、VTS 2482，模式寄存器为 1，测试寄存器为 0x80。停止后回到待机，模拟和接口电源使能均为零。未获得图像或验证链路包计数。
+
+正式子设备支持 `V4L2_CID_TEST_PATTERN`，默认关闭。I²C 总线每次只读一个字节，芯片 ID 拆成两次读取。该路径仍需完整媒体链。
+
+CAMSV 停机遵循原厂 ISP_StopSVHW，先关取景、等 TG 空闲、执行局部复位再关 CMOS。设备树 camsv3/4、5/6、7/8 分别共用 LARB13 端口 6、7、8。轮询繁忙状态和未完成事务只是必要检查。板级驱动仍须保证没有新的写入，任何一步失败都保留缓冲区。此部分只通过编译与符号检查。
