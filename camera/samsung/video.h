@@ -189,7 +189,7 @@ static int probe_cam(struct platform_device *pdev)
 
 	if (!of_machine_is_compatible("xiaomi,cannon") || (scene && !video))
 		return -EINVAL;
-	if (hd_frames && (!video || main || hd_frames > 18000))
+	if (hd_frames && (!video || main != hd_main || hd_frames > 18000))
 		return -ENODEV;
 	if (!video)
 		return acquire_cam(pdev);
@@ -199,8 +199,8 @@ static int probe_cam(struct platform_device *pdev)
 	if (!n)
 		return -ENOMEM;
 	n->pdev = pdev;
-	n->pix.width = main ? 4000 : hd_frames ? 1280 : 4208;
-	n->pix.height = main ? 3000 : hd_frames ? 720 : 3120;
+	n->pix.width = hd_frames ? 1280 : main ? 4000 : 4208;
+	n->pix.height = hd_frames ? 720 : main ? 3000 : 3120;
 	n->pix.bytesperline = n->pix.width * 5 / 4;
 	n->pix.sizeimage = n->pix.bytesperline * n->pix.height;
 	n->pix.pixelformat = scene && !main ? V4L2_PIX_FMT_SGBRG10P : V4L2_PIX_FMT_SGRBG10P;
@@ -219,7 +219,7 @@ static int probe_cam(struct platform_device *pdev)
 				V4L2_EXPOSURE_MANUAL, 0, auto_exposure ?
 				V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL);
 		n->exposure = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_EXPOSURE,
-					       4, main ? 3190 : hd_frames ? 3264 : 3256, 1, hd_frames ? 2940 : 1600);
+					       4, hd_frames ? (main ? 6513 : 3264) : main ? 3190 : 3256, 1, hd_frames ? (main ? 5877 : 2940) : 1600);
 		n->gain = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_ANALOGUE_GAIN,
 					   32, 512, 1, hd_frames ? 256 : 96);
 		if (n->ctrls.error) {

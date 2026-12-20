@@ -12,8 +12,9 @@ extern double pow(double, double);
 static int clamp(int x,int lo,int hi) {return x<lo?lo:x>hi?hi:x;}
 static int smooth(int old,int target) {return initialized?(7*old+target+4)/8:target;}
 
-void develop(const u8 *raw,u8 *rgb,int bars)
+void develop(const u8 *raw,u8 *rgb,int mode)
 {
+	const int bars = mode == 1, grbg = mode != 0;
 	int sums[4]={0}, count=0;
 	for(int i=0;i<W*H;i+=4,raw+=5) {
 		for(int k=0;k<4;k++) {
@@ -32,7 +33,7 @@ void develop(const u8 *raw,u8 *rgb,int bars)
 		}
 	int base=bars?0:64;
 	int g=(sums[0]+sums[3])/(count*2)-base;
-	int r=sums[bars?1:2]/count-base, b=sums[bars?2:1]/count-base;
+	int r=sums[grbg?1:2]/count-base, b=sums[grbg?2:1]/count-base;
 	if(!bars && g>6) {
 		red=smooth(red,clamp(g*100/clamp(r,1,1023),110,245));
 		blue=smooth(blue,clamp(g*100/clamp(b,1,1023),110,245));
@@ -55,9 +56,9 @@ void develop(const u8 *raw,u8 *rgb,int bars)
 			int green=((x^y)&1)?(a+b+1)/2:*p;
 			int first=(x&1)?((y&1)?b:*p):((y&1)?diag:a);
 			int second=(x&1)?((y&1)?a:diag):((y&1)?*p:b);
-			*rgb++=table[0][bars?first:second];
+			*rgb++=table[0][grbg?first:second];
 			*rgb++=table[1][green];
-			*rgb++=table[2][bars?second:first];
+			*rgb++=table[2][grbg?second:first];
 		}
 	}
 }

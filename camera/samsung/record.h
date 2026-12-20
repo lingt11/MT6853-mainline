@@ -66,6 +66,7 @@ static int publish_hd(u32 frame, u64 stamp)
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
 	const u8 *p = scratch;
+	const u32 step = hd_main ? 1959 : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
 	int ret = 0;
 
@@ -90,10 +91,10 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 	goal = line_count * gain_code * 210 / max(8, (int)mean - 64);
 	if (clipped >= 96)
 		goal = min(goal, line_count * gain_code * 3 / 4);
-	goal = clamp(goal, 4U * 32, 2940U * 512);
-	lines = min(goal / 32, 2940U);
-	if (lines >= 980)
-		lines = lines / 980 * 980;
+	goal = clamp(goal, 4U * 32, (3U * step) * 512);
+	lines = min(goal / 32, (3U * step));
+	if (lines >= step)
+		lines = lines / step * step;
 	gain = clamp(DIV_ROUND_CLOSEST(goal, lines), 32U, 512U);
 apply:
 	if (lines == line_count && gain == gain_code)

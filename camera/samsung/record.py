@@ -35,11 +35,12 @@ def header(n, size):
     return chunk(b"LIST",b"hdrl"+chunk(b"avih",avih)+tracks)+b"LIST"+pack("<I",size+4)+b"movi"
 
 def record(path, live):
-    card="Cannon 3L6 "+("live" if live else "bars")
+    rear=Path("/sys/module/cannon_dual_id/parameters/hd_main").read_text().strip()=="Y"
+    card=("Cannon GM1ST " if rear else "Cannon 3L6 ")+("live" if live else "bars")
     names=[p.parent.name for p in Path("/sys/class/video4linux").glob("video*/name")
            if p.read_text().strip()==card]
     if len(names)!=1:
-        raise SystemExit("No matching front camera")
+        raise SystemExit("No matching camera")
     count=int(Path("/sys/module/cannon_dual_id/parameters/hd_frames").read_text())
     if not 1<=count<=18000:
         raise SystemExit("Load the 720p recording mode first")
@@ -59,7 +60,7 @@ def record(path, live):
             fmt[0]=1
             fcntl.ioctl(cam,0xc0d05604,fmt)
             if cap[16:48].split(b"\0")[0]!=card.encode() or unpack_from("<II4sIII",fmt,8)!=(
-                    W,H,b"pGAA" if live else b"pgAA",1,1600,1152000):
+                    W,H,b"pGAA" if live and not rear else b"pgAA",1,1600,1152000):
                 raise RuntimeError("Camera or format mismatch")
             f.write(b"RIFF\0\0\0\0AVI "+header(0,0))
             start=f.tell()
@@ -68,7 +69,7 @@ def record(path, live):
                 if len(raw)!=1152000:
                     raise RuntimeError(f"Short frame {i}")
                 t.append(time.monotonic())
-                isp.develop(raw,rgb,int(not live))
+                isp.develop(raw,rgb,1 if not live else (2 if rear else 0))
                 if tj.tjCompress2(enc,rgb,W,0,H,0,C.byref(jpg),C.byref(size),2,86,0):
                     raise RuntimeError("JPEG compression failed")
                 idx.extend(pack("<4sIII",b"00dc",16,f.tell()-start+4,size.value))

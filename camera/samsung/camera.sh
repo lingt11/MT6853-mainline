@@ -25,9 +25,14 @@ case "${1:-}" in
     stop) unload; exit ;;
     bars) scene=0 ;;
     live) scene=1 ;;
-    *) echo "usage: $0 bars|live|stop" >&2; exit 2 ;;
+    *) echo "usage: $0 bars|live|stop [frames] [front|main]" >&2; exit 2 ;;
 esac
 frames=${2:-0}
+case "${3:-front}" in
+    main) rear=1; [ "$frames" != 0 ] || exit 2 ;;
+    front) rear=0 ;;
+    *) exit 2 ;;
+esac
 case "$frames" in *[!0-9]*) exit 2;; esac
 [ "$frames" -le 18000 ] || exit 2
 for name in $modules cannon_cam_probe cannon_cam_overlay; do
@@ -54,7 +59,7 @@ test -L /sys/bus/i2c/devices/*-0035/driver
 insmod cannon-cam-cycle.ko scoped=1
 insmod mt6853-camsv-reset.ko
 insmod cannon-map-test.ko scoped=1 large=1 prepare=1
-insmod cannon-dual-id.ko video=1 scene="$scene" hd_frames="$frames"
-[ "$frames" -gt 0 ] || grep -H "^Cannon GM1ST " /sys/class/video4linux/video*/name
-grep -H "^Cannon 3L6 " /sys/class/video4linux/video*/name
+insmod cannon-dual-id.ko video=1 scene="$scene" hd_frames="$frames" hd_main="$rear"
+[ "$frames" -gt 0 ] && [ "$rear" = 0 ] || grep -H "^Cannon GM1ST " /sys/class/video4linux/video*/name
+[ "$rear" = 1 ] || grep -H "^Cannon 3L6 " /sys/class/video4linux/video*/name
 trap - EXIT

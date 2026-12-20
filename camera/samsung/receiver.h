@@ -186,7 +186,7 @@ static int test_link(struct device *dev, struct i2c_adapter *ad, u16 addr)
 			goto restore;
 		change_field(bank + init[k].off, init[k].mask, init[k].val);
 	}
-	ret = check_port_timing(port, hd_frames != 0, dev, rx, false, link_run, &ctx);
+	ret = check_port_timing(port, hd_frames && port == 2, dev, rx, false, link_run, &ctx);
 restore:
 	while (i--) {
 		int k = i % ARRAY_SIZE(init);
