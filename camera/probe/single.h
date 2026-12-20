@@ -64,7 +64,8 @@ static int publish_bars(struct device *dev, struct cam_shot *s)
 	}
 	dev_info(dev, "CAM2 shot rows=%d zero=%d mismatches=%d guards intact\n",
 		 rows, zero, mismatches);
-	if (rows != 1224 || zero || mismatches || !memcmp(p, p + 2048, 2040))
+	if (rows != 1224 || zero == 1224 ||
+	    (!scene && (zero || mismatches || !memcmp(p, p + 2048, 2040))))
 		return -ENODATA;
 	blob = devm_kzalloc(dev, sizeof(*blob), GFP_KERNEL);
 	if (!blob)
@@ -73,7 +74,7 @@ static int publish_bars(struct device *dev, struct cam_shot *s)
 	if (!blob->data)
 		return -ENOMEM;
 	blob->size = SHOT_SIZE;
-	entry = debugfs_create_blob("cannon-ov8856-bars", 0400, NULL, blob);
+	entry = debugfs_create_blob(scene ? "cannon-ov8856-scene" : "cannon-ov8856-bars", 0400, NULL, blob);
 	if (IS_ERR_OR_NULL(entry))
 		return -ENODEV;
 	return devm_add_action_or_reset(dev, drop_bars, entry);
@@ -110,7 +111,7 @@ static int capture_one(struct device *dev, struct i2c_adapter *ad, void __iomem 
 	    readl(s->larb) || readl(s->larb + 0x298) || readl(sv + 0x420) ||
 	    readl(sv + 0x428) || readl(sv + 0x134) || readl(sv + 0x18) ||
 	    readl(sv + 0x10) != 0x40000001 || readl(sv + 0xa00) ||
-	    read_byte(ad, 0x36, 0x0100) || read_byte(ad, 0x36, 0x5e00) != 0x80)
+	    read_byte(ad, 0x36, 0x0100) || read_byte(ad, 0x36, 0x5e00) != (scene ? 0 : 0x80))
 		goto done;
 	ret = drain(sv, s->larb, 3);
 	dev_info(dev, "CAM2 shot preflight=%d reset=%08x\n", ret, readl(sv + 0x20));
@@ -152,16 +153,31 @@ static int capture_one(struct device *dev, struct i2c_adapter *ad, void __iomem 
 		goto finish;
 	readl(sv + 0x1c);
 	enable_irq(irq);
-	writel(0x31871, sv + 0x18);
+	if (!scene)
+		writel(0x31871, sv + 0x18);
 	writel(0x40000015, sv + 0x10);
 	writel(0, sv + 0x800);
 	writel(0x15, sv + 0x10);
 	writel(0x40000015, sv + 0x10);
 	writel(0x10001, sv + 0x130);
-	writel(1, sv + 0x134);
+	if (!scene)
+		writel(1, sv + 0x134);
 	ret = write_byte(ad, 0x0100, 1);
-	if (!ret && read_byte(ad, 0x36, 0x5e00) != 0x80)
+	if (!ret && read_byte(ad, 0x36, 0x5e00) != (scene ? 0 : 0x80))
 		ret = -EIO;
+	if (!ret && scene) {
+		/* Settle exposure with the viewfinder gate closed. */
+		msleep(120);
+		if (read_byte(ad, 0x36, 0x5e00) != 0 ||
+		    readl(r + 0x558) != 0x04c80660 || readl(sv + 0x134)) {
+			ret = -EIO;
+		} else {
+			frames = readl(sv + 0x16c) >> 16;
+			readl(sv + 0x1c);
+			writel(0x31871, sv + 0x18);
+			writel(1, sv + 0x134);
+		}
+	}
 	if (!ret)
 		ret = wait_for_completion_timeout(&q.done, msecs_to_jiffies(90)) ?
 			q.result : -ETIMEDOUT;

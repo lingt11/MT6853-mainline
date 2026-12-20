@@ -116,7 +116,9 @@ static int probe_cam(struct platform_device *pdev)
 	if (id == -ENXIO)
 		second = get_id(ad, 0x3c, 2);
 	dev_info(dev, "CAM2 OV8856=%d OV02B10=%d (negative means errno)\n", id, second);
-	if (bars)
+	if (scene && (bars || !single || !tg_test || !cam_mux || !mux_size || !link_test))
+		ret = -EINVAL;
+	else if (bars || scene)
 		ret = test_bars(dev, ad, id, clk_get_rate(clk));
 	clk_disable_unprepare(clk);
 hold:

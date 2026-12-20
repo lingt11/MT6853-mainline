@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "../ov8856-ofilm/mode.h"
 
+static bool scene;
+module_param(scene, bool, 0400);
+MODULE_PARM_DESC(scene, "Explicit single real frame, requires single and full receiver chain");
+
 static bool bars;
 module_param(bars, bool, 0400);
 MODULE_PARM_DESC(bars, "Explicitly run a short OV8856 internal color-bar cycle");
@@ -82,14 +86,16 @@ static int test_bars(struct device *dev, struct i2c_adapter *ad, int id,
 	ret = cannon_ov8856_program_standby(ad, rate, 2, id, 0x36, 1, write_byte);
 	if (ret)
 		return ret;
-	for (i = 0; i < ARRAY_SIZE(pattern); ++i) {
+	for (i = 0; !scene && i < ARRAY_SIZE(pattern); ++i) {
 		ret = write_byte(ad, pattern[i].addr, pattern[i].value);
 		if (ret)
 			return ret;
 	}
-	for (i = 0; i < ARRAY_SIZE(pattern); ++i)
+	for (i = 0; !scene && i < ARRAY_SIZE(pattern); ++i)
 		if (read_byte(ad, 0x36, pattern[i].addr) != pattern[i].value)
 			return -EIO;
+	if (scene && read_byte(ad, 0x36, 0x5e00) != 0)
+		return -EIO;
 	width = get_id(ad, 0x36, 0x3808);
 	height = get_id(ad, 0x36, 0x380a);
 	hts = get_id(ad, 0x36, 0x380c);

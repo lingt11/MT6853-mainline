@@ -914,13 +914,26 @@
 +MODULE_DESCRIPTION("Cannon mt6853-seninf-clk");
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/test-camsv-raw10.c
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,32 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <assert.h>
 +#include "camsv-raw10.h"
 +
 +int main(void)
 +{
++	for (unsigned int n = 0; n < 1024; n++) {
++		unsigned char in[5], out[5];
++		unsigned long long bits = 0;
++
++		for (unsigned int i = 0; i < 4; i++)
++			bits |= (unsigned long long)((n + 173*i) & 1023) << (10*i);
++		for (unsigned int i = 0; i < 5; i++)
++			in[i] = bits >> (8*i);
++		cannon_pack10(out, in, 1);
++		for (unsigned int i = 0; i < 4; i++)
++			assert((out[i]*4 + ((out[4] >> (2*i)) & 3)) == ((n + 173*i) & 1023));
++	}
++
 +	assert(cannon_camsv_raw10_layout(1632, 1224, 2040, 2496960) == 0);
 +	assert(cannon_camsv_raw10_layout(1632, 1224, 2048, 2506752) == 0);
 +	assert(cannon_camsv_raw10_layout(1632, 1224, 2039, 2495736) == -EINVAL);
@@ -1108,7 +1121,7 @@
 +#endif
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/camsv-raw10.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,52 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef CANNON_CAMSV_RAW10_H
 +#define CANNON_CAMSV_RAW10_H
@@ -1119,6 +1132,27 @@
 +#include <errno.h>
 +#include <limits.h>
 +#endif
++
++/* CAMSV emits four consecutive little-endian 10-bit samples.
++ * SBGGR10P places all low pairs in byte 4, pixel 0 first. */
++static inline void cannon_pack10(unsigned char *dst, const unsigned char *src,
++				 unsigned int groups)
++{
++	while (groups--) {
++		unsigned int a = src[0] | (src[1] << 8);
++		unsigned int b = src[1] | (src[2] << 8);
++		unsigned int c = src[2] | (src[3] << 8);
++		unsigned int d = src[3] | (src[4] << 8);
++
++		dst[0] = a >> 2;
++		dst[1] = b >> 4;
++		dst[2] = c >> 6;
++		dst[3] = d >> 8;
++		dst[4] = (a & 3) | (b & 12) | (c & 48) | (d & 192);
++		src += 5;
++		dst += 5;
++	}
++}
 +
 +/*
 + * V4L2 *packed* Bayer RAW10 groups four pixels into five bytes. This
@@ -1477,13 +1511,14 @@
 +No shared LARB sleep request or IOMMU configuration is written here.
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/camsv-frame.c
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,259 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Single-shot CAMSV buffer, packed RAW10 only. No autonomous MMIO writes. */
 +#include <linux/interrupt.h>
 +#include <linux/module.h>
 +#include <linux/slab.h>
 +#include "camsv-frame.h"
++#include "camsv-raw10.h"
 +#include "mt6853-camsv-resource.h"
 +#include "mt6853-camsv-reset.h"
 +
@@ -1717,7 +1752,7 @@
 +		return -EINVAL;
 +	dma_rmb();
 +	for (y = 0; y < ROWS; ++y)
-+		memcpy(dst + y * ROW_BYTES, f->cpu + y * f->pitch, ROW_BYTES);
++		cannon_pack10(dst + y * ROW_BYTES, f->cpu + y * f->pitch, ROW_BYTES / 5);
 +	f->readable = false;
 +	return 0;
 +}
