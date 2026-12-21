@@ -3,10 +3,12 @@
 #include <linux/ktime.h>
 #include <linux/thermal.h>
 #include <linux/overflow.h>
+#include <linux/suspend.h>
+#include <linux/platform_device.h>
+#include <linux/usb/gadget.h>
 
 #define GUARD_HOT_STOP 430
 #define GUARD_HOT_RESTART 410
-#define CHARGE_ICHG_REG 0x38 /* selector 14: 1.5 A */
 #define CHARGE_AICR_REG 0x98 /* selector 38: 2.0 A input limit */
 static bool guard;
 module_param(guard, bool, 0400);
@@ -18,7 +20,8 @@ module_param(samples, int, 0444);
 static bool owned, holding, fault;
 static int paused_by_guard;
 module_param(paused_by_guard, int, 0444);
-static u64 check_at, low_since, last_tick, active_seconds, last_low_sample;
+static int input_ua = -1, charge_ua = -1;
+static u64 low_since, last_tick, active_seconds, last_low_sample;
 static struct power_supply *bat, *usb, *charger;
 static struct device *parent;
 static DEFINE_MUTEX(state_lock);
@@ -27,6 +30,8 @@ static DECLARE_DELAYED_WORK(tick, monitor);
 static enum power_supply_property props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
@@ -42,6 +47,12 @@ static int get_property(struct power_supply *psy, enum power_supply_property p,
 		if (v->intval < 0)
 			return -ENODATA;
 		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		v->intval = READ_ONCE(input_ua);
+		return v->intval < 0 ? -ENODATA : 0;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		v->intval = READ_ONCE(charge_ua);
+		return v->intval < 0 ? -ENODATA : 0;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 		v->intval = 80;
 		break;
@@ -170,63 +181,23 @@ static int start_thermal_guard(void)
 	return ret;
 }
 
-/* Original Alpine battery-pct curve, used only while charge is paused. */
-static int percent(int mv)
-{
-	static const int curve[][2] = {
-		{ 4350, 100 }, { 4320, 97 }, { 4280, 93 }, { 4240, 89 },
-		{ 4200, 85 },  { 4160, 81 }, { 4120, 77 }, { 4080, 72 },
-		{ 4040, 68 },  { 4000, 64 }, { 3960, 59 }, { 3920, 54 },
-		{ 3880, 48 },  { 3840, 42 }, { 3800, 35 }, { 3760, 28 },
-		{ 3720, 21 },  { 3680, 15 }, { 3640, 10 }, { 3600, 7 },
-		{ 3560, 4 },   { 3520, 2 },  { 3480, 1 },  { 3440, 0 }
-	};
-	int i;
-	if (mv >= 4350)
-		return 100;
-	for (i = 1; i < ARRAY_SIZE(curve); i++) {
-		int span = curve[i - 1][0] - curve[i][0];
-		if (mv >= curve[i][0])
-			return curve[i][1] +
-			       DIV_ROUND_CLOSEST(
-				       (mv - curve[i][0]) *
-					       (curve[i - 1][1] - curve[i][1]),
-				       span);
-	}
-	return 0;
-}
 static bool same_path(const struct chip_state *st)
 {
+	int pwr = get_reg(0xe0);
+
+	/* CHG_AICR_EVT follows load when the current limit changes. All
+	 * other status bits (including MIVR, TREG and power ready) must match.
+	 */
+	if (pwr < 0 || ((pwr ^ st->pwr) & ~BIT(5)))
+		return false;
+	if (pwr != st->pwr)
+		pr_info_ratelimited("cannon-chg: AICR status %02x -> %02x\n",
+				    st->pwr, pwr);
 	return get_reg(0) == 0x53 && get_reg(0x11) == st->path &&
-	       get_reg(0x12) == st->ctrl && get_reg(0xe0) == st->pwr;
+	       get_reg(0x12) == st->ctrl;
 }
 
-static int set_charge_limits(struct chip_state *st)
-{
-	bool changed = false;
-
-	if ((st->aicr >> 2) < (CHARGE_AICR_REG >> 2)) {
-		if (transfer(0x13, CHARGE_AICR_REG) ||
-		    get_reg(0x13) != CHARGE_AICR_REG)
-			return -EIO;
-		st->aicr = CHARGE_AICR_REG;
-		changed = true;
-	}
-	if ((st->ichg >> 2) < (CHARGE_ICHG_REG >> 2)) {
-		if (transfer(0x17, CHARGE_ICHG_REG) ||
-		    get_reg(0x17) != CHARGE_ICHG_REG)
-			return -EIO;
-		st->ichg = CHARGE_ICHG_REG;
-		changed = true;
-	}
-	if (changed) {
-		if (!same_path(st))
-			return -EPERM;
-		pr_info("cannon-chg: limits aicr=%02x ichg=%02x\n",
-			st->aicr, st->ichg);
-	}
-	return 0;
-}
+#include "limits.inc"
 
 static int change_enable(struct chip_state *st, bool on)
 {
@@ -235,12 +206,6 @@ static int change_enable(struct chip_state *st, bool on)
 	int ret;
 	if ((st->ctrl & 0xa0) || (st->path & 0x0d) || !same_path(st))
 		return -EPERM;
-	if (on) {
-		ret = set_charge_limits(st);
-		if (ret)
-			return ret;
-		expected_ichg = st->ichg;
-	}
 	if (!on && (st->ichg >> 2) > 4) {
 		/* Vendor VSYS overshoot workaround; restore the higher limit on re-enable. */
 		int reduced = (st->ichg & 3) | 0x10;
@@ -270,15 +235,44 @@ static bool low_samples_qualified(u64 now)
 
 static int decide(struct chip_state *s1, u64 now)
 {
-	int uv = 0, temp = 0, in = 0, ua = 0, ret;
+	int uv = 0, temp = 0, in = 0, pct = -1, ua, ret, budget = USB_BASE_MA;
 	bool on = s1->ctrl & 1;
 	bool bad = sensor(usb, POWER_SUPPLY_PROP_ONLINE, &in) ||
 		   sensor(bat, POWER_SUPPLY_PROP_TEMP, &temp) ||
 		   sensor(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) ||
 		   sensor(bat, POWER_SUPPLY_PROP_CURRENT_NOW, &ua);
+	bool valid = !sensor(bat, POWER_SUPPLY_PROP_CAPACITY, &pct) &&
+		     pct >= 0 && pct <= 100;
+
+	/* Preserve the old diagnostic ABI, now reporting the gauge reading. */
+	rest_pct = valid ? pct : -1;
+	check_supply(s1, !bad && in && (s1->pwr & 0x80));
+	if (!bad && in && (s1->pwr & 0x80) && !READ_ONCE(suspending))
+		budget = source_budget();
+	if (bad || !valid || !on || fault || READ_ONCE(thermal_inhibit))
+		rated_1a = rated_1500ma = false;
+	if (bad || !valid || !on || pct >= 90 || temp < 150 || temp >= 400 ||
+	    !pm_registered || fault || READ_ONCE(thermal_inhibit))
+		budget = USB_BASE_MA;
+	budget = taper_budget(uv, budget, now);
+	if (budget != last_budget || budget == USB_BASE_MA)
+		stable_count = 0;
+	else if (stable_count < 4)
+		stable_count++;
+	last_budget = budget;
+	/* A step down must not bounce through 500 mA and back. */
+	if (budget < source_ma || stable_count >= 4)
+		source_ma = budget;
+	if ((s1->aicr >> 2) > (CHARGE_AICR_REG >> 2))
+		fault = true;
+	if ((source_ma == USB_BASE_MA || fault) && (s1->aicr >> 2) > 8) {
+		ret = update_selector(s1, 0x13, &s1->aicr, 8);
+		if (ret)
+			return ret;
+	}
 	if (!(s1->pwr & 0x80) && !bad && !in) {
 		last_tick = active_seconds = low_since = 0;
-		check_at = 0;
+		stable_count = 0;
 		fault = false;
 		return 0;
 	}
@@ -292,7 +286,7 @@ static int decide(struct chip_state *s1, u64 now)
 	    (s1->aicr >> 2) > (CHARGE_AICR_REG >> 2) ||
 	    (s1->ichg >> 2) > 19)
 		fault = true;
-	if (bad || !in || !(s1->pwr & 0x80) || temp < 100 ||
+	if (bad || !valid || !in || !(s1->pwr & 0x80) || temp < 100 ||
 	    temp >= GUARD_HOT_STOP || READ_ONCE(thermal_inhibit) ||
 	    uv < 3300000 || uv > 4350000 || fault || (s1->pwr & 0x10)) {
 		holding = true;
@@ -305,37 +299,31 @@ static int decide(struct chip_state *s1, u64 now)
 		}
 		return -ERANGE;
 	}
-	if (on) {
+	if (pct >= 90 || (holding && pct > 80)) {
+		holding = true;
 		low_since = 0;
-		if (!holding && check_at && now < check_at)
+		if (!on)
 			return 0;
 		ret = change_enable(s1, false);
-		if (ret)
-			return ret;
-		owned = true;
-		check_at = now + 60;
-		pr_info("cannon-chg: rest started temp10=%d mv=%d\n", temp,
-			uv / 1000);
-		return 0;
+		if (!ret)
+			owned = true;
+		return ret;
 	}
-	if (!owned || now < check_at)
-		return 0;
-	/* A loaded battery can underestimate SoC; don't resume on that sample. */
-	if (ua < -100000 || ua > 100000) {
+	if (on) {
 		low_since = 0;
+		holding = false;
+		owned = false;
+		if (source_ma > USB_BASE_MA &&
+		    (source_budget() < source_ma || uv >= 4200000 ||
+		     (s1->ctrl & 0x1e) != 0x1a))
+			source_ma = USB_BASE_MA;
+		/* Limit upward steps on all sources, including 3 A Type-C. */
+		if (source_ma > USB_BASE_MA)
+			return apply_budget(s1, min(source_ma, 200 + (s1->aicr >> 2) * 50));
+		return apply_budget(s1, source_ma);
+	}
+	if (!owned)
 		return 0;
-	}
-	rest_pct = percent(uv / 1000);
-	if (rest_pct >= 90) {
-		if (!holding)
-			pr_info("cannon-chg: hold %d%% mv=%d temp10=%d\n",
-				rest_pct, uv / 1000, temp);
-		holding = true;
-	}
-	if (holding && rest_pct > 80) {
-		low_since = 0;
-		return 0;
-	}
 	if (temp < 120 || temp >= GUARD_HOT_RESTART || uv >= 4200000 || (s1->ichg >> 2) > 4 ||
 	    (s1->ctrl & 0x1e) != 0x1a || (s1->stat >> 6) == 1) {
 		low_since = 0;
@@ -349,7 +337,6 @@ static int decide(struct chip_state *s1, u64 now)
 	if (!ret) {
 		holding = false;
 		owned = false;
-		check_at = now + 300;
 		low_since = 0;
 	}
 	return ret;
@@ -358,6 +345,7 @@ static void monitor(struct work_struct *work)
 {
 	struct chip_state st;
 	int ret, previous = status, oldonline = online;
+	int prev_in = input_ua, prev_chg = charge_ua;
 	mutex_lock(&state_lock);
 	ret = bus_open();
 	if (!ret)
@@ -367,8 +355,17 @@ static void monitor(struct work_struct *work)
 	if (!ret) {
 		int result = decide(&st, ktime_get_boottime_seconds());
 
+		if (result && result != -ERANGE && !sample(&st) && st.id == 0x53) {
+			if (apply_budget(&st, USB_BASE_MA))
+				pr_err_ratelimited("cannon-chg: limit rollback failed\n");
+			if ((st.ctrl & 1) && !change_enable(&st, false))
+				owned = true;
+		}
+
 		ret = sample(&st);
 		if (!ret) {
+			input_ua = 100000 + (st.aicr >> 2) * 50000;
+			charge_ua = 100000 + (st.ichg >> 2) * 100000;
 			enabled = st.ctrl & 1;
 			online = !!(st.pwr & 128);
 			status = !online  ? POWER_SUPPLY_STATUS_DISCHARGING :
@@ -385,7 +382,11 @@ static void monitor(struct work_struct *work)
 	}
 	bus_close();
 	if (ret && ret != -ERANGE) {
-		enabled = online = -1;
+		rated_1a = rated_1500ma = false;
+		source_ma = USB_BASE_MA;
+		recover_since = 0;
+		stable_count = 0;
+		enabled = online = input_ua = charge_ua = -1;
 		status = POWER_SUPPLY_STATUS_UNKNOWN;
 		fault = true;
 		low_since = 0;
@@ -395,13 +396,20 @@ static void monitor(struct work_struct *work)
 	error = ret;
 	paused_by_guard = owned;
 	mutex_unlock(&state_lock);
-	if (previous != status || oldonline != online)
+	if (previous != status || oldonline != online ||
+	    prev_in != input_ua || prev_chg != charge_ua)
 		power_supply_changed(charger);
-	queue_delayed_work(system_freezable_wq, &tick, 10 * HZ);
+	queue_delayed_work(system_freezable_wq, &tick,
+			   (source_ma > USB_BASE_MA || ((rated_1a || rated_1500ma) && taper_ma > USB_BASE_MA)) ?
+				   msecs_to_jiffies(100) : 2 * HZ);
 }
 static void stop_guard(void)
 {
+	if (pm_registered)
+		unregister_pm_notifier(&charge_nb);
 	cancel_delayed_work_sync(&tick);
+	if (pm_registered && reset_budget())
+		pr_err("cannon-chg: failed to restore USB budget on exit\n");
 	stop_thermal_guard();
 	if (!IS_ERR_OR_NULL(charger))
 		power_supply_unregister(charger);
@@ -434,6 +442,7 @@ static int start_guard(void)
 			stop_thermal_guard();
 		}
 	}
-	queue_delayed_work(system_freezable_wq, &tick, HZ);
+	pm_registered = !register_pm_notifier(&charge_nb);
+	queue_delayed_work(system_freezable_wq, &tick, 2 * HZ);
 	return 0;
 }
