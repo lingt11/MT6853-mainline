@@ -246,7 +246,7 @@ static int decide(struct chip_state *s1, u64 now)
 
 	/* Preserve the old diagnostic ABI, now reporting the gauge reading. */
 	rest_pct = valid ? pct : -1;
-	check_supply(s1, !bad && in && (s1->pwr & 0x80));
+	check_supply(s1, !!(s1->pwr & 0x80));
 	if (!bad && in && (s1->pwr & 0x80) && !READ_ONCE(suspending))
 		budget = source_budget();
 	if (bad || !valid || !on || fault || READ_ONCE(thermal_inhibit))

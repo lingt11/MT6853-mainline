@@ -14,6 +14,10 @@ module_param(source_ma, int, 0444);
  * Never treat this result alone as permission to draw extra current on a data port.
  * This opt-in is for an independently rated source on this attachment only.
  */
+/* Device policy is independent of one-shot grants and charge state. */
+static bool dedicated_1500ma;
+module_param(dedicated_1500ma, bool, 0400);
+MODULE_PARM_DESC(dedicated_1500ma, "Only for devices restricted to verified 1.5 A supplies");
 static bool rated_1a, rated_1500ma, mivr_latched;
 module_param(rated_1500ma, bool, 0400);
 MODULE_PARM_DESC(rated_1500ma, "Verified 1.5 A SDPNSTD attachment only, no CC advertisement");
@@ -54,7 +58,7 @@ static void check_supply(const struct chip_state *st, bool present)
 		else
 			mivr_latched = true;
 	}
-	if (rated_1a || rated_1500ma) {
+	if (dedicated_1500ma || rated_1a || rated_1500ma) {
 		gadget_state = data_state();
 		if (gadget_state != USB_STATE_CONFIGURED)
 			rated_1a = rated_1500ma = false;
@@ -78,6 +82,10 @@ static int source_budget(void)
 		rated_1500ma = false;
 	if (mivr_latched)
 		return USB_BASE_MA;
+	if (dedicated_1500ma && !rated_1a && (bc12 == 2 || bc12 == 3) &&
+	    cc == 0 && power == 8 && gadget_state == USB_STATE_CONFIGURED &&
+	    mivr_mv >= 4500 && tcpc_read(0x1d) == 0)
+		return 1500;
 	if (rated_1500ma)
 		return 1500;
 	if (rated_1a && bc12 == 3 && gadget_state == USB_STATE_CONFIGURED)

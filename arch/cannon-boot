@@ -49,7 +49,14 @@ for m in cannon_display cannon_cpufreq cannon_soc; do
 	[ -r "/cannon13/$m.ko" ] && [ ! -d "/sys/module/$m" ] && insmod "/cannon13/$m.ko" >>"$LOG" 2>&1
 done
 if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
-	[ ! -d /sys/module/cannon_charge ] && insmod /cannon13/cannon_charge.ko guard=1 >>"$LOG" 2>&1
+	if [ ! -d /sys/module/cannon_charge ]; then
+		if [ -f /etc/cannon-dedicated-1500ma ] &&
+		   grep -aq 'parmtype=dedicated_1500ma:' /cannon13/cannon_charge.ko; then
+			insmod /cannon13/cannon_charge.ko guard=1 dedicated_1500ma=1 >>"$LOG" 2>&1
+		else
+			insmod /cannon13/cannon_charge.ko guard=1 >>"$LOG" 2>&1
+		fi
+	fi
 fi
 
 if [ -d /sys/class/devfreq/13000000.gpu ] && [ ! -d /sys/module/cannon_gpu_temp ] &&
