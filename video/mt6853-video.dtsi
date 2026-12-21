@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/ {
+	vdec_cg: clock-controller@1602f000 {
+		compatible = "mediatek,mt6853-vdec-gates";
+		reg = <0 0x1602f000 0 0x1000>;
+		clocks = <&topckgen 52>;
+		#clock-cells = <1>;
+	};
+
+	vlarb4: larb@1602e000 {
+		compatible = "mediatek,mt6853-smi-larb";
+		reg = <0 0x1602e000 0 0x1000>;
+		mediatek,larb-id = <4>;
+		mediatek,smi = <&smi_common>;
+		clocks = <&topckgen 52>, <&vdec_cg 1>;
+		clock-names = "apb", "smi";
+		power-domains = <&disp_pm 2>;
+	};
+
+	vdec: video-codec@16020000 {
+		compatible = "xiaomi,cannon-vdec";
+		reg = <0 0x16020000 0 0x400>, <0 0x16025000 0 0x1000>;
+		interrupts = <0 426 4>;
+		power-domains = <&disp_pm 2>;
+		mediatek,larb = <&vlarb4>;
+		iommus = <&iommu0 128>, <&iommu0 129>, <&iommu0 130>, <&iommu0 131>, <&iommu0 132>, <&iommu0 133>, <&iommu0 134>, <&iommu0 135>, <&iommu0 136>, <&iommu0 137>, <&iommu0 138>, <&iommu0 139>;
+	};
+};
+
+&disp_pm {
+	power-domain@0 {
+		power-domain@2 {
+			reg = <2>;
+			mediatek,infracfg = <&infracfg>;
+			clocks = <&topckgen 52>, <&vdec_cg 0>, <&vdec_cg 1>;
+			clock-names = "vdec", "vdec-core", "vdec-larb";
+		};
+	};
+};
+
+/ {
+	venc_cg: clock-controller@17000000 {
+		compatible = "mediatek,mt6853-venc-gates";
+		reg = <0 0x17000000 0 0x1000>;
+		clocks = <&topckgen 51>;
+		#clock-cells = <1>;
+	};
+
+	vlarb7: larb@17010000 {
+		compatible = "mediatek,mt6853-smi-larb";
+		reg = <0 0x17010000 0 0x1000>;
+		mediatek,larb-id = <7>;
+		mediatek,smi = <&smi_common>;
+		clocks = <&topckgen 51>, <&venc_cg 1>;
+		clock-names = "apb", "smi";
+		power-domains = <&disp_pm 3>;
+	};
+
+	venc: video-codec@17020000 {
+		compatible = "xiaomi,cannon-venc";
+		reg = <0 0x17020000 0 0x2000>;
+		interrupts = <0 310 4>;
+		power-domains = <&disp_pm 3>;
+		mediatek,larb = <&vlarb7>;
+		iommus = <&iommu0 224>, <&iommu0 225>, <&iommu0 226>, <&iommu0 227>, <&iommu0 228>, <&iommu0 229>, <&iommu0 230>, <&iommu0 231>, <&iommu0 232>;
+	};
+};
+
+&disp_pm {
+	power-domain@0 {
+		power-domain@3 {
+			reg = <3>;
+			mediatek,infracfg = <&infracfg>;
+			clocks = <&topckgen 51>, <&venc_cg 0>, <&venc_cg 1>;
+			clock-names = "venc", "venc-core", "venc-larb";
+		};
+	};
+};
+
+&iommu0 {
+	mediatek,larbs = <&larb0>, <&larb1>, <&cam_larb13>, <&vlarb4>, <&vlarb7>;
+};

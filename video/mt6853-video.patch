@@ -1,0 +1,198 @@
+--- a/include/dt-bindings/power/mt6853-power.h
++++ b/include/dt-bindings/power/mt6853-power.h
+@@ -6,4 +6,7 @@
+ 
+ #define MT6853_POWER_DOMAIN_CAM	1
+ 
++#define MT6853_POWER_DOMAIN_VDEC 2
++#define MT6853_POWER_DOMAIN_VENC 3
++
+ #endif /* _DT_BINDINGS_POWER_MT6853_POWER_H */
+--- a/drivers/pmdomain/mediatek/mt6853-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6853-pm-domains.h
+@@ -55,6 +55,46 @@
+ 				MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
+ 		},
+ 	},
++	[MT6853_POWER_DOMAIN_VDEC] = {
++		.name = "vdec",
++		.sta_mask = BIT(15),
++		.ctl_offs = 0x033c,
++		.pwr_sta_offs = 0x016c,
++		.pwr_sta2nd_offs = 0x0170,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA, BIT(24),
++				MT8192_TOP_AXI_PROT_EN_MM_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(25),
++				MT8192_TOP_AXI_PROT_EN_MM_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_STA1),
++		},
++	},
++	[MT6853_POWER_DOMAIN_VENC] = {
++		.name = "venc",
++		.sta_mask = BIT(17),
++		.ctl_offs = 0x0344,
++		.pwr_sta_offs = 0x016c,
++		.pwr_sta2nd_offs = 0x0170,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA, BIT(26),
++				MT8192_TOP_AXI_PROT_EN_MM_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(27),
++				MT8192_TOP_AXI_PROT_EN_MM_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_STA1),
++		},
++	},
+ 	[MT6853_POWER_DOMAIN_CAM] = {
+ 		.name = "cam",
+ 		.sta_mask = BIT(23),
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -34,6 +34,7 @@
+ obj-$(CONFIG_COMMON_CLK_MT6797_MMSYS) += clk-mt6797-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT6797_VDECSYS) += clk-mt6797-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT6797_VENCSYS) += clk-mt6797-venc.o
++obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-video.o
+ obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-mm.o clk-mt6853-cam.o
+ obj-$(CONFIG_COMMON_CLK_MT2701) += clk-mt2701.o
+ obj-$(CONFIG_COMMON_CLK_MT2701_AUDSYS) += clk-mt2701-aud.o
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6853-video.c
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/platform_device.h>
++
++struct video_gate {
++	struct clk_hw hw;
++	void __iomem *base;
++	u32 mask;
++	u8 set, clear;
++};
++
++/* No is_enabled: register reads require the corresponding domain to be on. */
++static int video_gate_on(struct clk_hw *hw)
++{
++	struct video_gate *g = container_of(hw, struct video_gate, hw);
++	u32 status;
++	int ret;
++
++	writel(g->mask, g->base + g->set);
++	ret = readl_poll_timeout_atomic(g->base, status,
++					(status & g->mask) == g->mask, 1, 100);
++	if (ret)
++		writel(g->mask, g->base + g->clear);
++	return ret;
++}
++
++static void video_gate_off(struct clk_hw *hw)
++{
++	struct video_gate *g = container_of(hw, struct video_gate, hw);
++
++	writel(g->mask, g->base + g->clear);
++	readl(g->base);
++}
++
++static const struct clk_ops video_gate_ops = {
++	.enable = video_gate_on,
++	.disable = video_gate_off,
++};
++
++static int mt6853_video_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	bool enc = of_device_is_compatible(dev->of_node, "mediatek,mt6853-venc-gates");
++	const char *names[] = { enc ? "venc_core" : "vdec_core",
++				enc ? "venc_larb" : "vdec_larb" };
++	const struct clk_parent_data parent = { .index = 0 };
++	struct clk_hw_onecell_data *data;
++	void __iomem *base;
++
++	base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(base))
++		return PTR_ERR(base);
++	data = devm_kzalloc(dev, struct_size(data, hws, ARRAY_SIZE(names)), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	data->num = ARRAY_SIZE(names);
++	for (int i = 0; i < data->num; i++) {
++		struct clk_init_data init = {
++			.name = names[i],
++			.ops = &video_gate_ops,
++			.flags = CLK_IGNORE_UNUSED,
++			.parent_data = &parent,
++			.num_parents = 1,
++		};
++		struct video_gate *g;
++		int ret;
++
++		g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++		if (!g)
++			return -ENOMEM;
++		g->base = base + (!enc && i ? 8 : 0);
++		g->set = enc ? 4 : 0;
++		g->clear = g->set + 4;
++		g->mask = enc && !i ? BIT(4) : BIT(0);
++		g->hw.init = &init;
++		ret = devm_clk_hw_register(dev, &g->hw);
++		if (ret)
++			return ret;
++		data->hws[i] = &g->hw;
++	}
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
++}
++
++static const struct of_device_id mt6853_video_match[] = {
++	{ .compatible = "mediatek,mt6853-vdec-gates" },
++	{ .compatible = "mediatek,mt6853-venc-gates" },
++	{}
++};
++
++static struct platform_driver mt6853_video_driver = {
++	.probe = mt6853_video_probe,
++	.driver = {
++		.name = "mt6853-video-gates",
++		.of_match_table = mt6853_video_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(mt6853_video_driver);
+--- a/drivers/memory/mtk-smi.c
++++ b/drivers/memory/mtk-smi.c
+@@ -323,6 +323,8 @@
+ static const u8 mtk_smi_larb_mt6853_ostd[MTK_LARB_NR_MAX][SMI_LARB_PORT_NR_MAX] = {
+ 	[0] = {0x2, 0x2, 0x28, 0x28},
+ 	[1] = {0x2, 0x18, 0xa, 0xc, 0x28},
++	[4] = { 40, 25, 11, 1, 1, 1, 1, 1, 1, 4, 1, 22 },
++	[7] = { 1, 3, 2, 1, 1, 5, 2, 18, 19, 4, 4, 1, 4 },
+ 	/* MT6853 smi_larb13_init_pair, CAMSV ports 6..8. */
+ 	[13] = { 2, 12, 12, 1, 1, 1, 6, 6, 6, 18, 6, 1 },
+ };
+--- a/drivers/media/platform/cannon-camsv/Kconfig
++++ b/drivers/media/platform/cannon-camsv/Kconfig
+@@ -1,3 +1,12 @@
++config VIDEO_CANNON_VCU
++	tristate "Cannon MT6853 video codec support libraries"
++	depends on ARCH_MEDIATEK && VIDEO_DEV && V4L_MEM2MEM_DRIVERS
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_DMA_CONTIG
++	select VIDEOBUF2_V4L2
++	help
++	  Build support libraries for the external Cannon VCU driver.
++
+ config VIDEO_CANNON_CAMSV
+ 	tristate "Cannon experimental CAMSV bridge"
+ 	depends on ARCH_MEDIATEK && VIDEO_DEV && MEDIA_CONTROLLER
