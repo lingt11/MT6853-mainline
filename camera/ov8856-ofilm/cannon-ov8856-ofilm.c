@@ -309,7 +309,7 @@ static int ofilm_start(struct ofilm *s)
 	ret = ofilm_normal_orientation(s);
 	if (ret)
 		return ret;
-	ret = ofilm_exposure(s, s->exposure->val, s->gain->val, ofilm_write);
+	ret = ofilm_exposure(s, s->exposure->cur.val, s->gain->cur.val, ofilm_write);
 	if (ret)
 		return ret;
 	if (s->bars) {

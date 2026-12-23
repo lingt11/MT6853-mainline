@@ -13,7 +13,7 @@ git diff -- arch/
 
 - `arch/modules.patch.in`、`arch/load-gauge.in`、`arch/load-rng.in` 是模板。
 - `arch/modules.patch`、`arch/load-gauge`、`arch/load-rng` 是当前版本的生成输出，必须一起提交。
-- 不要对历史文档、旧镜像依赖或无关的 Ubuntu/Alpine 回退逻辑做全局版本替换。
+- 不要对历史文档或旧镜像依赖做全局版本替换。
 
 ## Arch 启动文件
 
@@ -61,4 +61,4 @@ patch -p1 --dry-run < arch/modules.patch
 # 应出现 /arch/usr/lib/cannon-<版本>、对应的 modules/gauge/rng 失败标签
 ```
 
-实机 init 与 `ramdisk/init + arch/modules.patch` 在 Arch/Ubuntu/Alpine 相关段落对齐；镜像验证仍需配合私人 boot 回退镜像进行。
+当前 initramfs 只从 userdata 的 `/home/archroot` 启动 Arch。旧 Ubuntu 镜像、旧根分区和 Alpine 不再作为回退；也不再响应 `ubuntu.do-install` 写盘标记。Arch 根目录不可用时，保留 USB ACM 上的启动诊断。实际换用新镜像前保留经过验证的旧 boot 和与其匹配的模块。

@@ -25,3 +25,7 @@ Cannon 原厂把 SDPNSTD（3）归为 NONSTANDARD_CHARGER，设备树中相应�
 仅限始终使用已确认可持续供电 1.5 A 的端口及线缆的设备。存在 /etc/cannon-dedicated-1500ma 时，Arch 的 cannon-boot 会为支持该参数的模块传入 dedicated_1500ma=1。删除该文件并重启可恢复默认策略。该配置跨暂停和重新插拔保留，不识别具体电脑，也不证明端口供电能力。普通 USB 数据口可能不支持此电流，压降保护无法检测接头过热。
 
 在 SDP 或 SDPNSTD、USB 已配置、CC 为 0、端口状态为 0x08、MIVR 阈值至少 4.5 V 时，允许逐步升至 1.5 A。高电压降流、温控和 80%～90% 启停仍生效。MIVR 触发后退回 500 mA，直到检测到断电。检查 dedicated_1500ma 确认配置，实际限流以充电芯片回读为准。
+
+### 闪光灯停机诊断
+
+`shutdown_status` 是最近一次关灯写入及寄存器回读的缓存：`not_checked` 表示尚未检查，`confirmed` 仅表示写入和回读一致，不代表实测灯已熄灭；`unconfirmed` 表示四次尝试后仍未确认。预检失败保留上次结果，重载模块则清空记录。读取不访问 I²C，不等待脉冲。Torch 的 ms 只限制软件请求时长，不是硬件关灯期限；flash/strobe 超时不适用于 torch。停机未确认时，不要继续测试或重载驱动。

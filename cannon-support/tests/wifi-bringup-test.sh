@@ -95,6 +95,17 @@ common_env >/dev/null
 [ "$(grep -c 'NVRAM submitted' "$D/wifi.log")" = 1 ] || { echo 'health repeat wrote NVRAM again'; cat "$D/wifi.log"; exit 1; }
 [ "$(wc -l < "$D/mock.log")" = "$calls_after_first" ] || { echo 'health repeat called external commands'; cat "$D/mock.log"; exit 1; }
 echo 'health repeat ok'
+
+echo '== existing wlan0 with launcher outside expected service'
+launcher_pid=$(cat "$D/launcher.pid")
+printf '0::/system.slice/cannon-wifi.service-debug\n' > "$D/proc/$launcher_pid/cgroup"
+if common_env >/dev/null; then
+  echo 'similar service name unexpectedly accepted'
+  exit 1
+fi
+assert_contains "$D/run/cannon-wifi.state" 'stage=failed'
+assert_contains "$D/run/wifi-state" 'mtk_launcher not in cannon-wifi.service cgroup'
+[ "$(wc -l < "$D/mock.log")" = "$calls_after_first" ] || { echo 'failed health check called external commands'; exit 1; }
 kill_launcher
 
 echo '== stale marker without wlan0'

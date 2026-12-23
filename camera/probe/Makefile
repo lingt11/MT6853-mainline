@@ -3,10 +3,19 @@ obj-m += cannon-cam-overlay.o cannon-cam-probe.o
 $(obj)/cannon-cam-overlay.o: $(obj)/probe-blob.h
 targets += probe-blob.h probe.dtbo
 quiet_cmd_camblob = CAMBLOB $@
-      cmd_camblob = xxd -i -n cam_blob $< | sed "s@unsigned char cam_blob\[\]@static const unsigned char cam_blob[] __aligned(8)@" > $@
+      cmd_camblob = ( tmp=$$(mktemp -d "$@.XXXXXX") && \
+        trap 'rm -rf -- "$$tmp"' EXIT && \
+        trap 'exit 1' HUP INT TERM && \
+        xxd -i -n cam_blob "$<" > "$$tmp/raw" && \
+        sed 's@unsigned char cam_blob\[\]@static const unsigned char cam_blob[] __aligned(8)@' "$$tmp/raw" > "$$tmp/out" && \
+        mv -fT -- "$$tmp/out" "$@" )
 $(obj)/probe-blob.h: $(obj)/probe.dtbo FORCE
 	$(call if_changed,camblob)
 quiet_cmd_camtree = CAMDT $@
-      cmd_camtree = $(objtree)/scripts/dtc/dtc -q -I dts -O dtb -o $@ $<
+      cmd_camtree = ( tmp=$$(mktemp -d "$@.XXXXXX") && \
+        trap 'rm -rf -- "$$tmp"' EXIT && \
+        trap 'exit 1' HUP INT TERM && \
+        $(objtree)/scripts/dtc/dtc -q -I dts -O dtb -o "$$tmp/out" "$<" && \
+        mv -fT -- "$$tmp/out" "$@" )
 $(obj)/probe.dtbo: $(src)/probe.dts FORCE
 	$(call if_changed,camtree)

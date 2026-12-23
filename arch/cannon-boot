@@ -1,5 +1,5 @@
 #!/bin/bash
-# cannon-boot: Ubuntu root PID 1 入口（沿用之前的精简启动方式，不使用 systemd）
+# cannon-boot: Arch 根文件系统早期入口，完成准备后交给 systemd。
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 LOG=/var/log/cannon-boot.log
 mount -o remount,rw,suid / 2>/dev/null || true
@@ -25,27 +25,8 @@ fi
 mountpoint -q /home 2>/dev/null || mount -t ext4 -o rw,nosuid,nodev /dev/sdc59 /home 2>/dev/null
 
 ip link set lo up 2>/dev/null
-# Preserve the initramfs ACM function. Rebind before serial sshd starts.
-if [ "$(uname -r)" = 7.4.0-rc6 ] && [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ]; then
-    /usr/local/lib/cannon-av23/usb-audio >>"$LOG" 2>&1 || say "UAC2 setup failed, retaining ACM"
-    [ -d /sys/module/cannon_bl ] || insmod /usr/local/lib/cannon-av23/cannon_bl.ko >>"$LOG" 2>&1 || say "backlight unavailable"
-fi
-
 # 面板/电源等模块（电池/GPU/按键/触摸已在 initramfs 中加载）
-# Load the #28 LVTS cooling build after CPUFreq. Retain stock telemetry as fallback.
-for m in cannon_display cannon_cpufreq cannon_soc; do
-	# The legacy LK scanout helper cannot bind without a registered
-	# simple-framebuffer driver. Do not probe its MMIO on native DRM.
-	if [ "$m" = cannon_display ] &&
-	   [ ! -d /sys/bus/platform/drivers/simple-framebuffer ]; then
-		continue
-	fi
-	if [ "$m" = cannon_soc ] && [ ! -d /sys/module/cannon_soc ] &&
-	   [ -d /sys/module/cannon_cpufreq ] && [ "$(uname -r)" = 7.4.0-rc6 ] &&
-	   [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ] &&
-	   [ -r /usr/local/lib/cannon-thermal22/cannon_soc.ko ]; then
-		insmod /usr/local/lib/cannon-thermal22/cannon_soc.ko >>"$LOG" 2>&1 || echo "CPU cooling unavailable, trying original telemetry" >>"$LOG"
-	fi
+for m in cannon_cpufreq cannon_soc; do
 	[ -r "/cannon13/$m.ko" ] && [ ! -d "/sys/module/$m" ] && insmod "/cannon13/$m.ko" >>"$LOG" 2>&1
 done
 if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
@@ -57,11 +38,6 @@ if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
 			insmod /cannon13/cannon_charge.ko guard=1 >>"$LOG" 2>&1
 		fi
 	fi
-fi
-
-if [ -d /sys/class/devfreq/13000000.gpu ] && [ ! -d /sys/module/cannon_gpu_temp ] &&
-   [ "$(uname -r)" = 7.4.0-rc6 ] && [ "$(uname -v)" = "#28 SMP PREEMPT Mon Dec 14 22:33:43 CST 2026" ]; then
-    insmod /usr/local/lib/cannon-av23/cannon_gpu_temp.ko >>"$LOG" 2>&1 || say "GPU thermal unavailable"
 fi
 
 # WiFi 硬件/NVRAM 由 cannon-wifi.service 启动；MAC 配置也在该单元中执行。

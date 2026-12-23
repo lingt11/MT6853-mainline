@@ -74,7 +74,17 @@ mtk_pids() {
 }
 mtk_in_service() {
     pid=${1##*/}
-    [ -r "$PROC_DIR/$pid/cgroup" ] && grep -q "$SERVICE_NAME" "$PROC_DIR/$pid/cgroup" 2>/dev/null
+    [ -r "$PROC_DIR/$pid/cgroup" ] &&
+        CANNON_CGROUP_UNIT="$SERVICE_NAME" awk '
+            BEGIN { unit = ENVIRON["CANNON_CGROUP_UNIT"] }
+            /^(0::|[1-9][0-9]*:name=systemd:)\// {
+                sub(/^[^:]*:[^:]*:/, "")
+                n = split($0, dirs, "/")
+                for (i = 1; i <= n; i++)
+                    if (dirs[i] == unit) found = 1
+            }
+            END { exit !found }
+        ' "$PROC_DIR/$pid/cgroup" 2>/dev/null
 }
 read_mac_file() { awk 'NR==1{print tolower($1)}' "$1"; }
 

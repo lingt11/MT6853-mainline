@@ -3,6 +3,7 @@
 import hashlib
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 out = ['/* SPDX-License-Identifier: GPL-2.0-only */',
@@ -31,4 +32,8 @@ for sensor, digest, tables in [
         out.append('static const struct samsung_reg reg_'+name+'[] = {')
         out += ['\t{ 0x%04x, 0x%04x },' % p for p in pairs]
         out.append('};')
-Path(__file__).with_name('standby.h').write_text('\n'.join(out)+'\n')
+target = Path(__file__).with_name('standby.h')
+with tempfile.TemporaryDirectory(prefix='.standby-', dir=target.parent) as work:
+    staged = Path(work) / target.name
+    staged.write_text('\n'.join(out)+'\n')
+    staged.replace(target)

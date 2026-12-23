@@ -23,5 +23,5 @@
 
 1. 自备主线内核源码、厂商 Wi-Fi 源码及固件和 Arch Linux ARM 根文件系统。
 2. 应用 `kernel/cannon.patch`，使用 `kernel/cannon.config` 和 LLVM 构建 ARM64 内核及设备树。用同一内核构建目录编译所有外置模块。
-3. 按 [Arch 部署说明](arch/README.md) 生成启动脚本并安装模块，再安装[用户态支持包](cannon-support/README.md)。
+3. 当前启动只支持 userdata 中的 Arch 根文件系统；按 [Arch 部署说明](arch/README.md) 生成启动脚本并安装模块，再安装[用户态支持包](cannon-support/README.md)。
 4. 同步 initramfs 和根文件系统中的模块，打包 boot 镜像。压缩后的 initramfs 长度须与镜像头及设备树中的地址范围一致。

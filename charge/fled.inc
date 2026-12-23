@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6360 PMU FLED1. Share I2C5 ownership with the charging guard.
- * Writes are bounded pulses; no persistent enable on process exit.
+ * Pulse request duration is bounded in software. A failed shutdown
+ * transaction can leave torch enabled.
  */
 static bool resume_hold;
 module_param(resume_hold, bool, 0400);
 MODULE_PARM_DESC(resume_hold, "Transfer a verified paused guard during live replacement");
+
+enum fled_shutdown_state {
+	FLED_SHUTDOWN_NOT_CHECKED,
+	FLED_SHUTDOWN_CONFIRMED,
+	FLED_SHUTDOWN_UNCONFIRMED,
+};
+
+static enum fled_shutdown_state fled_shutdown_status;
 
 static int fled_write(u8 reg, u8 val)
 {
@@ -47,6 +56,8 @@ static int fled_pulse(bool flash, unsigned int ms)
 		}
 		usleep_range(1000, 2000);
 	}
+	WRITE_ONCE(fled_shutdown_status, off ? FLED_SHUTDOWN_CONFIRMED :
+		   FLED_SHUTDOWN_UNCONFIRMED);
 	if (!off) {
 		pr_err("cannon-fled: shutdown unconfirmed\n");
 		ret = -EIO;
@@ -93,7 +104,22 @@ static ssize_t flash_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(flash);
 
+static ssize_t shutdown_status_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	switch (READ_ONCE(fled_shutdown_status)) {
+	case FLED_SHUTDOWN_CONFIRMED:
+		return sysfs_emit(buf, "confirmed\n");
+	case FLED_SHUTDOWN_UNCONFIRMED:
+		return sysfs_emit(buf, "unconfirmed\n");
+	default:
+		return sysfs_emit(buf, "not_checked\n");
+	}
+}
+static DEVICE_ATTR_RO(shutdown_status);
+
 static struct attribute *fled_attrs[] = {
-	&dev_attr_torch_ms.attr, &dev_attr_flash.attr, NULL
+	&dev_attr_torch_ms.attr, &dev_attr_flash.attr,
+	&dev_attr_shutdown_status.attr, NULL
 };
 ATTRIBUTE_GROUPS(fled);

@@ -16,6 +16,7 @@ MOCK = r'''
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,7 +47,9 @@ struct media_pad {
 	int index;
 };
 struct mock_client { struct device dev; unsigned int addr; };
+struct mock_ctrl { int val; struct { int val; } cur; };
 struct ofilm {
+    struct mock_ctrl *exposure, *gain;
     struct v4l2_subdev sd;
     struct mock_client *client;
     struct { unsigned int num_data_lanes; } csi2;
@@ -70,12 +73,22 @@ static unsigned int calls, fail_on, reset_error;
 static int busy_rail, disable_steps;
 static bool mismatch;
 static struct mock_client client;
+static struct mock_ctrl exposure, gain;
+enum { STANDBY_WRITES = 241, CONTROL_WRITES = 5,
+       START_WRITES = STANDBY_WRITES + CONTROL_WRITES + 1 };
+static const unsigned short control_addrs[CONTROL_WRITES] =
+    { 0x3500, 0x3501, 0x3502, 0x3508, 0x3509 };
+static const unsigned char control_values[CONTROL_WRITES] =
+    { OFILM_EXP_DEFAULT >> 12, (OFILM_EXP_DEFAULT >> 4) & 255,
+      (OFILM_EXP_DEFAULT & 15) << 4, OFILM_GAIN_DEFAULT >> 8,
+      OFILM_GAIN_DEFAULT & 255 };
 static unsigned int reads, write_attempts, table_writes, starts, stops;
 static unsigned int write_fail, read_fail, chip_id, mode_select, orient_fail;
-static unsigned int diagnostic_calls;
-#define to_ofilm(s) ((struct ofilm *)(s))
-#define dev_err(dev, ...) ((void)(dev), diagnostic_calls++)
-#define dev_warn(dev, ...) ((void)(dev), diagnostic_calls++)
+static unsigned int diagnostic_calls, warnings, errors;
+static int standby_error;
+#define to_ofilm(s) ((struct ofilm *)((char *)(s) - offsetof(struct ofilm, sd)))
+#define dev_err(dev, ...) ((void)(dev), errors++, diagnostic_calls++)
+#define dev_warn(dev, ...) ((void)(dev), warnings++, diagnostic_calls++)
 static void mutex_lock(int *lock) { assert(!*lock); *lock = 1; }
 static void mutex_unlock(int *lock) { assert(*lock); *lock = 0; }
 
@@ -98,14 +111,22 @@ static int ofilm_write(void *ctx, unsigned short addr, unsigned char value)
 {
     struct ofilm *s = ctx;
     assert(s->lock && s->clock_on && !reset.value);
+    if (s->streaming && addr == OFILM_MODE_SELECT && !value && standby_error)
+        return standby_error;
     if (++write_attempts == write_fail)
         return -EIO;
     if (addr == OFILM_MODE_SELECT && value == 1)
         starts++;
     else if (s->streaming && addr == OFILM_MODE_SELECT && !value)
         stops++;
-    else
+    else {
+        if (table_writes >= STANDBY_WRITES) {
+            unsigned int i = table_writes - STANDBY_WRITES;
+            assert(i < CONTROL_WRITES);
+            assert(addr == control_addrs[i] && value == control_values[i]);
+        }
         table_writes++;
+    }
     return 0;
 }
 
@@ -113,7 +134,7 @@ static int ofilm_pattern(struct ofilm *s) { assert(s->bars); return -EIO; }
 static int ofilm_normal_orientation(struct ofilm *s)
 {
     assert(s->lock && s->clock_on && !s->streaming);
-    assert(table_writes == 241 && !starts);
+    assert(table_writes == STANDBY_WRITES && !starts);
     return orient_fail ? -EIO : 0;
 }
 
@@ -281,12 +302,16 @@ static struct ofilm fresh(void)
 	busy_rail = -1;
 	mismatch = false;
     client.addr = CANNON_OV8856_I2C_ADDR;
+    exposure = (struct mock_ctrl){ .val = OFILM_EXP_DEFAULT, .cur.val = OFILM_EXP_DEFAULT };
+    gain = (struct mock_ctrl){ .val = OFILM_GAIN_DEFAULT, .cur.val = OFILM_GAIN_DEFAULT };
+    standby_error = 0;
+    warnings = errors = 0;
     reads = write_attempts = table_writes = starts = stops = 0;
     write_fail = read_fail = mode_select = orient_fail = diagnostic_calls = 0;
     chip_id = CANNON_OV8856_CHIP_ID;
 	return (struct ofilm){
 		.client = &client, .csi2 = { .num_data_lanes = 2 },
-		.xclk = &clock,
+		.xclk = &clock, .exposure = &exposure, .gain = &gain,
 		.reset = &reset,
 		.rails = { &rails[0], &rails[1], &rails[2] },
 	};
@@ -364,7 +389,7 @@ static void check_stream(void)
 
     assert(ofilm_s_stream(&s.sd, 1) == -ENOLINK);
     assert(!calls && !reads && !write_attempts);
-    for (unsigned int i = 0; i <= 249; i++) {
+    for (unsigned int i = 0; i < 8 + START_WRITES; i++) {
         int expected = -EIO;
         s = fresh();
         s.pad.pipeline = &primary;
@@ -390,7 +415,7 @@ static void check_stream(void)
             peer.index = 2;
         }
         if (i == 6)
-            assert(table_writes == 241);
+            assert(table_writes == STANDBY_WRITES);
         if (i > 7)
             assert(write_attempts == write_fail && table_writes == write_fail - 1);
         quiescent(&s);
@@ -410,13 +435,45 @@ static void check_stream(void)
     s.pad.remote = &sink;
     s.peer = &peer;
     s.peer_parent = &parent;
+    /* An earlier rejected S_CTRL can leave pending values behind.
+     * On restart, only the previously committed defaults may be written.
+     */
+    exposure.val = OFILM_EXP_DEFAULT + 16;
+    gain.val = OFILM_GAIN_DEFAULT + 2;
     assert(!ofilm_s_stream(&s.sd, 1));
-    assert(s.streaming && !s.lock && starts == 1 && table_writes == 241);
+    assert(s.streaming && !s.lock && starts == 1 && write_attempts == START_WRITES &&
+           table_writes == STANDBY_WRITES + CONTROL_WRITES);
     assert(!ofilm_s_stream(&s.sd, 1) && starts == 1);
     assert(!ofilm_s_stream(&s.sd, 0));
     assert(stops == 1 && !s.streaming && !diagnostic_calls);
     quiescent(&s);
-    puts("stream: pattern rejection and 251 failures leave the sensor off; happy path writes START once");
+    printf("stream: %u startup failure cases leave the sensor off; happy path writes START once\n",
+           8U + START_WRITES + 2U);
+}
+
+static void check_failed_standby(void)
+{
+    /* Only software return codes and retained ownership are modeled. */
+    for (int i = 0; i < 3; i++) {
+        struct ofilm s = fresh();
+
+        assert(!ofilm_power_on(&s));
+        s.streaming = true;
+        standby_error = -EREMOTEIO;
+        reset_error = i == 1;
+        busy_rail = i == 2 ? 2 : -1;
+        assert(ofilm_s_stream(&s.sd, 0) == (i ? -EIO : 0));
+        assert(!s.lock && !s.streaming && !s.clock_on && !s.rate_locked);
+        assert(!stops && warnings == 1 && errors == (unsigned int)(i != 0));
+        if (!i) {
+            assert(disable_steps == 3);
+            quiescent(&s);
+        } else {
+            assert(s.rail_mask == 7 && s.reset_owned == (i == 1));
+            assert(disable_steps == (i == 2 ? 1 : 0));
+        }
+    }
+    puts("streamoff: standby error with successful power-off, reset failure, and top rail failure");
 }
 
 int main(void)
@@ -475,6 +532,7 @@ int main(void)
 	       "voltage/clock mismatch and repeated stop passed\n", steps);
 	check_pipeline();
 	check_stream();
+	check_failed_standby();
 	return 0;
 }
 '''

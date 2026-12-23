@@ -1,22 +1,18 @@
 #!/bin/sh
-mount_ubuntu_loop(){
- image=$1
- target=$2
- loopdev=$(losetup -f 2>/dev/null) || return 1
- case "$loopdev" in /dev/loop[0-9]*) ;; *) return 1;; esac
- # Record ownership only if our attach succeeds.
- losetup "$loopdev" "$image" 2>/dev/null || return 1
- if ! mount -t ext4 -o rw "$loopdev" "$target"; then
-  losetup -d "$loopdev" 2>/dev/null || say "cannot detach $loopdev after mount failure"
-  return 1
- fi
- if [ -x "$target/bin/bash" ] && [ -x "$target/usr/local/sbin/cannon-boot" ] &&
-    grep -q '^ID=ubuntu' "$target/etc/os-release" 2>/dev/null; then
-  return 0
- fi
- say 'image is not Ubuntu, unmounting'
- umount "$target" || fail "cannot unmount invalid Ubuntu image"
- losetup -d "$loopdev" 2>/dev/null || say "cannot detach invalid Ubuntu image $loopdev"
+rootfs_os_allowed(){
+ # Read the last literal ID= line without executing the mounted file.
+ id_lines=$(grep '^ID=' "$1" 2>/dev/null) || return 1
+ os_id=${id_lines##*'
+'}
+ case "$os_id" in
+  ID=arch|'ID="arch"'|"ID='arch'") os_id=arch ;;
+  ID=archarm|'ID="archarm"'|"ID='archarm'") os_id=archarm ;;
+  *) return 1 ;;
+ esac
+ shift
+ for allowed_id do
+  [ "$os_id" = "$allowed_id" ] && return 0
+ done
  return 1
 }
 export PATH=/bin:/sbin
@@ -35,99 +31,34 @@ fail(){
  fi
  while :; do sleep 60; done
 }
-# PID 1 is the only updater. Stage on the destination filesystem and use
-# a stable backup so the next init can recover an interrupted replacement.
-install_legacy_modules(){
- src=$1
- dst=$2
- parent=${dst%/*}
- rel=${dst##*/}
- state="$parent/.cannon-modules-$rel"
- saved="$state/previous/$rel"
- next="$state/new/$rel"
- # Do not follow a stale or unexpected state-directory symlink.
- [ ! -L "$state" ] && [ ! -L "$state/previous" ] || return 1
- if [ ! -e "$dst" ] && [ ! -L "$dst" ] &&
-    { [ -e "$saved" ] || [ -L "$saved" ]; }; then
-  mv "$saved" "$parent/" || return 1
- fi
- # An initramfs may intentionally carry no legacy module tree.
- [ -d "${src%/*}" ] || return 0
- [ -f "$src/modules.dep" ] || return 1
- mkdir -p "$parent" || return 1
- [ -d "$state" ] || (umask 077; mkdir "$state") || return 1
- # Delete any stale candidate left by a previous interrupted copy.
- rm -rf "$state/new" || return 1
- if ! mkdir -p "$next" || ! cp -a "$src/." "$next/"; then
-  rm -rf "$state/new"
-  return 1
- fi
- if [ -e "$dst" ] || [ -L "$dst" ]; then
-  # A previous completed replacement left a backup. Keep it until the
-  # current source has been copied successfully.
-  if ! rm -rf "$state/previous" || ! mkdir "$state/previous" ||
-     ! mv "$dst" "$state/previous/"; then
-   rm -rf "$state/new"
-   return 1
-  fi
- fi
- # Pass the parent as destination; mv computes the leaf name once.
- if [ -e "$dst" ] || [ -L "$dst" ] || ! mv "$next" "$parent/"; then
-  if [ ! -e "$dst" ] && [ ! -L "$dst" ] &&
-     { [ -e "$saved" ] || [ -L "$saved" ]; }; then
-   if ! mv "$saved" "$parent/"; then
-    say "cannot restore $dst; previous modules retained in $saved"
-    return 1
-   fi
-  fi
-  rm -rf "$state/new"
-  return 1
- fi
- # Keep the old tree available even after a successful replacement.
- rm -rf "$state/new"
-}
-mkdir -p /run /home /newroot /lower /volatile
+mkdir -p /run /home
 say "initramfs $(uname -r)"
 sh /usb-init || say "USB setup failed"
-rootid=7ca3889c-8f19-4d72-93b9-efb992b821b7
 homeid=dc86a99c-4ac7-4d47-8c6c-642a8b5dc80c
-probe_boot_disks(){
+probe_userdata(){
  for d in /dev/sd*[0-9] /dev/vd?; do
   [ -b "$d" ] || continue
-  case "$d" in /dev/sd*) grep -Eq '^PARTNAME=(super|userdata)$' "/sys/class/block/${d##*/}/uevent" || continue;; esac
+  case "$d" in /dev/sd*) grep -Eq '^PARTNAME=userdata$' "/sys/class/block/${d##*/}/uevent" || continue;; esac
   case "$(blkid "$d")" in
-   *" UUID=\"$rootid\""*) rootdev=$d;;
    *" UUID=\"$homeid\""*) homedev=$d;;
   esac
  done
 }
-wait_boot_disk(){
- want=$1
+wait_userdata(){
  i=0
  while [ "$i" -lt 14 ]; do
-  probe_boot_disks
-  case "$want" in
-   home) [ -n "$homedev" ] && return 0;;
-   root) [ -n "$rootdev" ] && return 0;;
-  esac
+  probe_userdata
+  [ -z "$homedev" ] || return 0
   i=$((i+1))
   [ "$i" -eq 14 ] || sleep 1
  done
  return 1
 }
-wait_boot_disk home || :
+wait_userdata || :
 [ -b "$homedev" ] || fail 'userdata missing'
-say "root=$rootdev home=$homedev"
+say "home=$homedev"
 mount -t ext4 -o rw,nosuid,nodev "$homedev" /home || fail home
-# 可选的根分区安装步骤：把 /home/ubuntu-root.img 原样写入 root 分区
-if [ -b "$rootdev" ] && [ -f /home/ubuntu.do-install ]; then
- say "installing /home/ubuntu-root.img -> $rootdev"
- dd if=/home/ubuntu-root.img of="$rootdev" bs=1M 2>/dev/null || fail dd
- sync
- mv /home/ubuntu.do-install /home/ubuntu.installed || fail marker
- say "Ubuntu image installed"
-fi
-# 加载基础模块（Ubuntu 与 Alpine 回退都使用）
+# 加载 Arch 启动使用的基础模块
 if insmod /cannon_battery.ko publish=1; then
  say "cannon12: battery uV=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
 else
@@ -190,7 +121,7 @@ prepare_arch_root(){
   fail "$arch_error"
  fi
 }
-if [ -r /home/archroot/etc/os-release ] && grep -Eq '^ID=(arch|archarm)' /home/archroot/etc/os-release 2>/dev/null && [ -x /home/archroot/usr/local/sbin/cannon-boot ]; then
+if rootfs_os_allowed /home/archroot/etc/os-release arch archarm && [ -x /home/archroot/usr/local/sbin/cannon-boot ]; then
  say 'booting Arch rootfs from /home/archroot'
  prepare_arch_root
  cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
@@ -198,76 +129,4 @@ if [ -r /home/archroot/etc/os-release ] && grep -Eq '^ID=(arch|archarm)' /home/a
  for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
  exec switch_root /arch /usr/local/sbin/cannon-boot
 fi
-# Arch and a requested loop image do not depend on the legacy partition.
-# If userdata enumerated first, give a late legacy partition its own window.
-if [ ! -b "$rootdev" ] && [ ! -f /home/ubuntu.use-image ]; then
- wait_boot_disk root || :
-fi
-[ -b "$rootdev" ] || [ -f /home/ubuntu.use-image ] || fail "Arch unavailable and no legacy root"
-ubuntu_ok=0
-if [ -f /home/ubuntu.use-image ]; then
- if mount_ubuntu_loop /home/ubuntu-root.img /newroot; then
-  ubuntu_ok=1
- else
-  say 'mount Ubuntu image failed'
- fi
-else
- if mount -t ext4 -o rw "$rootdev" /newroot; then
-  if [ -x /newroot/bin/bash ] && [ -x /newroot/usr/local/sbin/cannon-boot ] && grep -Eq '^ID=(ubuntu|arch|archarm)' /newroot/etc/os-release 2>/dev/null; then
-   ubuntu_ok=1
-  else
-   say 'root filesystem is not Ubuntu or Arch, unmounting'
-   umount /newroot || fail "cannot unmount rejected legacy root"
-  fi
- else
-  say "mount $rootdev failed"
- fi
-fi
-if [ "$ubuntu_ok" = 1 ]; then
- release=$(uname -r)
- install_legacy_modules "/modules/lib/modules/$release" "/newroot/lib/modules/$release" ||
-  say "modules update failed for $release"
- mkdir -p /newroot/home
- mount --move /home /newroot/home || mount --bind /home /newroot/home || fail home-move
- rm -rf /newroot/cannon13
- mkdir -p /newroot/cannon13
- cp -a /wifi13/. /newroot/cannon13/ || fail wifi13
- if [ -d /sys/module/cannon_battery ] && insmod /newroot/cannon13/cannon_charge.ko guard=1; then
-  insmod /v24/cannon_gauge.ko || say "battery extension unavailable"
- fi
- for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
- if [ -x /newroot/usr/bin/python3 ]; then
-  if [ -c /newroot/dev/rtc0 ]; then
-   chroot /newroot /usr/bin/python3 /cannon13/clock boot || say "RTC fallback"
-  fi
-  if [ -s /newroot/etc/wifi-mac ]; then
-   chroot /newroot /usr/bin/python3 /cannon13/mac config || say "MAC config fallback"
-  fi
- fi
- say "switch_root to rootfs"
- exec switch_root /newroot /usr/local/sbin/cannon-boot
-fi
-# 回退：沿用 v20 的 Alpine overlay 启动
-say 'falling back to Alpine root'
-# A requested Ubuntu image bypasses the legacy wait. Only after that
-# path fails, let a late root partition become available for Alpine.
-if [ ! -b "$rootdev" ]; then
- rootdev=
- wait_boot_disk root || :
-fi
-[ -b "$rootdev" ] || fail "legacy Alpine root missing"
-mount -t ext4 -o ro,noload "$rootdev" /lower || fail ext4
-[ -x /lower/bin/busybox ] && [ -f /lower/etc/alpine-release ] && [ -x /lower/init ] || fail identity
-mount -t tmpfs -o size=48m tmpfs /volatile || fail tmpfs
-mkdir -p /volatile/upper /volatile/work
-mount -t overlay overlay -o lowerdir=/lower,upperdir=/volatile/upper,workdir=/volatile/work /newroot || fail overlay
-mkdir -p /newroot/home /newroot/dev /newroot/sys /newroot/proc /newroot/run
-mount --bind /home /newroot/home || fail home-bind
-mkdir -p /newroot/cannon13
-cp -a /wifi13/. /newroot/cannon13/ || fail wifi13
-cp /cannon-stage2 /newroot/cannon-stage2 || fail stage2
-chmod 755 /newroot/cannon-stage2
-chroot /newroot /bin/busybox sh -c 'test -x /init && /bin/busybox cat /etc/alpine-release' || fail chroot
-say 'switch_root to Alpine fallback'
-for d in sys proc dev; do mount --move /$d /newroot/$d || fail "move $d"; done
-exec switch_root /newroot /bin/busybox sh /cannon-stage2
+fail 'Arch root unavailable: check /home/archroot'

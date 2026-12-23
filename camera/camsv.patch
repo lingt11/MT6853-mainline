@@ -37,7 +37,7 @@
 +obj-$(CONFIG_VIDEO_CANNON_CAMSV) += camsv-frame.o
 --- /dev/null
 +++ b/drivers/media/platform/cannon-camsv/camsv-v4l2.c
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,600 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Software-only capture bridge. No DT match and no default producer. */
 +#include <linux/kref.h>
@@ -155,9 +155,18 @@
 +			camsv_finish(c->slot, epoch, !drain, &ok);
 +			running = READ_ONCE(c->running);
 +			if (drain) {
-+				/* No later bridge code may access backend-retained state. */
-+				ops->quarantine(c->dev, c->slot, c->frame);
++				struct cannon_frame *frame;
++				struct camsv_slot *slot;
++				unsigned long flags;
++
++				/* Exclude STREAMOFF's abort across ownership transfer. */
++				spin_lock_irqsave(&c->qlock, flags);
++				frame = c->frame;
++				slot = c->slot;
++				c->frame = NULL;
 +				c->slot = NULL;
++				spin_unlock_irqrestore(&c->qlock, flags);
++				ops->quarantine(c->dev, slot, frame);
 +				ret = drain;
 +			} else if (!running && (ret == -ECANCELED || (!ret && ok))) {
 +				/* STREAMOFF already owns the rest of the queued buffers. */
@@ -293,6 +302,7 @@
 +static int cannon_start(struct vb2_queue *q, unsigned int count)
 +{
 +	struct cannon_capture *c = vb2_get_drv_priv(q);
++	struct v4l2_subdev_format fmt = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
 +	int ret = -ENOLINK;
 +
 +	if (!c->ready || !c->sensor || !count || c->dying || READ_ONCE(c->fault))
@@ -308,6 +318,18 @@
 +			&c->rx_pad[0], &c->rx_pad[1], &c->sink, c->cfg->endpoint);
 +	if (ret)
 +		goto error;
++	/* Match the active sensor format before opening the hardware backend. */
++	fmt.pad = c->sensor->entity.pads[0].index;
++	ret = v4l2_subdev_call_state_active(c->sensor, pad, get_fmt, &fmt);
++	if (ret)
++		goto error;
++	if (fmt.format.code != MEDIA_BUS_FMT_SBGGR10_1X10 ||
++	    fmt.format.width != c->cfg->width ||
++	    fmt.format.height != c->cfg->height ||
++	    fmt.format.field != V4L2_FIELD_NONE) {
++		ret = -EINVAL;
++		goto error;
++	}
 +	if (camsv_open(c->slot, 1, 1) != CAMSV_OK) {
 +		ret = -EBUSY;
 +		goto error;
@@ -345,10 +367,13 @@
 +{
 +	struct cannon_capture *c = vb2_get_drv_priv(q);
 +	unsigned int ok;
++	unsigned long flags;
 +
 +	WRITE_ONCE(c->running, false);
-+	if (c->stream_open)
++	spin_lock_irqsave(&c->qlock, flags);
++	if (c->stream_open && c->frame)
 +		cannon_frame_abort(c->frame);
++	spin_unlock_irqrestore(&c->qlock, flags);
 +	cancel_work_sync(&c->work);
 +	if (c->stream_open && c->slot) {
 +		camsv_stop(c->slot);
@@ -400,6 +425,7 @@
 +	f->fmt.pix = (struct v4l2_pix_format) {
 +		.width = c->cfg->width, .height = c->cfg->height,
 +		.pixelformat = c->cfg->fourcc, .field = V4L2_FIELD_NONE,
++		.colorspace = V4L2_COLORSPACE_RAW,
 +		.bytesperline = c->cfg->bytesperline, .sizeimage = c->cfg->sizeimage,
 +	};
 +	return 0;
