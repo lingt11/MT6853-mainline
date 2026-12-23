@@ -1,0 +1,17 @@
+[Unit]
+Description=Cannon on-demand VCU decoder
+Requires=cannon-v4l2.service
+After=cannon-v4l2.service
+ConditionPathExists=/opt/cannon-player/vdec/input.mp4
+
+[Service]
+Type=notify
+NotifyAccess=all
+WorkingDirectory=/opt/cannon-player/vdec
+ExecStartPre=/usr/bin/python3 -I ./avc-info.py input.mp4
+ExecStart=/usr/bin/bash ./codec-job.sh serve-once
+PrivateMounts=yes
+LimitCORE=0
+KillMode=mixed
+TimeoutStartSec=15
+TimeoutStopSec=70

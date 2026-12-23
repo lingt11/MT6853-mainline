@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* One-shot MT6853 vpud capability exchange. Explicit opt-in for a fixed test frame. */
+/* MT6853 vpud capabilities, preset encoder bootstrap and bounded IDR diagnostics. */
+#include <linux/unaligned.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/miscdevice.h>
@@ -16,6 +17,7 @@ struct packet {
 	u32 len;
 	u32 payload[20];
 };
+#include "bars_sample.h"
 #include "vcu_trace.h"
 static_assert(sizeof(struct packet) == 88);
 #define SEND _IOW('v', 0, struct packet)
@@ -23,13 +25,24 @@ static_assert(sizeof(struct packet) == 88);
 #define GET_LOG _IOW('v', 11, char[1024])
 static void *shared, *shadow;
 #include "vdec_test.h"
+static int parsed;
+#include "vdec_rate.h"
 #include "vdec_live.h"
 static unsigned long daemon_base;
 static DECLARE_WAIT_QUEUE_HEAD(queue);
 static atomic_t sent[2] = { ATOMIC_INIT(0), ATOMIC_INIT(0) };
 static u32 instance[2];
-static int ready, answered, closed, parsed;
+static int ready, answered, closed;
+#include "vdec_submit.h"
 module_param(closed, int, 0444);
+static bool sizes;
+module_param(sizes, bool, 0400);
+
+static u32 query_id(bool enc)
+{
+	return (enc ? 0 : 8) + sizes;
+}
+
 static bool configure;
 static int configured;
 module_param(configure, bool, 0400);
@@ -82,6 +95,7 @@ static long reply(const struct packet *p)
 	int enc = p->id >= 14;
 	unsigned long base, off;
 	int i, count = 0;
+	u32 stride = sizes ? 36 : 12;
 
 	if (p->len > sizeof(p->payload))
 		return -EINVAL;
@@ -113,7 +127,7 @@ static long reply(const struct packet *p)
 		return 0;
 	}
 	if (p->len < 36 || w[0] != (enc ? 0xd004 : 0xb006) || w[1] ||
-	    w[4] != (enc ? 0 : 8) || !atomic_read(&sent[enc])) {
+	    w[4] != query_id(enc) || !atomic_read(&sent[enc])) {
 		pr_info_ratelimited(
 			"cannon-vcu: unexpected id=%d len=%u msg=%x status=%d\n",
 			p->id, p->len, w[0], w[1]);
@@ -122,14 +136,21 @@ static long reply(const struct packet *p)
 	/* Never use AP address fields from a user reply as pointers. */
 	base = READ_ONCE(daemon_base);
 	off = (unsigned long)w[8] - base;
-	if (!base || off > SHARED_SIZE - (enc ? 64 : 128) * 12 || (off & 3))
+	if (!base || off > SHARED_SIZE - (enc ? 64 : 128) * stride || (off & 3))
 		return -ERANGE;
 	for (i = 0; i < (enc ? 64 : 128); i++) {
-		u32 *fmt = shared + off + i * 12;
+		u32 *fmt = shared + off + i * stride;
 		u32 code = READ_ONCE(fmt[0]);
 
-		if (!code)
+		if (!code || code == U32_MAX)
 			continue;
+		if (sizes) {
+			pr_info("cannon-vcu: sizes %s %p4cc profile=%x level=%x w=%u..%u/%u h=%u..%u/%u\n",
+				enc ? "enc" : "dec", &code, fmt[1], fmt[2],
+				fmt[3], fmt[4], fmt[5], fmt[6], fmt[7], fmt[8]);
+			count++;
+			continue;
+		}
 		if (!enc || READ_ONCE(fmt[1]) == 1)
 			pr_info("cannon-vcu: %s %p4cc type=%u planes=%u\n",
 				enc ? "enc" : "dec", &code, READ_ONCE(fmt[1]),
@@ -152,6 +173,8 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	struct packet p;
 	int enc;
 
+	if (live && cmd == _IO('v', 0xf0))
+		return arm_mv();
 	if (init_h264 && (cmd == _IOWR('v', 4, struct mem_req) ||
 			  cmd == _IOWR('v', 5, struct mem_req))) {
 		struct mem_req r;
@@ -196,8 +219,12 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		if (!p.id)
 			return reply(&p);
 		enc = p.id >= 14;
-		if (live && p.id == 2 && p.len >= 16 && p.payload[0] == 0xc000)
-			return dec_wait(&p, ptr);
+		if (live && p.id == 2 && p.len >= 16 && p.payload[0] == 0xc000) {
+			ret = dec_wait(&p, ptr);
+			if (m2m_decode && (ret || p.payload[1]))
+				cancel_decode();
+			return ret;
+		}
 		if (live && p.id == 2 &&
 		    (p.payload[0] == 0xc003 || p.payload[0] == 0xc004))
 			return 0;
@@ -209,9 +236,45 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 				   0x1af8;
 
 			pr_info_ratelimited(
-				"cannon-vcu: parse=%d flags=%x pic=%ux%u buf=%ux%u size=%u,%u\n",
+				"cannon-vcu: parse=%d flags=%x pic=%ux%u buf=%ux%u size=%u,%u layout=%x fmt=%x\n",
 				p.payload[1], pic[-49], pic[0], pic[1], pic[2],
-				pic[3], pic[4], pic[5]);
+				pic[3], pic[4], pic[5], pic[13], pic[14]);
+			if ((m2m_decode || frames) && live) {
+				unsigned int n = READ_ONCE(delivered);
+				if (p.id != 2 || p.len < 16 || p.payload[1] ||
+				    p.payload[2] != 0x100 ||
+				    !dec_layout_ok(pic, !READ_ONCE(parsed)) ||
+				    (pic[13] & 7) || n >= decode_limit()) {
+					if (m2m_decode) {
+						WRITE_ONCE(cancelled, true);
+						wake_up_all(&queue);
+					}
+					return wait_event_interruptible(queue, false);
+				}
+				if (READ_ONCE(parsed)) {
+					if (READ_ONCE(completed) != n + 1 ||
+					    pic[-49] ||
+					    atomic_cmpxchg(&sent[0], 3, 4) != 3)
+						return 0;
+					dma_rmb();
+					if (!m2m_decode)
+						deliver_mt21(n);
+					if (m2m_decode || n + 1 == frames)
+						dec_elapsed_us =
+							(ktime_get_ns() -
+							 dec_start_ns) /
+							1000;
+					smp_store_release(&delivered, n + 1);
+					if (m2m_decode)
+						wake_up_all(&queue);
+					if (n + 1 == decode_limit())
+						return wait_event_interruptible(
+							queue, false);
+					atomic_set(&sent[0], 2);
+					wake_up_interruptible(&queue);
+					return 0;
+				}
+			}
 			if (!p.payload[1] && !READ_ONCE(parsed)) {
 				WRITE_ONCE(parsed, 1);
 				wake_up_interruptible(&queue);
@@ -266,11 +329,11 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		    READ_ONCE(ready) &&
 			    (!atomic_read(&sent[enc]) ||
 			     (decode && !enc && atomic_read(&sent[0]) == 2 &&
-			      READ_ONCE(parsed)) ||
+			      READ_ONCE(parsed) && access_unit_ready()) ||
 			     (enc && atomic_read(&sent[1]) == 2 &&
 			      READ_ONCE(configured)) ||
 			     (atomic_read(&sent[enc]) == 1 &&
-			      READ_ONCE(instance[enc])))))
+			      READ_ONCE(instance[enc]) && access_unit_ready()))))
 		return -ERESTARTSYS;
 	if (!atomic_read(&sent[enc]))
 		msleep(30);
@@ -281,16 +344,33 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			if (atomic_cmpxchg(&sent[0], 2, 3) == 2) {
 				u8 *vsi = shared + vsi_offset;
 
-				*(u32 *)(vsi + 0x1a34) = 0;
-				*(u64 *)(vsi + 0x1ac8) = 0x500;
-				*(u64 *)(vsi + 0x1ad0) = 0x600;
-				*(u32 *)(vsi + 0x1af0) = 4;
+				if (frames || m2m_decode) {
+					if (delivered && dec_rearm()) {
+						if (m2m_decode)
+						cancel_decode();
+					pr_err("cannon-vcu: rearm failed\n");
+						return wait_event_interruptible(
+							queue, false);
+					}
+					ret = prepare_picture(delivered);
+					if (ret) {
+						if (m2m_decode)
+							cancel_decode();
+						return ret;
+					}
+					if (!delivered)
+						dec_start_ns = ktime_get_ns();
+				} else {
+					*(u32 *)(vsi + 0x1a34) = 0;
+					*(u64 *)(vsi + 0x1ac8) = 0x500;
+					*(u64 *)(vsi + 0x1ad0) = 0x600;
+					*(u32 *)(vsi + 0x1af0) = 4;
+				}
 				p = (struct packet){
 					.id = 2,
 					.len = 24,
 					.payload = { 0xa001, instance[0],
-						     bars_full_h264_len, SZ_64K,
-						     0, 0 }
+						     dec_len, dec_block, 0, 0 }
 				};
 				return copy_to_user(ptr, &p, sizeof(p)) ?
 					       -EFAULT :
@@ -306,9 +386,24 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			return copy_to_user(ptr, &p, sizeof(p)) ? -EFAULT : 0;
 		}
 		if (configure && enc && !READ_ONCE(configured)) {
-			const u32 config[] = { 6,  1000000, 320, 240, 320, 256,
-					       30, 30,	    30,	 0,   9,   0,
-					       30, 0,	    1,	 0 };
+			const u32 config[] = { 6,
+					       rate,
+					       width,
+					       height,
+					       width,
+					       ALIGN(height, 32),
+					       30,
+					       30,
+					       30,
+					       0,
+					       height == 2160 ? 15 :
+					       height == 1080 ? 11 :
+								9,
+					       0,
+					       30,
+					       0,
+					       1,
+					       0 };
 			unsigned long off = (unsigned long)instance[1] -
 					    READ_ONCE(daemon_base);
 
@@ -352,7 +447,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	p = (struct packet){
 		.id = enc ? 14 : 1,
 		.len = 24,
-		.payload = { enc ? 0xc004 : 0xa006, enc ? 0 : 8, 0x100, 0,
+		.payload = { enc ? 0xc004 : 0xa006, query_id(enc), 0x100, 0,
 			     0x200, 0 },
 	};
 	if (init_h264)
@@ -364,9 +459,31 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	return copy_to_user(ptr, &p, sizeof(p)) ? -EFAULT : 0;
 }
 
+/* Only transfer ownership after vpud and all its mappings are gone. */
+static int vcu_open(struct inode *inode, struct file *file)
+{
+	guard(mutex)(&pool_mutex);
+	if (lazy_decode && smp_load_acquire(&activated) != 1)
+		return -EAGAIN;
+	if (claimed)
+		return -EBUSY;
+	users++;
+	return 0;
+}
+
+static int vcu_release(struct inode *inode, struct file *file)
+{
+	guard(mutex)(&pool_mutex);
+	users--;
+	return 0;
+}
+
 static const struct file_operations ops = {
+	.open = vcu_open,
+	.release = vcu_release,
 	.owner = THIS_MODULE,
 	.read = read_result,
+	.write = upload_frames,
 	.mmap = map_shared,
 	.unlocked_ioctl = vcu_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
@@ -381,12 +498,30 @@ static int __init start(void)
 {
 	int ret;
 
-	if ((decode &&
+	if (negotiate && (!lazy_decode || height != 240))
+		return -EINVAL;
+	if (lazy_decode && !m2m_decode)
+		return -EINVAL;
+	if ((inter && !m2m_decode) || (m2m_decode && (!live || frames > INT_MAX)) ||
+	    (uhd_clock && (!live || !stock_clock || (!negotiate && height != 2160))) ||
+	    (sizes && init_h264) ||
+	    (decode &&
 	     (!trace_frame || !init_h264 || configure || encode || header)) ||
 	    (encode && (!configure || !trace_frame || !init_h264 || header)) ||
 	    (live &&
 	     (!decode || !init_h264 || !trace_frame || encode || header)))
 		return -EINVAL;
+	if (height != 240 && !(live && (frames || m2m_decode)) &&
+	    (!trace_frame || !init_h264 || !configure || decode || encode ||
+	     frames))
+		return -EINVAL;
+	if (stock_clock)
+		vcore_uv = read_core_uv();
+	ret = select_profile();
+	if (ret)
+		return ret;
+	if (live)
+		select_decode_profile();
 	shared = vmalloc_user(SHARED_SIZE);
 	if (!shared)
 		return -ENOMEM;
@@ -398,11 +533,36 @@ static int __init start(void)
 		}
 	}
 	ret = init_h264 ? pool_open() : 0;
-	if (!ret && live)
+	if (!ret && live && !lazy_decode)
 		ret = dec_setup();
+	if (!ret && (frames || m2m_decode)) {
+		if ((!encode && !live) ||
+		    (!m2m_decode && frames > (live ? DEC_BATCH_MAX : BATCH_MAX)))
+			ret = -EINVAL;
+		else {
+			upload_limit = m2m_decode ?
+					       0 :
+					       frames * (live ? dec_block :
+								NV12_BYTES);
+			input_frames =
+				vzalloc(negotiate ? SZ_1M :
+						m2m_decode ? dec_block : upload_limit);
+			if (!m2m_decode)
+				encoded_frames = vzalloc(
+					live ? frames * MT21_FRAME : SZ_8M);
+			if (!input_frames || (!m2m_decode && !encoded_frames))
+				ret = -ENOMEM;
+		}
+	}
+	/* Eager mode reserves all banks before publishing the device. */
+	if (!ret && m2m_decode && !lazy_decode)
+		ret = reserve_decode_banks();
+	init_copies();
 	if (!ret)
 		ret = misc_register(&vcu);
 	if (ret) {
+		vfree(input_frames);
+		vfree(encoded_frames);
 		vfree(shadow);
 		dec_shutdown();
 		pool_close();
@@ -414,6 +574,10 @@ static int __init start(void)
 static void __exit stop(void)
 {
 	misc_deregister(&vcu);
+	put_pid(decoder_client);
+	drain_copies();
+	vfree(input_frames);
+	vfree(encoded_frames);
 	vfree(shadow);
 	if (dec_shutdown())
 		pool_close();
@@ -422,4 +586,4 @@ static void __exit stop(void)
 module_init(start);
 module_exit(stop);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Cannon bounded VCU format query, diagnostic only");
+MODULE_DESCRIPTION("Cannon VCU capability and H.264 preset diagnostic");

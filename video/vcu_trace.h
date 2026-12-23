@@ -38,7 +38,11 @@ static int trace_commands(void __user *ptr)
 			histogram[2], histogram[3], histogram[4], histogram[5],
 			histogram[6], histogram[7]);
 		WRITE_ONCE(captured, list->count);
-		if (encode) {
+		if (!encode && frame_bs && !header) {
+			guard(mutex)(&pool_mutex);
+			if (!setup_valid)
+				setup_valid = !check_frame(list);
+		} else if (encode) {
 			int rc = encode_one(list);
 			pr_info("cannon-vcu: frame result=%d\n", rc);
 		}
@@ -61,7 +65,8 @@ static int bars(struct packet *p, u32 handle)
 	int i;
 
 	guard(mutex)(&pool_mutex);
-	if (used > ARRAY_SIZE(slots) - 3 || total > SZ_32M - SZ_2M)
+	if (used > ARRAY_SIZE(slots) - 3 ||
+	    total > pool_limit - y_alloc - uv_alloc - bs_alloc)
 		return -ENOMEM;
 	y = &slots[used];
 	uv = y + 1;
@@ -69,7 +74,7 @@ static int bars(struct packet *p, u32 handle)
 	for (i = 0; i < 3; i++) {
 		struct slot *s = &slots[used];
 
-		s->bytes = i == 2 ? SZ_1M : SZ_128K;
+		s->bytes = i == 2 ? bs_alloc : (i == 1 ? uv_alloc : y_alloc);
 		s->cpu = dma_alloc_coherent(pool_dev, s->bytes, &s->addr,
 					    GFP_KERNEL);
 		if (!s->cpu)
@@ -77,11 +82,12 @@ static int bars(struct packet *p, u32 handle)
 		total += s->bytes;
 		used++;
 	}
-	for (i = 0; i < 320 * 256; i++) {
-		const u8 *c = colors[(i % 320) / 40];
+	for (i = 0; i < width * ALIGN(height, 32); i++) {
+		const u8 *c = colors[(i % width) / (width / 8)];
 
 		((u8 *)y->cpu)[i] = c[0];
-		((u8 *)uv->cpu)[i] = c[1 + (i & 1)];
+		if (i < width * ALIGN(height, 32) / 2)
+			((u8 *)uv->cpu)[i] = c[1 + (i & 1)];
 	}
 	frame_y = y;
 	frame_uv = uv;
@@ -89,9 +95,10 @@ static int bars(struct packet *p, u32 handle)
 	*p = (struct packet){
 		.id = 15,
 		.len = 64,
-		.payload = { 0xc002, handle, y->addr, uv->addr, 0, 320 * 256,
-			     320 * 128, 0, bs->addr, bs->bytes, 0, 0, 0,
-			     U32_MAX, U32_MAX, 0x302 },
+		.payload = { 0xc002, handle, y->addr, uv->addr, 0,
+			     width * ALIGN(height, 32),
+			     width * ALIGN(height, 32) / 2, 0, bs->addr,
+			     bs->bytes, 0, 0, 0, U32_MAX, U32_MAX, 0x302 },
 	};
 	if (header) {
 		p->payload[15] = 0x200;

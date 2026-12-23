@@ -1,0 +1,15 @@
+[Unit]
+Description=Cannon V4L2 codec frontends
+After=systemd-modules-load.service
+ConditionPathExists=/opt/cannon-player/vdec/cannon_venc.ko
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/cannon-player/vdec
+ExecCondition=/usr/bin/grep -q " #152 " /proc/version
+ExecStart=/usr/bin/bash ./frontend.sh start
+ExecStop=/usr/bin/bash ./frontend.sh stop
+
+[Install]
+WantedBy=multi-user.target

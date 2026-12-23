@@ -22,6 +22,7 @@ static struct slot {
 	bool retired, scratch;
 } slots[64];
 static unsigned int used, total;
+static unsigned int pool_limit = SZ_32M;
 static DEFINE_MUTEX(pool_mutex);
 
 static int pool_open(void)
@@ -77,7 +78,7 @@ static long pool_request(unsigned int cmd, void __user *ptr)
 	if (!req.len || req.len > SZ_16M || used == ARRAY_SIZE(slots))
 		return -EINVAL;
 	size = PAGE_ALIGN(req.len);
-	if (total + size > SZ_32M)
+	if (total + size > pool_limit)
 		return -ENOMEM;
 	s = &slots[used];
 	s->bytes = size;
