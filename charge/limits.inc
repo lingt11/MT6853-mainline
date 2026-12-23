@@ -1,5 +1,6 @@
 /* MT6360 PMU selectors are in bits 7:2. Keep the other bits intact. */
 #define USB_BASE_MA 500
+#define DEDICATED_MAX_MA 1200
 static int cc_status = -1, port_status = -1, bc12 = -1;
 static int source_ma = USB_BASE_MA;
 static bool suspending, pm_registered;
@@ -17,7 +18,7 @@ module_param(source_ma, int, 0444);
 /* Device policy is independent of one-shot grants and charge state. */
 static bool dedicated_1500ma;
 module_param(dedicated_1500ma, bool, 0400);
-MODULE_PARM_DESC(dedicated_1500ma, "Only for devices restricted to verified 1.5 A supplies");
+MODULE_PARM_DESC(dedicated_1500ma, "Only for devices restricted to verified 1.2 A supplies (legacy parameter name)");
 static bool rated_1a, rated_1500ma, mivr_latched;
 module_param(rated_1500ma, bool, 0400);
 MODULE_PARM_DESC(rated_1500ma, "Verified 1.5 A SDPNSTD attachment only, no CC advertisement");
@@ -85,7 +86,7 @@ static int source_budget(void)
 	if (dedicated_1500ma && !rated_1a && (bc12 == 2 || bc12 == 3) &&
 	    cc == 0 && power == 8 && gadget_state == USB_STATE_CONFIGURED &&
 	    mivr_mv >= 4500 && tcpc_read(0x1d) == 0)
-		return 1500;
+		return DEDICATED_MAX_MA;
 	if (rated_1500ma)
 		return 1500;
 	if (rated_1a && bc12 == 3 && gadget_state == USB_STATE_CONFIGURED)
@@ -154,6 +155,7 @@ static int apply_budget(struct chip_state *st, int ma)
 {
 	int ret, input = (ma - 100) / 50;
 	int charge = (min(ma, 1500) - 100) / 100;
+	int pwr;
 
 	/* Never override a lower boot/firmware limit on an unknown port. */
 	if (ma == USB_BASE_MA) {
@@ -170,8 +172,17 @@ static int apply_budget(struct chip_state *st, int ma)
 	if (!ret)
 		ret = update_selector(st, 0x17, &st->ichg, charge);
 	if (ret || !same_path(st)) {
+		pwr = get_reg(0xe0);
 		pr_warn_ratelimited("cannon-chg: budget check failed at %d mA, pwr=%02x->%02x aicr=%02x ichg=%02x\n",
-				    ma, st->pwr, get_reg(0xe0), get_reg(0x13), get_reg(0x17));
+				    ma, st->pwr, pwr, get_reg(0x13), get_reg(0x17));
+		if ((st->pwr & BIT(6)) || (pwr >= 0 && (pwr & BIT(6)))) {
+			mivr_latched = true;
+			rated_1a = rated_1500ma = false;
+			source_ma = USB_BASE_MA;
+			pr_warn_ratelimited("cannon-chg: MIVR at %d mA, fallback to %d mA\n",
+					    ma, USB_BASE_MA);
+			return -ERANGE;
+		}
 		/* The monitor resamples before reverting both selectors. */
 		return -EIO;
 	}

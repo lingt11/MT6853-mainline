@@ -76,7 +76,7 @@ int main(void){
  assert(!decide(&s,610)&&s.aicr==34);
  data=7;
  for(int i=0;i<24;i++)assert(!decide(&s,610));
- assert(s.aicr==114 && s.ichg==56);
+ assert(s.aicr==90 && s.ichg==44);
  regs[0xe0]=192;s.pwr=192;assert(!decide(&s,610)&&mivr_latched&&s.aicr==34);
  regs[0xe0]=128;s.pwr=128;assert(!decide(&s,610)&&source_budget()==500);
  regs[0xe0]=0;s.pwr=0;values[0]=0;assert(!decide(&s,610)&&!mivr_latched);
@@ -86,9 +86,9 @@ int main(void){
  values[4]=80;
  for(clock_sec=613;clock_sec<673;clock_sec++)assert(!decide(&s,clock_sec)&&s.ctrl==26);
  assert(!decide(&s,673)&&s.ctrl==27);
- assert(dedicated_1500ma && source_budget()==1500);
+ assert(dedicated_1500ma && source_budget()==1200);
  for(int i=0;i<24;i++)assert(!decide(&s,673));
- assert(s.aicr==114 && s.ichg==56);
+ assert(s.aicr==90 && s.ichg==44);
  data=0;assert(!decide(&s,673)&&s.aicr==34);
  dedicated_1500ma=false;type=48;
  puts("PASS persistent SDP policy, MIVR lockout, detach, hold and resume");
@@ -127,6 +127,16 @@ int main(void){
  cc=0;power=8;assert(!decide(&s,922)&&s.aicr==34&&s.ichg==16);
  puts("PASS 1.5A attachment, 2A Type-C ramp, 1.5A charge cap, 4.2 V oscillation, two recovery bands, source loss");
  puts("PASS hysteresis, thermal cutoff, steady charge, port limits, preserved low bits");
+ {
+  struct chip_state m = { .path = 0, .ctrl = 0x1b,
+   .aicr = 0x22, .cv = 0x5a, .ichg = 0x10, .pwr = 0xa0 };
+  regs[0] = 0x53; regs[0x11] = 0; regs[0x12] = 0x1b;
+  regs[0x13] = 0x22; regs[0x17] = 0x10; regs[0xe0] = 0xc0;
+  mivr_latched = false; rated_1500ma = true; source_ma = 1500;
+  assert(apply_budget(&m, 1500) == -ERANGE);
+  assert(mivr_latched && !rated_1500ma && source_ma == 500);
+  puts("PASS MIVR budget failure falls back to 500 mA");
+ }
 }
 '''
 from tempfile import TemporaryDirectory
