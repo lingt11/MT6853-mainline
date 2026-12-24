@@ -1,0 +1,11 @@
+#!/bin/sh
+# Save only at clean shutdown, never on a polling timer.
+set -eu
+umask 077
+dir=/var/lib/cannon-gauge
+install -d -m 0700 "$dir"
+boot=$(cat /proc/sys/kernel/random/boot_id)
+stamp=$(cat /sys/class/rtc/rtc0/since_epoch)
+sample=$(cat /sys/module/cannon_gauge/parameters/snapshot)
+printf '%s %s %s\n' "$boot" "$stamp" "$sample" > "$dir/next"
+mv -f "$dir/next" "$dir/last"

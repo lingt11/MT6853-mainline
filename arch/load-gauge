@@ -3,7 +3,27 @@ set -eu
 cd /usr/lib/cannon-148/modules/extra
 if [ ! -e /sys/module/cannon_gauge ]; then
  sha256sum -c ../../gauge.sha256
- insmod ./cannon_gauge.ko
+ state=/var/lib/cannon-gauge/last
+ resume_args() {
+  read -r boot stamp tuple < "$state" || return 1
+  printf '%s\n' "$boot" | grep -Eq '^[0-9a-f-]{36}$' || return 1
+  current=$(cat /proc/sys/kernel/random/boot_id) || return 1
+  [ "$boot" != "$current" ] || return 1
+  now=$(cat /sys/class/rtc/rtc0/since_epoch) || return 1
+  printf '%s\n' "$stamp" "$now" | grep -Eqv '^[1-9][0-9]{9}$' && return 1
+  printf '%s\n' "$tuple" | grep -Eq '^[0-9]{1,7},-?[0-9]{1,10},[0-9]{1,7}$' || return 1
+  age=$((now - stamp))
+  [ "$age" -ge 0 ] && [ "$age" -le 180 ] || return 1
+  printf '%s,%s' "$tuple" "$age"
+ }
+ args=
+ if [ -f "$state" ]; then
+  args=$(resume_args) || args=
+  rm -f "$state" || args=
+ fi
+ if [ -z "$args" ] || ! insmod ./cannon_gauge.ko "resume_data=$args"; then
+  insmod ./cannon_gauge.ko
+ fi
 fi
 # Keep the loader exit contract; diagnostics are not a boot dependency.
 test -r /sys/class/power_supply/battery/capacity

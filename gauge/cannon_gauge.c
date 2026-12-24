@@ -64,6 +64,76 @@ static int seed(int uv, int ua, int temp)
 	return full_uah - div_s64((s64)q * full_uah, 50410);
 }
 
+/* Tuple from the previous clean shutdown: remaining, CAR, full, age. */
+static int resume_data[4];
+static unsigned int resume_count;
+module_param_array(resume_data, int, &resume_count, 0);
+static bool restored, counter_reset;
+module_param(counter_reset, bool, 0444);
+module_param(restored, bool, 0444);
+static DEFINE_MUTEX(sample_lock);
+
+static s64 car_delta(s32 raw, s32 previous)
+{
+	s64 delta;
+
+	delta = (s32)((u32)raw - (u32)previous);
+	if (raw < 0 && previous >= 0 && delta < 0)
+		delta++;
+	if (raw >= 0 && previous < 0 && delta > 0)
+		delta--;
+	return delta;
+}
+
+static int restore_charge(int ocv, s32 raw, s64 boot_ms)
+{
+	int saved = resume_data[0], age = resume_data[3];
+	s64 nah, candidate, from_zero, limit;
+	bool reset = false;
+
+	if (resume_count != 4 || resume_data[2] != full_uah ||
+	    saved < 0 || saved > full_uah || age < 0 || age > 180)
+		return ocv;
+
+	nah = car_delta(raw, resume_data[1]) * 85;
+	/* Allow for a 15 s sampling interval and RTC rounding. */
+	/* On Cannon, CAR can clear at reset. During early boot choose the
+	 * smaller plausible movement. Allow up to 10 s before Linux starts,
+	 * bounded by the RTC age. Never apply a reset correction later.
+	 */
+	from_zero = car_delta(raw, 0) * 85;
+	if (boot_ms >= 0 && boot_ms <= 60000) {
+		limit = min_t(s64, boot_ms + 10000, (age + 1LL) * 1000);
+		if (abs(from_zero) < abs(nah) &&
+		    abs(from_zero) <= div_s64(limit * 5000000, 3600)) {
+			nah = from_zero;
+			reset = true;
+		}
+	}
+	if (abs(nah) > div_s64((age + 17LL) * 10000000000LL, 3600))
+		return ocv;
+	candidate = clamp_t(s64, saved + div_s64(nah, 1000), 0, full_uah);
+	if (abs(candidate - ocv) > full_uah / 10)
+		return ocv;
+	counter_reset = reset;
+	restored = true;
+	return candidate;
+}
+
+static int snapshot_get(char *buf, const struct kernel_param *kp)
+{
+	int ret = -ENODATA;
+
+	mutex_lock(&sample_lock);
+	if (anchored && ktime_to_ms(ktime_get_boottime()) - prev_ms <= 16000)
+		ret = sysfs_emit(buf, "%d,%d,%d\n", remaining, raw_car, full_uah);
+	mutex_unlock(&sample_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops snapshot_ops = { .get = snapshot_get };
+module_param_cb(snapshot, &snapshot_ops, NULL, 0400);
+
 /* Snapshot current and both CAR words under the parent driver lock. */
 static int integrate(void)
 {
@@ -80,16 +150,12 @@ static int integrate(void)
 		if (power_supply_get_property_direct(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v) ||
 		    power_supply_get_property_direct(bat, POWER_SUPPLY_PROP_TEMP, &temp))
 			return -ENODATA;
-		remaining = seed(v.intval, ua, temp.intval);
+		remaining = restore_charge(seed(v.intval, ua, temp.intval), raw, now);
 		anchored = true;
 	} else {
 		elapsed = now - prev_ms;
 		/* One's complement, 85 nAh/count, 5 mOhm, CAR_TUNE=100. */
-		delta = (s32)((u32)raw - (u32)raw_car);
-		if (raw < 0 && raw_car >= 0 && delta < 0)
-			delta++;
-		if (raw >= 0 && raw_car < 0 && delta > 0)
-			delta--;
+		delta = car_delta(raw, raw_car);
 		nah = delta * 85;
 		/* Reject resets/discontinuities beyond 10 A. */
 		if (elapsed > 0 && abs(nah) <= div_s64(elapsed * 10000000, 3600) + 1000) {
@@ -117,10 +183,12 @@ static void refresh(struct work_struct *work)
 
 	if (!power_supply_get_property(charger, POWER_SUPPLY_PROP_STATUS, &v))
 		state = v.intval;
+	mutex_lock(&sample_lock);
 	if (!integrate() && state == POWER_SUPPLY_STATUS_FULL) {
 		WRITE_ONCE(remaining, full_uah);
 		residue = 0;
 	}
+	mutex_unlock(&sample_lock);
 	next = DIV_ROUND_CLOSEST(remaining * 100, full_uah);
 	if (next != READ_ONCE(soc) || state != last_status) {
 		WRITE_ONCE(soc, next);
@@ -189,7 +257,9 @@ static int __init gauge_start(void)
 	bat = power_supply_get_by_name("battery");
 	charger = power_supply_get_by_name("charger");
 	if (bat && charger) {
+		mutex_lock(&sample_lock);
 		ret = integrate();
+		mutex_unlock(&sample_lock);
 		if (ret) {
 			release_supplies();
 			return ret;
