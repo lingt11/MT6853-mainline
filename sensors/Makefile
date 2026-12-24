@@ -1,4 +1,3 @@
-ccflags-y += -I$(srctree)/drivers/media/platform/cannon-camsv
 obj-m += cannon-sensor-bus.o i2c-algo-bit.o i2c-gpio.o
 
 $(obj)/cannon-sensor-bus.o: $(obj)/probe-blob.h
@@ -24,3 +23,4 @@ ccflags-y += -DCONFIG_IIO_MODULE=1 -DCONFIG_IIO_BUFFER=1 -DCONFIG_IIO_TRIGGER=1
 obj-m += industrialio.o industrialio-triggered-buffer.o kfifo_buf.o ak8975.o stk3310.o
 industrialio-y := industrialio-core.o industrialio-event.o inkern.o industrialio-buffer.o industrialio-trigger.o
 ccflags-y += -DCONFIG_IIO_CONSUMERS_PER_TRIGGER=2
+obj-m += bmi270_core.o cannon-imu.o

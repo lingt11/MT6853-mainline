@@ -5,6 +5,13 @@
  fragment@0 {
   target-path = "/";
   __overlay__ {
+   cannon-imu {
+    compatible = "xiaomi,cannon-imu";
+    cs-gpios = <0x1e 25 1>;
+    clk-gpios = <0x1e 24 0>;
+    mosi-gpios = <0x1e 26 0>;
+    miso-gpios = <0x1e 27 0>;
+   };
    cannon-sensors {
     compatible = "i2c-gpio";
     sda-gpios = <0x1e 100 6>;
