@@ -59,7 +59,7 @@
   opp-452000000 { opp-hz = /bits/ 64 <452000000>; };
   opp-431000000 { opp-hz = /bits/ 64 <431000000>; };
   opp-410000000 { opp-hz = /bits/ 64 <410000000>; };
-  opp-390000000 { opp-hz = /bits/ 64 <390000000>; };
+  opp-390000000 { opp-suspend; opp-hz = /bits/ 64 <390000000>; };
  };
  mfg_pd: mfg-pd {
   compatible = "cannon,mfg-pd";
