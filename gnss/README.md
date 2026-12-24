@@ -22,12 +22,15 @@ python3 check.py
 
 模块注册不主动上电。首次打开和原始写入要求 CAP_SYS_RAWIO，请限制节点权限。测试只统计字节及报文特征，不输出原文。打开期间阻止系统休眠。STP 回调缺少同步注销接口，模块驻留至重启。
 
-## 继续调试
+## DSP 实测
 
-原厂 stp_chrdev_gps.c 的 ioctl 8 读取 WMT 芯片信息，不能证明 GPS 数据通道应答。原厂 libmnl 的 GFNS 发送路径包含 MCU 确认处理。下一步核对 mnld 与 libmnl 启动时的 STP 和 FWCTL 交互，区分用户态初始化缺失和 STP 接收问题。尚未确认固件直接输出 NMEA。
+使用原厂 mnld 对应的型号字段 0x220 和芯片标识 0xffff6853。驱动只处理 STP，原厂 libmnl 在隔离目录中运行。打开设备后发送 116 字节初始化帧，收到 0xfe31 回复。之后原厂库生成 52 个 0xfe0c 分片，逐片收到匹配序号的 0xfe32 确认。发送后续命令后收到周期性 DSP 二进制报文。长度字段低 12 位表示长度，校验覆盖转义前的完整长度字段与载荷。
 
-## DSP 握手
+仅握手运行 `python3 handshake.py`。完整测试需要自行准备仅 root 可修改的独立 lab 目录，放入匹配的 Android arm64 linker64、libc.so、libm.so、libdl.so、libc++.so 和本机原厂 libmnl.so。不要放入系统数据或设备节点。编译和真机测试分别执行
 
-在上述设备上运行 `python3 handshake.py`。脚本核对 WMT 标识，只发送一次 116 字节的原厂 BootDSP 初始化请求。真机回复 20 字节，类型 0xfe31，校验通过。脚本不会下发 DSP 代码。
+```sh
+sh build-bridge.sh /path/to/lab
+python3 stream_test.py /path/to/lab
+```
 
-隔离运行的原厂 libmnl 接收该回复后发出 0xfe0c 分片。首片序号 1，线上 1419 字节，解转义后 1412 字节。未转交分片时观察到相同序号三次。帧体中的 AA 编码为 DE DF，DE 编码为 DE E0。长度和累加校验均基于转义前的数据。下一步需核对板级初始化参数、固件来源和分片确认，再测试完整启动。当前不能用 gpsd 读取定位。
+脚本固定原厂库摘要，校验分片序号、大小和校验和，完成后只接收 36 帧，输出类型统计，关闭设备。当前适配器只模拟必要的 Android 接口，未实现完整导航回调、时间和校准配置。没有验证 NMEA 或卫星定位，尚不可交给 gpsd。
