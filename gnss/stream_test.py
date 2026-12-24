@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""One bounded Cannon firmware transfer and receive-only stream test."""
+"""Cannon DSP loader, navigation relay and optional NMEA terminal."""
 from collections import Counter
 import hashlib
 import os
 from pathlib import Path
 import select
 import subprocess
-import sys
 
-from bootdsp import END, decode, device, frame
+from bootdsp import END, decode, device
 
 MNL = 'a0cfb5c2d0920aadce11d43d91832d9143575a0d4b682ac44a302ad5d7986ffa'
 
@@ -30,10 +29,10 @@ def packets(fd):
         yield wire, decode(wire)
 
 
-def run(proc, name):
+def run(proc, name, seconds, out):
     tx = packets(proc.stdout.fileno())
     wire, _ = next(tx)
-    if wire != frame:
+    if hashlib.sha256(wire).hexdigest() != '33d7d14d709c1f87ab4af4ef0d5e3828b28e668ea514f35e13b44f963abb5fba':
         raise ValueError('unexpected MNL initialization')
     with open('/dev/' + name, 'r+b', buffering=0) as dev:
         rx = packets(dev.fileno())
@@ -58,28 +57,128 @@ def run(proc, name):
             raise ValueError('unexpected post-load command')
         if dev.write(wire) != len(wire):
             raise IOError('short command write')
-        counts = Counter()
-        for _ in range(36):
-            wire, payload = next(rx)
-            counts[payload[:2].hex()] += 1
-            proc.stdin.write(wire)
-            proc.stdin.flush()
-        print('DSP frame counts', dict(counts))
+        navigate(dev, proc, seconds, out)
+
+
+import re
+import time
+from functools import reduce
+from operator import xor
+
+
+def navigate(dev, proc, seconds, out):
+    counts = Counter()
+    buffers = {f: bytearray() for f in (dev, proc.stdout, proc.stderr)}
+    if out is not None:
+        watch = select.poll()
+        watch.register(out,select.POLLOUT)
+    end = time.monotonic() + seconds if seconds else float('inf')
+    report = time.monotonic() + 10
+    sats = used = valid = 0
+    last_rx=time.monotonic()
+    while time.monotonic() < end:
+        if time.monotonic()-last_rx>12: raise TimeoutError("DSP stalled")
+        ready = select.select(list(buffers), [], [], 3)[0]
+        if not ready:
+            raise TimeoutError('no GNSS activity')
+        for f in ready:
+            chunk = os.read(f.fileno(), 8192)
+            if not chunk:
+                raise EOFError('bridge stopped')
+            buf = buffers[f]
+            buf.extend(chunk)
+            delim = b'\n' if f is proc.stderr else END
+            while delim in buf:
+                n = buf.index(delim)+len(delim)
+                wire = bytes(buf[:n])
+                del buf[:n]
+                if f is proc.stderr:
+                    m = re.fullmatch(rb'\$(G[A-Z]{4},[ -~]{0,120})\*([a-fA-F0-9]{2})\n',wire)
+                    if not m:
+                        continue
+                    if reduce(xor,m[1],0)!=int(m[2],16):
+                        counts['invalid']+=1
+                        continue
+                    fields=m[1].decode().split(',')
+                    kind=fields[0][2:]
+                    counts[kind]+=1
+                    if kind=='GSV' and len(fields)>3 and fields[3].isdigit():
+                        sats=max(sats,int(fields[3]))
+                    if kind=="GSV":
+                        for sn in fields[7::4]:
+                            if sn.isdigit():
+                                counts['peak_cn0']=max(counts['peak_cn0'],int(sn))
+                    if kind=='GGA'  and len(fields)>7 and fields[7].isdigit():
+                        used=max(used,int(fields[7]))
+                        if fields[6] in ('1','2','4','5') and fields[2] and fields[4]:
+                            valid+=1
+                    if kind=='RMC' and len(fields)>6 and fields[2]=='A' and fields[3] and fields[5]:
+                        counts['active']+=1
+                    if out is not None and watch.poll(0)==[(out,select.POLLOUT)]:
+                        try:
+                            os.write(out,wire[:-1]+b'\r\n')
+                        except BlockingIOError:
+                            counts['drops']+=1
+                    continue
+                p=decode(wire)
+                if f is dev:
+                    last_rx=time.monotonic()
+                    proc.stdin.write(wire)
+                    proc.stdin.flush()
+                else:
+                    allowed={0:{6},1:{20},3:{4,104},4:{34},5:{4,7,11},8:{4,6},16:{27},17:{13},28:{2}}
+                    if p[1]==254 and len(p) in allowed.get(p[0],set()):
+                        if dev.write(wire)!=len(wire): raise IOError('short nav write')
+                    else:
+                        counts['filtered-'+p[:2].hex()+'-'+str(len(p))]+=1
+            if len(buf)>16384: raise ValueError('oversize packet')
+        if time.monotonic()>=report:
+            print('visible',sats,'used',used,'gga_fix',valid,dict(counts),flush=True)
+            report=time.monotonic()+20
+    print('visible',sats,'used',used,'gga_fix',valid,dict(counts),flush=True)
 
 
 if __name__ == '__main__':
-    lab = Path(sys.argv[1]).resolve(strict=True)
+    import argparse
+    import tty
+    import signal
+    parser=argparse.ArgumentParser()
+    parser.add_argument('lab',type=Path)
+    parser.add_argument('--seconds',type=int,default=10)
+    parser.add_argument('--tty',type=Path)
+    options=parser.parse_args()
+    lab=options.lab.resolve(strict=True)
+    if options.seconds<0 or (not options.seconds and not options.tty):
+        parser.error('use --tty for continuous mode')
     if hashlib.sha256((lab / 'libmnl.so').read_bytes()).hexdigest() != MNL:
         raise SystemExit('unexpected MNL build')
     name = device()
     args = ['systemd-run', '-q', '--wait', '--pipe', '-p', f'RootDirectory={lab}']
     for option in ('PrivateNetwork=yes PrivateDevices=yes NoNewPrivileges=yes User=nobody '
-                   'LimitCORE=0 RuntimeMaxSec=25 MemoryMax=150M TasksMax=32 CapabilityBoundingSet= '
+                   'LimitCORE=0 MemoryMax=150M TasksMax=32 CapabilityBoundingSet= '
                    'Environment=LD_LIBRARY_PATH=/ ProtectSystem=strict').split():
         args.extend(['-p', option])
-    with subprocess.Popen(args + ['/linker64', '/bridge'], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE) as child:
-        run(child, name)
-        child.stdin.close()
-        if child.wait(timeout=4):
-            raise SystemExit('MNL adapter failed')
+    master = None
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    if options.tty:
+        master, slave = os.openpty()
+        tty.setraw(slave)
+        os.fchmod(slave, 0o600)
+        os.set_blocking(master,False)
+        options.tty.symlink_to(os.ttyname(slave))
+        os.close(slave)
+    try:
+        with subprocess.Popen(args + ['/linker64', '/bridge'], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                run(child,name,options.seconds,master)
+            finally:
+                child.stdin.close()
+                if child.wait(timeout=5):
+                    raise SystemExit('MNL adapter failed')
+    finally:
+        if master is not None:
+            options.tty.unlink(missing_ok=True)
+            os.close(master)
