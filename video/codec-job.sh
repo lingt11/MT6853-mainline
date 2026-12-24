@@ -101,7 +101,7 @@ case ${2:-} in
  240|720|1080|2160) height=$2;;
  *) exit 2;;
 esac
-[[ ${YUYV:-0} =~ ^[01]$ && ${SAVE_NV12:-0} =~ ^[01]$ ]] || exit 2
+[[ ${CAMERA_NV12:-0} =~ ^[01]$ && ${YUYV:-0} =~ ^[01]$ && ${SAVE_NV12:-0} =~ ^[01]$ ]] || exit 2
 # Do not inherit diagnostic flags from the invoking environment.
 common=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C PERSISTENT=1
         VPUD_PRELOAD=/vendor/lib/libcannon_event.so INIT_H264=1 TRACE_FRAME=1 HEIGHT="$height")
@@ -114,6 +114,9 @@ codec() {
  timeout -k 2 "${unpack_limit:-20}" bash ffmpeg-m2m.sh "$dev" -y "$@"
 }
 if [[ $1 = encode || $1 = pipe ]]; then
+ if [[ ${CAMERA_NV12:-0} = 1 ]]; then
+  [[ $height = 720 && ${YUYV:-0} = 0 ]] || exit 2
+ fi
  pipe_frames=0
  if [[ $1 = pipe ]]; then
   test "$#" = 3
@@ -126,7 +129,7 @@ if [[ $1 = encode || $1 = pipe ]]; then
   if [[ ${YUYV:-0} = 1 ]]; then test -s input.yuyv; else test -s input.nv12; fi
  fi
  prepare_job
- "${common[@]}" PIPE_FRAMES="$pipe_frames" YUYV="${YUYV:-0}" CONFIGURE=1 V4L2_ENC=1 FFMPEG_ENC=1 GOP="${GOP:-30}" \
+ "${common[@]}" PIPE_FRAMES="$pipe_frames" CAMERA_NV12="${CAMERA_NV12:-0}" YUYV="${YUYV:-0}" CONFIGURE=1 V4L2_ENC=1 FFMPEG_ENC=1 GOP="${GOP:-30}" \
     BITRATE="${BITRATE:-}" QMIN="${QMIN:-2}" QMAX="${QMAX:-51}" KEYFRAME_AT="${KEYFRAME_AT:-}" \
     "${runner[@]}" >encoder.log
  idle

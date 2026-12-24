@@ -190,6 +190,7 @@ bash codec-job.sh stop
 
 - `start` 和 `stop` 只管理前端，依赖模块由调用者管理。各任务在私有挂载命名空间按需加载后端，仅向 FFmpeg 暴露所选节点。原厂服务在编码命令表生成或解码成功后由本次任务的监督进程结束，保留超时兜底。失败时先核对内核日志、工作区和电源状态，禁止强制卸载。
 - `encode HEIGHT` 读取 `input.nv12`，支持 240、720、1080、2160 四档。缺省 GOP 为 30，可使用下文的 BITRATE、QMIN、QMAX、KEYFRAME_AT。输出 `v4l2.h264` 和 `encoded.mp4`，时间基按 30 FPS，无音频。封装只复制压缩码流。
+- `CAMERA_NV12=1 GOP=10 bash codec-job.sh encode 720` 读取相机格式的 `input.nv12`，管道入口同样支持此选项。两颗相机的 NV12 都是 BT.601 有限范围，720p 编码器使用 BT.709，所以仍需要转换色彩矩阵。普通 BT.709 NV12 输入不要设置此标志。不能与 YUYV 同时启用。此入口只处理已提供的帧，不打开相机。
 - `YUYV=1 GOP=10 bash codec-job.sh encode 720` 读取 `input.yuyv`。这条路径对应前后摄的像素格式，FFmpeg 在 CPU 上将 BT.601 有限范围 YUYV 转为 BT.709 有限范围 NV12，随后交给 VENC 硬编码。测试不打开摄像头。
 - `cat input.yuyv | YUYV=1 GOP=10 bash codec-job.sh pipe 720 30` 使用管道，生产者需准确供给指定帧数，支持 1 到 30 帧。去掉 YUYV 可送 NV12。此路径省去原始输入落盘，仍需在编码完成后封装。时间戳按固定帧率生成，未处理采集丢帧和音画同步。
 - `decode` 自动读取非分片 MP4 的单一 avc1 视频轨，检查尺寸、固定采样间隔和帧数，随后用 avc-count.py 按首切片统计画面并交叉检查帧数。FFmpeg MP4 路径允许省略 AUD，存在时检查其与切片类型一致。去除 AUD 的 1080p High 样片已在真机通过 30 帧比对。直接使用 v4l2_decode.py 时仍需 AUD。显式指定 `decode HEIGHT FRAMES` 时，参数必须和容器一致。仅用于本项目合成样片，容器检查无法保证任意码流安全。脚本读取 `input.mp4`，支持 1 到 300 帧，使用本项目的受限 H.264 输入。脚本从同一个 MP4 提取裸流核对帧类型，不需要额外提供同名裸流。2160 档使用下文的固定供电检查和 546 MHz 预设。成功后查看 `framehash.txt`、`v4l2.sha` 和 `decoder.log`。指定 `SAVE_NV12=1` 另存 `decoded.nv12`，逐帧核对文件长度和摘要后才发布。与软件解码的独立比对仍需使用对应样片的参考值。

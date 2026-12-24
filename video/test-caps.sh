@@ -110,7 +110,12 @@ if [[ ${V4L2_ENC:-0} = 1 ]]; then
   pixel=yuyv422
   source_file=input.yuyv
   frame=$((w*h*2))
-  # Both Cannon YUYV nodes use limited-range BT.601. The 720p
+ fi
+ if [[ ${CAMERA_NV12:-0} = 1 ]]; then
+  test "${FFMPEG_ENC:-0}:$h:$pixel" = 1:720:nv12
+ fi
+ if [[ ${YUYV:-0} = 1 || ${CAMERA_NV12:-0} = 1 ]]; then
+  # Both camera formats use limited-range BT.601. The 720p
   # encoder preset signals limited-range BT.709.
   convert=(-vf scale=in_color_matrix=bt601:out_color_matrix=bt709:in_range=tv:out_range=tv,format=nv12)
  fi
