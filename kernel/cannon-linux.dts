@@ -690,3 +690,38 @@
 
 
 };
+
+&pio {
+
+	cannon_gps_lna_default: gnss-lna-default {
+	};
+
+	cannon_gps_lna_init: gnss-lna-init {
+		pins_cmd_dat {
+			pinmux = <0x5700>;
+			output-low;
+		};
+	};
+
+	cannon_gps_lna_active: gnss-lna-active {
+		pins_cmd_dat {
+			pinmux = <0x5702>;
+		};
+	};
+
+	cannon_gps_lna_off: gnss-lna-off {
+		pins_cmd_dat {
+			pinmux = <0x5700>;
+			output-low;
+		};
+	};
+};
+
+&consys {
+	pinctrl-names = "default", "gps_lna_state_init", "gps_lna_state_oh",
+			"gps_lna_state_ol";
+	pinctrl-0 = <&cannon_gps_lna_default>;
+	pinctrl-1 = <&cannon_gps_lna_init>;
+	pinctrl-2 = <&cannon_gps_lna_active>;
+	pinctrl-3 = <&cannon_gps_lna_off>;
+};
