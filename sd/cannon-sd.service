@@ -1,0 +1,16 @@
+[Unit]
+Description=Cannon removable microSD slot
+After=cannon-gauge.service
+ConditionPathExists=/sys/module/cannon_charge/parameters/guard
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/grep -qx Y /sys/module/cannon_charge/parameters/guard
+ExecStart=/usr/bin/modprobe mmc_block
+ExecStart=/usr/bin/modprobe cannon-sd
+ExecStart=/usr/bin/modprobe mtk-sd
+ExecStart=/usr/bin/test -d /sys/bus/platform/devices/11240000.mmc/mmc_host
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -3179 +3179,6 @@
+-	ret = mmc_add_host(mmc);
++	/* Cannon LDO5 expects a card before power is requested. */
++	if (of_machine_is_compatible("xiaomi,cannon") &&
++	    of_property_present(pdev->dev.of_node, "cd-gpios"))
++		mmc->caps2 |= MMC_CAP2_NO_PRESCAN_POWERUP;
++
++	ret = mmc_add_host(mmc);

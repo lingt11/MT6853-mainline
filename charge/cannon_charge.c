@@ -26,6 +26,7 @@ static void bus_close(void)
 #include "read.inc"
 #include "guard.inc"
 #include "fled.inc"
+#include "sd.inc"
 static bool fled_ready;
 static void cleanup(void)
 {

@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/pinctrl@10005000";
+		__overlay__ {
+			sd_pins: cannon-sd-pins {
+				clk {
+					pinmux = <0x7d01>;
+					bias-pull-down = <101>;
+				};
+				cmd-data {
+					pinmux = <0x7e01 0x7f01 0x8001 0x8101 0x8201>;
+					input-enable;
+					bias-pull-up = <101>;
+				};
+			};
+		};
+	};
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+			vmch: cannon-vmch {
+				compatible = "xiaomi,cannon-sd-vmch";
+				regulator-name = "cannon-vmch";
+			};
+			vmc: cannon-vmc {
+				compatible = "xiaomi,cannon-sd-vmc";
+				regulator-name = "cannon-vmc";
+			};
+			mmc@11240000 {
+				compatible = "mediatek,mt6779-mmc";
+				reg = <0 0x11240000 0 0x1000>, <0 0x11c70000 0 0x1000>;
+				interrupt-parent = <1>;
+				interrupts = <0 103 4>;
+				clocks = <0x10 25>, <0xf 29>, <0xf 40>;
+				clock-names = "source", "hclk", "source_cg";
+				pinctrl-names = "default", "state_uhs";
+				pinctrl-0 = <&sd_pins>;
+				pinctrl-1 = <&sd_pins>;
+				bus-width = <4>;
+				max-frequency = <25000000>;
+				cd-gpios = <0x1e 4 0>;
+				disable-wp;
+				no-mmc;
+				no-sdio;
+				no-1-8-v;
+				vmmc-supply = <&vmch>;
+				vqmmc-supply = <&vmc>;
+			};
+		};
+	};
+};
