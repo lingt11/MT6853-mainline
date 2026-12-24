@@ -198,6 +198,10 @@ static int reset_budget(void)
 	int ret;
 
 	mutex_lock(&state_lock);
+	if (otg_busy) {
+		mutex_unlock(&state_lock);
+		return -EBUSY;
+	}
 	suspending = true;
 	recover_since = 0;
 	rated_1a = rated_1500ma = false;

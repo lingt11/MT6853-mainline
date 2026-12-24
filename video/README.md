@@ -23,7 +23,7 @@ gst-launch-1.0 filesrc location=input.mp4 ! qtdemux ! h264parse config-interval=
 
 当前手机使用 Arch Linux ARM 的 mpv.desktop 作为 MP4 默认项。普通打开使用上述 mpv 配置。/usr/local/bin 下的 mpv、ffmpeg 和 ffprobe 仅为发行版二进制定位依赖库。安装同名系统软件后优先调用 /usr/bin。原有 Cannon Player 仍可选。
 
-cannon-v4l2.service 在匹配的 #152 系统注册 V4L2 M2M 编解码节点，闲置时不加载 VCU 后端。按名称识别节点，编号可能改变。cannon-vdec.service 仅在需要时加载后端，独占单个会话。cannon-media@ 启动指定客户端，使用挂载命名空间隐藏相机节点，登记进程身份并降权为 qq。mpv 使用 wayland-1。客户端自行打开 V4L2 节点，不通过外部像素管道传画面。只用管理员确认的合成样片，仍依赖原厂服务及共享 DMA。不要为任意用户赋予模块或服务管理权限。
+cannon-v4l2.service 在匹配的 #152 或 #153 系统注册 V4L2 M2M 编解码节点，闲置时不加载 VCU 后端。按名称识别节点，编号可能改变。cannon-vdec.service 仅在需要时加载后端，独占单个会话。cannon-media@ 启动指定客户端，使用挂载命名空间隐藏相机节点，登记进程身份并降权为 qq。mpv 使用 wayland-1。客户端自行打开 V4L2 节点，不通过外部像素管道传画面。只用管理员确认的合成样片，仍依赖原厂服务及共享 DMA。不要为任意用户赋予模块或服务管理权限。
 
 在 /opt/cannon-player/vdec 放入单一 root 所有、0644、无硬链接和符号链接的 input.mp4。每次只运行一个客户端，等后端退出再进行下一次。独立服务支持固定尺寸的受限 H.264，最多 300 帧，客户端上限 50 秒，后端 55 秒。不要将下文长片专用入口的能力套用于该服务。以下命令由管理员运行。
 

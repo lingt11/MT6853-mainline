@@ -65,7 +65,7 @@ static int transfer(u8 reg, int value)
 	return transfer_at(0x34, reg, value);
 }
 
-/* MT6360 TCPC on the same I2C5 port. Do not touch the role or PD state. */
+/* MT6360 TCPC on the same I2C5 port. Only otg.inc changes ROLE_CTRL. */
 static int tcpc_read(u8 reg)
 {
 	return transfer_at(0x4e, reg, -1);

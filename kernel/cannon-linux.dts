@@ -206,8 +206,22 @@
   clocks = <&infracfg 55>, <&infracfg 82>, <&topckgen 34>, <&topckgen 35>;
   clock-names = "ssusb", "ssusb_xhci", "usb_top_sel", "ssusb_xhci_sel";
   phys = <&usb2phy 3>;
-  dr_mode = "peripheral";
+  dr_mode = "otg";
   maximum-speed = "high-speed";
+  usb-role-switch;
+  role-switch-default-mode = "peripheral";
+  #address-cells = <2>;
+  #size-cells = <2>;
+  ranges;
+  xhci@11200000 {
+   compatible = "mediatek,mtk-xhci";
+   reg = <0 0x11200000 0 0x1000>;
+   reg-names = "mac";
+   interrupts = <0 97 4>;
+   interrupt-names = "host";
+   clocks = <&infracfg 82>;
+   clock-names = "sys_ck";
+  };
  };
  watchdog@10007000 {
   compatible = "mediatek,mt6853-wdt", "mediatek,mt6589-wdt";

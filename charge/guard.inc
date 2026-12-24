@@ -347,6 +347,10 @@ static void monitor(struct work_struct *work)
 	int ret, previous = status, oldonline = online;
 	int prev_in = input_ua, prev_chg = charge_ua;
 	mutex_lock(&state_lock);
+	if (otg_busy) {
+		mutex_unlock(&state_lock);
+		return;
+	}
 	ret = bus_open();
 	if (!ret)
 		ret = sample(&st);

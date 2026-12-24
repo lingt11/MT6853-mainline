@@ -30,7 +30,7 @@ static int fled_pulse(bool flash, unsigned int ms)
 	u8 mode = flash ? 6 : 10;
 	bool off = false;
 
-	if (error || !samples || fault || READ_ONCE(thermal_inhibit) ||
+	if (otg_busy || error || !samples || fault || READ_ONCE(thermal_inhibit) ||
 	    sensor(bat, POWER_SUPPLY_PROP_TEMP, &temp) || temp < 100 || temp >= 400 ||
 	    sensor(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) || uv < 3500000)
 		return -EAGAIN;

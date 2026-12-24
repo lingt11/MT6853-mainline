@@ -8419,3 +8419,12 @@ diff --git a/drivers/android/binder/rust_binderfs.c b/drivers/android/binder/rus
  	mipi_dsi_host_unregister(&dsi->host);
  }
  
+--- a/drivers/usb/mtu3/mtu3_dr.c
++++ b/drivers/usb/mtu3/mtu3_dr.c
+@@ -266,0 +267,2 @@
++	if (of_device_is_compatible(ssusb->dev->of_node, "xiaomi,cannon-mtu3"))
++		flush_work(&otg_sx->dr_work);
+@@ -298 +300,2 @@
+-	role_sx_desc.allow_userspace_control = true;
++	role_sx_desc.allow_userspace_control =
++		!of_device_is_compatible(dev->of_node, "xiaomi,cannon-mtu3");
