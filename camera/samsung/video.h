@@ -35,13 +35,35 @@ static int cannon_query(struct file *file, void *priv, struct v4l2_capability *c
 	return 0;
 }
 
+static bool supported_pix(struct cannon_node *n, u32 fmt)
+{
+	if (!standard)
+		return fmt == n->pix.pixelformat;
+	return fmt == V4L2_PIX_FMT_YUYV || fmt == V4L2_PIX_FMT_NV12;
+}
+
 static int cannon_enum(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
 	struct cannon_node *n = video_drvdata(file);
 
-	if (f->index)
+	if (f->index >= (standard ? 2 : 1))
 		return -EINVAL;
-	f->pixelformat = n->pix.pixelformat;
+	f->pixelformat = !standard ? n->pix.pixelformat :
+			 f->index ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_YUYV;
+	return 0;
+}
+
+static int cannon_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+{
+	struct cannon_node *n = video_drvdata(file);
+	bool nv12 = f->fmt.pix.pixelformat == V4L2_PIX_FMT_NV12;
+
+	f->fmt.pix = n->pix;
+	if (standard) {
+		f->fmt.pix.pixelformat = nv12 ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_YUYV;
+		f->fmt.pix.bytesperline = nv12 ? 1280 : 2560;
+		f->fmt.pix.sizeimage = nv12 ? 1280 * 720 * 3 / 2 : 2560 * 720;
+	}
 	return 0;
 }
 
@@ -59,14 +81,24 @@ static int cannon_set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (n->vdev.queue && vb2_is_busy(n->vdev.queue))
 		return -EBUSY;
-	return cannon_fmt(file, priv, f);
+	if (!standard)
+		return cannon_fmt(file, priv, f);
+	/* read_hd takes read_lock before vb2 takes queue_lock. Never wait
+	 * in reverse order, including before the first read allocates buffers.
+	 */
+	if (!mutex_trylock(&n->read_lock))
+		return -EBUSY;
+	cannon_try_fmt(file, priv, f);
+	n->pix = f->fmt.pix;
+	mutex_unlock(&n->read_lock);
+	return 0;
 }
 
 static int cannon_size(struct file *file, void *priv, struct v4l2_frmsizeenum *s)
 {
 	struct cannon_node *n = video_drvdata(file);
 
-	if (s->index || s->pixel_format != n->pix.pixelformat)
+	if (s->index || !supported_pix(n, s->pixel_format))
 		return -EINVAL;
 	s->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 	s->discrete.width = n->pix.width;
@@ -80,7 +112,7 @@ static const struct v4l2_ioctl_ops cannon_ioctl = {
 	.vidioc_enum_framesizes = cannon_size,
 	.vidioc_g_fmt_vid_cap = cannon_fmt,
 	.vidioc_s_fmt_vid_cap = cannon_set_fmt,
-	.vidioc_try_fmt_vid_cap = cannon_fmt,
+	.vidioc_try_fmt_vid_cap = cannon_try_fmt,
 };
 
 /* Caller holds camera_lock. Pin both suppliers on unconfirmed DMA drain. */

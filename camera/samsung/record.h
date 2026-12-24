@@ -50,7 +50,8 @@ static int publish_hd(u32 frame, u64 stamp)
 	if (!dst)
 		return -EFAULT;
 	if (standard)
-		make_yuyv(dst, scratch, source->rear || !scene);
+		make_yuv(dst, scratch, source->rear || !scene,
+			 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
 	else
 		cannon_pack10(dst, scratch, HD_BYTES / 5);
 	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
@@ -253,11 +254,11 @@ static ssize_t read_hd(struct file *file, char __user *data, size_t len, loff_t 
 
 	if (!len)
 		return 0;
-	if (len < n->pix.sizeimage)
-		return -EMSGSIZE;
 	if (mutex_lock_interruptible(&n->read_lock))
 		return -ERESTARTSYS;
-	if (n->queue.owner == file->private_data && n->reads == hd_frames)
+	if (len < n->pix.sizeimage)
+		ret = -EMSGSIZE;
+	else if (n->queue.owner == file->private_data && n->reads == hd_frames)
 		ret = 0;
 	else
 		ret = vb2_fop_read(file, data, n->pix.sizeimage, pos);
@@ -278,7 +279,7 @@ static int hd_interval(struct file *file, void *priv, struct v4l2_frmivalenum *v
 	struct cannon_node *n = video_drvdata(file);
 
 	if (v->index || v->width != 1280 || v->height != 720 ||
-	    v->pixel_format != n->pix.pixelformat)
+	    !supported_pix(n, v->pixel_format))
 		return -EINVAL;
 	v->type = V4L2_FRMIVAL_TYPE_DISCRETE;
 	v->discrete = (struct v4l2_fract){1, 30};

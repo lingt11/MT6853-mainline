@@ -4,7 +4,7 @@
 
 Arch 启动镜像通过 ramdisk/init 中的可选入口加载 /camera/boot-camera.sh。它只执行一次，加载内核模块与设备树覆盖层，无需 systemd 相机服务。将配套的 camera/samsung/boot-camera.sh 和 kit 中的 11 个 .ko 放入 initramfs 的 /camera，保留原有 regmap-i2c 和电池模块。仅适配已核对的 Cannon 设备树与模组。
 
-前后摄各注册一个 V4L2 节点。按 /sys/class/video4linux/video*/name 区分 GM1ST 主摄与 3L6 前摄，编号取决于注册顺序。两者提供 YUYV 1280×720、30 fps、BT.601 有限范围，每帧 1843200 字节。驱动对 Bayer 单元做简单插值和固定色彩增益，细节和色彩与完整 ISP 有差距。无需专用录像脚本。
+前后摄各注册一个 V4L2 节点。按 /sys/class/video4linux/video*/name 区分 GM1ST 主摄与 3L6 前摄，编号取决于注册顺序。两者均提供 1280×720、30 fps、BT.601 有限范围。默认 YUYV 每帧 1843200 字节。也可用 VIDIOC_S_FMT 选择单缓冲区 NV12，前 720 行为 Y，后 360 行为交错 UV，每行 1280 字节，每帧 1382400 字节。两种格式均直接从 RAW10 转换。切换格式前需停流并释放队列缓冲区。驱动对 Bayer 单元做简单插值和固定色彩增益，细节和色彩与完整 ISP 有差距。无需专用录像脚本。
 
 打开节点查询格式不启动传感器。STREAMON 或首次读取时上电，STREAMOFF 或关闭采集句柄时断电。双摄共用一条采集链，同时取流返回 EBUSY，切换前需先停流。应用来不及归还缓冲区时跳过该帧。标准模式按应用停流，旧的定帧数 RAW10 模式仍可单独加载。
 

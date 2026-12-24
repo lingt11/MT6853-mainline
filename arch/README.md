@@ -62,3 +62,15 @@ patch -p1 --dry-run < arch/modules.patch
 ```
 
 当前 initramfs 只从 userdata 的 `/home/archroot` 启动 Arch。旧 Ubuntu 镜像、旧根分区和 Alpine 不再作为回退；也不再响应 `ubuntu.do-install` 写盘标记。Arch 根目录不可用时，保留 USB ACM 上的启动诊断。实际换用新镜像前保留经过验证的旧 boot 和与其匹配的模块。
+
+## 内核同步和镜像检查
+
+启用 CONFIG_NTSYNC=m 时，将匹配当前内核的 drivers/misc/ntsync.ko 安装到目标系统的模块树，运行 depmod 后将 arch/cannon-ntsync.conf 安装到 /etc/modules-load.d/。若模块目录由绑定挂载提供，需写入持久化源目录。加载后检查 /dev/ntsync。Wine 或 Proton 是否使用该接口取决于运行时。
+
+打包 Cannon 传统 boot 镜像后，使用本次构建的两个模块核对 ramdisk，防止开机时旧副本覆盖已更新的模块。此命令只读取文件。
+
+```sh
+python3 arch/check-boot-modules.py boot.img cannon_charge.ko cannon-dual-id.ko
+```
+
+在线替换电量模块会使已运行的 Droidloom 仍引用旧 sysfs 属性。若宿主电量正常但 Android 报 battery none，先确认宿主属性可读，再重启容器以重新绑定属性。

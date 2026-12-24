@@ -42,7 +42,7 @@ MODULE_PARM_DESC(video, "Enable on-demand V4L2 read nodes");
 MODULE_PARM_DESC(scene, "Permit live sensor input for V4L2 reads instead of bars");
 static bool standard;
 module_param(standard, bool, 0400);
-MODULE_PARM_DESC(standard, "Register both 720p YUYV nodes with exclusive streaming");
+MODULE_PARM_DESC(standard, "Register both 720p YUYV and NV12 nodes with exclusive streaming");
 static bool hd_main;
 module_param(hd_main, bool, 0400);
 MODULE_PARM_DESC(hd_main, "Use the GM1ST rear camera for 720p recording");

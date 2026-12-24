@@ -13,7 +13,7 @@ static void init_curve(void)
 	}
 }
 
-static inline void yuyv_cell(u8 *dst, int g0, int a, int b, int g1, bool rear)
+static inline void yuv_cell(u8 *dst, u8 *uv, int g0, int a, int b, int g1, bool rear)
 {
 	int r = curve[0][rear ? a : b], blue = curve[2][rear ? b : a];
 	int x = curve[1][g0], y = curve[1][g1], g = (x + y + 1) / 2;
@@ -23,6 +23,13 @@ static inline void yuyv_cell(u8 *dst, int g0, int a, int b, int g1, bool rear)
 	int v = (32896 + 112 * r - 94 * g - 18 * blue) >> 8;
 
 	dst[0] = (base + 129 * x) >> 8;
+	if (uv) {
+		dst[1] = dst[1280] = luma;
+		dst[1281] = (base + 129 * y) >> 8;
+		uv[0] = u;
+		uv[1] = v;
+		return;
+	}
 	dst[2] = luma;
 	dst[2560] = luma;
 	dst[2562] = (base + 129 * y) >> 8;
@@ -30,24 +37,30 @@ static inline void yuyv_cell(u8 *dst, int g0, int a, int b, int g1, bool rear)
 	dst[3] = dst[2563] = v;
 }
 
-static void make_yuyv(u8 *dst, const u8 *src, bool rear)
+static void make_yuv(u8 *dst, const u8 *src, bool rear, bool nv12)
 {
+	u8 *uv = nv12 ? dst + 1280 * 720 : NULL;
+	int stride = nv12 ? 1280 : 2560;
+
 	for (int y = 0; y < 720; y += 2) {
 		for (int x = 0; x < 1280; x += 4) {
 			const u8 *p = src + 1600;
 
-			yuyv_cell(dst, src[0] | ((src[1] & 3) << 8),
+			yuv_cell(dst, uv, src[0] | ((src[1] & 3) << 8),
 				  (src[1] >> 2) | ((src[2] & 15) << 6),
 				  p[0] | ((p[1] & 3) << 8),
 				  (p[1] >> 2) | ((p[2] & 15) << 6), rear);
-			yuyv_cell(dst + 4, (src[2] >> 4) | ((src[3] & 63) << 4),
+			yuv_cell(dst + (nv12 ? 2 : 4), uv ? uv + 2 : NULL,
+				  (src[2] >> 4) | ((src[3] & 63) << 4),
 				  (src[3] >> 6) | (src[4] << 2),
 				  (p[2] >> 4) | ((p[3] & 63) << 4),
 				  (p[3] >> 6) | (p[4] << 2), rear);
 			src += 5;
-			dst += 8;
+			dst += nv12 ? 4 : 8;
+			if (uv)
+				uv += 4;
 		}
-		dst += 2560;
+		dst += stride;
 		src += 1600;
 	}
 }
