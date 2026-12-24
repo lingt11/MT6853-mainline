@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			ir-transmitter {
+				compatible = "gpio-ir-tx";
+				gpios = <0x1e 139 0>;
+			};
+		};
+	};
+};
