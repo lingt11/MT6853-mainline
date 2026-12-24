@@ -16,7 +16,6 @@ extern int cannon_pmic_read16(u16 reg);
 extern int cannon_pmic_write16(u16 addr, u16 data);
 
 static void __iomem *pio;
-static u32 dir_reg, dout_reg, din_reg;
 
 static void pin_mode(int pin, int group_off, int group_base, int shift)
 {
@@ -164,6 +163,65 @@ static const u8 aw87519_kspk_cfg[] = {
     0x68, 0x90,
 };
 
+/* AW87359 D-class receiver settings from the Cannon vendor profile.
+ * UCM opens the analog muxes before switching profiles.
+ */
+static const u8 aw87359_drcv_cfg[] = {
+    0x70, 0x80, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00,
+    0x03, 0x08, 0x04, 0x05, 0x05, 0x00, 0x06, 0x0f,
+    0x07, 0x4e, 0x08, 0x09, 0x09, 0x08, 0x0a, 0x4b,
+    0x61, 0xbb, 0x62, 0x80, 0x63, 0x29, 0x64, 0x58,
+    0x65, 0xcd, 0x66, 0x80, 0x67, 0x2f, 0x68, 0x07,
+    0x69, 0xdb, 0x01, 0x0d,
+};
+
+static DEFINE_MUTEX(amp_lock);
+static int active_mode = -1;
+
+int cannon_receiver_mode(int mode);
+int cannon_receiver_mode(int mode)
+{
+    const u8 *cfg = mode ? aw87359_drcv_cfg : aw87359_dspk_cfg;
+    u8 id;
+    int i, ret = 0;
+
+    static_assert(sizeof(aw87359_drcv_cfg) == sizeof(aw87359_dspk_cfg));
+    mutex_lock(&amp_lock);
+    if (mode < 0) {
+        ret = active_mode < 0 ? -EIO : active_mode;
+        goto out;
+    }
+    if (mode == active_mode)
+        goto out;
+    if (mode > 1 || !pio) {
+        ret = -ENODEV;
+        goto out;
+    }
+    for (i = 0; i < 5; i++) {
+        if (!aw_read_addr(AW87359_ADDR, 0, &id) && id == 0x59)
+            break;
+        usleep_range(2000, 2500);
+    }
+    if (i == 5) {
+        ret = -ENODEV;
+        goto out;
+    }
+    for (i = 0; i < sizeof(aw87359_dspk_cfg); i += 2) {
+        if (aw_write_addr(AW87359_ADDR, cfg[i], cfg[i + 1])) {
+            aw_write_addr(AW87359_ADDR, 1, 0);
+            active_mode = -1;
+            ret = -EIO;
+            goto out;
+        }
+    }
+    active_mode = mode;
+    ret = 1;
+out:
+    mutex_unlock(&amp_lock);
+    return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_receiver_mode);
+
 static int __init cannon_amp_init(void)
 {
     int i, ret = 0;
@@ -183,6 +241,10 @@ static int __init cannon_amp_init(void)
         pr_info("cannon_amp: VAUD18 write=%d now %04x\n", retw, v);
     }
 
+    if (pmic_r)
+        symbol_put(cannon_pmic_read16);
+    if (pmic_w)
+        symbol_put(cannon_pmic_write16);
     pio = ioremap(PIN_BASE, 0x1000);
     if (!pio) return -ENOMEM;
 
@@ -215,13 +277,8 @@ static int __init cannon_amp_init(void)
     }
     pr_info("cannon_amp: AW87519 speaker config %s\n", ret ? "failed" : "done");
 
-    if (!aw_read_addr(AW87359_ADDR, 0x00, &id))
-        pr_info("cannon_amp: AW87359 chip id 0x%02x\n", id);
-    for (i = 0; i < ARRAY_SIZE(aw87359_dspk_cfg); i += 2) {
-        if (aw_write_addr(AW87359_ADDR, aw87359_dspk_cfg[i], aw87359_dspk_cfg[i + 1]))
-            break;
-    }
-    pr_info("cannon_amp: AW87359 dspk config done\n");
+    if (cannon_receiver_mode(0) < 0)
+        pr_warn("cannon_amp: AW87359 speaker setup failed\n");
     {
         u8 r1 = 0, r2 = 0, r6 = 0, r9 = 0, r64 = 0, r69 = 0;
         aw_read(0x01, &r1); aw_read(0x02, &r2); aw_read(0x06, &r6);

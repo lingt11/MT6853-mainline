@@ -243,9 +243,38 @@ static const struct snd_soc_dapm_route cannon_routes[] = {
     { "Ext_Speaker_Amp", NULL, "LINEOUT L" },
     { "Ext_Speaker_Amp", NULL, "I2S3" },
     { "Ext_Receiver_Amp", NULL, "Headphone R Ext Spk Amp" },
+    { "Ext_Receiver_Amp", NULL, "Receiver" },
 };
 
+extern int cannon_receiver_mode(int mode);
+
+static int amp_mode(int mode)
+{
+    int (*set)(int) = symbol_get(cannon_receiver_mode);
+    int ret;
+
+    if (!set)
+        return -ENODEV;
+    ret = set(mode);
+    symbol_put(cannon_receiver_mode);
+    return ret;
+}
+
+static int receiver_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+    int ret = amp_mode(-1);
+
+    v->value.integer.value[0] = ret > 0;
+    return ret < 0 ? ret : 0;
+}
+
+static int receiver_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+    return amp_mode(!!v->value.integer.value[0]);
+}
+
 static const struct snd_kcontrol_new cannon_controls[] = {
+    SOC_SINGLE_BOOL_EXT("Receiver Mode", 0, receiver_get, receiver_put),
     SOC_DAPM_PIN_SWITCH("Ext_Speaker_Amp"),
     SOC_DAPM_PIN_SWITCH("Ext_Receiver_Amp"),
 };
