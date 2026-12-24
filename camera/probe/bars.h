@@ -2,6 +2,10 @@
 #include "../ov8856-ofilm/mode.h"
 
 static unsigned int exposure = OFILM_EXP_DEFAULT, gain = OFILM_GAIN_DEFAULT;
+#ifdef CANNON_WIDE_VIDEO
+static const bool ov_video = true;
+#else
+static const bool ov_video = false;
 module_param(exposure, uint, 0400);
 module_param(gain, uint, 0400);
 static bool scene;
@@ -12,6 +16,7 @@ static bool bars;
 module_param(bars, bool, 0400);
 MODULE_PARM_DESC(bars, "Explicitly run a short OV8856 internal color-bar cycle");
 
+#endif
 static int write_byte(void *ctx, unsigned short reg, unsigned char value)
 {
 	struct i2c_adapter *ad = ctx;
@@ -119,5 +124,5 @@ static int test_bars(struct device *dev, struct i2c_adapter *ad, int id,
 	    hts != CANNON_OV8856_HTS || vts != CANNON_OV8856_VTS ||
 	    read_byte(ad, 0x36, 0x0100) != 0)
 		return -EINVAL;
-	return link_test ? test_link(dev, ad) : stream_bars(dev, ad, NULL, NULL);
+	return link_test ? ov_test_link(dev, ad) : stream_bars(dev, ad, NULL, NULL);
 }

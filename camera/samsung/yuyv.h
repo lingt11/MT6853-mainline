@@ -64,3 +64,36 @@ static void make_yuv(u8 *dst, const u8 *src, bool rear, bool nv12)
 		src += 1600;
 	}
 }
+
+/* CAM2 RAW10 is a little-endian stream of four photosites per five bytes. */
+static inline int wide_sample(const u8 *row, unsigned int x)
+{
+	unsigned int off = x * 10;
+
+	row += off >> 3;
+	return ((row[0] | (row[1] << 8)) >> (off & 7)) & 1023;
+}
+
+/* Preserve horizontal FOV. Scale a 1632x918 strip to 1280x720 by Bayer
+ * cells. Starting at odd row 153 changes BGGR to GRBG.
+ */
+static void make_wide_yuv(u8 *dst, const u8 *src, bool nv12)
+{
+	u8 *uv = nv12 ? dst + 1280 * 720 : NULL;
+	unsigned int stride = nv12 ? 1280 : 2560;
+
+	for (unsigned int y = 0; y < 360; y++) {
+		const u8 *a = src + 4096 * y, *b = a + 2048;
+
+		for (unsigned int x = 0; x < 640; x++) {
+			unsigned int sx = 2 * ((x * 51 + 25) / 40);
+
+			yuv_cell(dst, uv, wide_sample(a, sx), wide_sample(a, sx + 1),
+				 wide_sample(b, sx), wide_sample(b, sx + 1), true);
+			dst += nv12 ? 2 : 4;
+			if (uv)
+				uv += 2;
+		}
+		dst += stride;
+	}
+}

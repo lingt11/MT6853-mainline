@@ -1,25 +1,35 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "../rx/dphy-timing.h"
 
+#ifdef CANNON_WIDE_VIDEO
+static const bool link_test = true;
+#else
 static bool link_test;
 module_param(link_test, bool, 0400);
+#endif
 
-struct link_ctx {
+struct ov_link_ctx {
 	struct i2c_adapter *ad;
 	void __iomem *ana, *mipi;
 };
 
+#ifndef CANNON_WIDE_VIDEO
 static void change_field(void __iomem *addr, u32 mask, u32 val)
 {
 	writel((readl(addr) & ~mask) | (val & mask), addr);
 }
 
+#endif
 #include "mux-size.h"
 
+#ifdef CANNON_WIDE_VIDEO
+static const bool mux_size = true;
+#else
 static bool mux_size;
 module_param(mux_size, bool, 0400);
+#endif
 
-static void phy_off(void __iomem *a)
+static void ov_phy_off(void __iomem *a)
 {
 	int i;
 
@@ -33,9 +43,9 @@ static void phy_off(void __iomem *a)
 /* Port 4 uses the first half of PHY A. Only the CSI receiver is enabled.
  * No CAMSV, interrupts or DMA addresses are programmed.
  */
-static int link_run(struct device *dev, void __iomem *d, void __iomem *r, void *arg)
+static int ov_link_run(struct device *dev, void __iomem *d, void __iomem *r, void *arg)
 {
-	struct link_ctx *ctx = arg;
+	struct ov_link_ctx *ctx = arg;
 	void __iomem *a = ctx->ana;
 	struct {
 		void __iomem *addr;
@@ -67,7 +77,7 @@ static int link_run(struct device *dev, void __iomem *d, void __iomem *r, void *
 			goto undo;
 		change_field(seq[i].addr, seq[i].mask, seq[i].val);
 	}
-	phy_off(a);
+	ov_phy_off(a);
 	change_field(a, 1, 1);
 	usleep_range(30, 50);
 	change_field(a, 2, 2);
@@ -101,7 +111,7 @@ static int link_run(struct device *dev, void __iomem *d, void __iomem *r, void *
 	change_field(d + 4, BIT(31), 0);
 	change_field(d, 0xf03, 0);
 	change_field(d + 4, 0x777777, map);
-	phy_off(a);
+	ov_phy_off(a);
 	if ((readl(a) & 3) || (readl(a + 0x20) & GENMASK(21, 16)) ||
 	    (readl(d) & 0xf03) || ((readl(d + 4) ^ map) & 0x80777777))
 		ret = -EIO;
@@ -114,7 +124,7 @@ undo:
 	return ret;
 }
 
-static int test_link(struct device *dev, struct i2c_adapter *ad)
+static int ov_test_link(struct device *dev, struct i2c_adapter *ad)
 {
 	/* Vendor defaults without per-device atag,devinfo trims. */
 	static const struct {
@@ -132,7 +142,7 @@ static int test_link(struct device *dev, struct i2c_adapter *ad)
 		{ 0x18, 0x3f3f3f3f, 0x090909 },
 		{ 0x1c, 0x3f3f3f3f, 0x090909 },
 	};
-	struct link_ctx ctx = { .ad = ad };
+	struct ov_link_ctx ctx = { .ad = ad };
 	struct device *pm;
 	void __iomem *cam, *top, *rx, *a;
 	u32 saved[ARRAY_SIZE(init)];
@@ -173,7 +183,7 @@ static int test_link(struct device *dev, struct i2c_adapter *ad)
 			goto restore;
 		change_field(a + init[i].off, init[i].mask, init[i].val);
 	}
-	ret = check_timing(dev, rx, false, link_run, &ctx);
+	ret = check_timing(dev, rx, false, ov_link_run, &ctx);
 restore:
 	while (i--) {
 		change_field(a + init[i].off, init[i].mask, saved[i]);

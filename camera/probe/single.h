@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef CANNON_WIDE_VIDEO
 #include "../rx/capture.h"
+#endif
 
 static int ov_check(struct i2c_adapter *ad, u16 addr)
 {
@@ -17,6 +19,10 @@ static int capture_one(struct device *dev, struct i2c_adapter *ad,
 	const struct shot_mode mode = {
 		.width = 1632, .height = 1224, .pitch = 2048, .stride_flags = 0x08010000,
 		.addr = 0x36, .scene = scene,
+#ifdef CANNON_WIDE_VIDEO
+		.drop_late = true, .count = INT_MAX, .deliver = queue_hd, .publish = publish_hd,
+		.quarantined = &quarantined,
+#endif
 		.name = scene ? "cannon-ov8856-scene" : "cannon-ov8856-bars",
 		.check = ov_check, .stream = ov_stream,
 	};

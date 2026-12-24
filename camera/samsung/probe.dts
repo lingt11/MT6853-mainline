@@ -5,6 +5,8 @@
 	fragment@0 {
 		target-path = "/pinctrl@10005000";
 		__overlay__ {
+			wide_clk: wide-run { pins { pinmux = <0x3301>; }; };
+			wide_off: wide-stop { pins { pinmux = <0x3300>; output-low; }; };
 			main_clk: main-run { pins { pinmux = <0x3401>; }; };
 			main_off: main-stop { pins { pinmux = <0x3400>; output-low; }; };
 			front_clk: front-run { pins { pinmux = <0x3201>; }; };
@@ -16,6 +18,12 @@
 		__overlay__ {
 			#address-cells = <2>;
 			#size-cells = <2>;
+			wide_bus: i2c@11d02000 {
+				compatible = "xiaomi,cannon-camera-i2c";
+				reg = <0 0x11d02000 0 0x1000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
 			main_bus: i2c@11d21000 {
 				compatible = "xiaomi,cannon-camera-i2c";
 				reg = <0 0x11d21000 0 0x1000>;
@@ -41,7 +49,8 @@
 					l2: cam-l2 { regulator-name = "cam-l2"; };
 					l3: cam-l3 { regulator-name = "cam-l3"; };
 					l5: cam-l5 { regulator-name = "cam-l5"; };
-					l7: cam-l7 { regulator-name = "cam-l7"; };
+					l6: cam-l6 { regulator-name = "cam-l6"; };
+				l7: cam-l7 { regulator-name = "cam-l7"; };
 				};
 			};
 			main-identify {
@@ -72,6 +81,19 @@
 				avdd-supply = <&l5>;
 				dvdd-supply = <&l1>;
 				i2c-bus = <&front_bus>;
+			};
+			wide-identify {
+				compatible = "xiaomi,cannon-wide-id";
+				pinctrl-names = "run", "stop";
+				pinctrl-0 = <&wide_clk>;
+				pinctrl-1 = <&wide_off>;
+				clocks = <0x10 17>;
+				clock-names = "xclk";
+				reset-gpios = <0x1e 56 1>;
+				core-gpios = <0x1e 82 0>;
+				dovdd-supply = <&cam_io>;
+				avdd-supply = <&l6>;
+				i2c-bus = <&wide_bus>;
 			};
 		};
 	};

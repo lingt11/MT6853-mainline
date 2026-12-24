@@ -74,6 +74,7 @@ static void free_image(void *p)
 
 struct shot_mode {
 	u32 width, height, pitch, stride_flags, count;
+	bool drop_late;
 	u16 addr;
 	bool scene, dual;
 	const char *name;
@@ -158,7 +159,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	if (!s || !s->buf || s->used || !try_module_get(mod))
 		goto unlock;
 	if (m->pitch < bytes || m->height > s->capacity / m->pitch ||
-	    s->capacity != (m->dual ? SHOT_LARGE : SHOT_SIZE))
+	    s->capacity != ((m->dual || m->count) ? SHOT_LARGE : SHOT_SIZE))
 		goto release;
 	s->used = true;
 	drain = symbol_get(cannon_mt6853_camsv_quiesce);
@@ -238,6 +239,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	}
 	if (!ret && m->count) {
 		u8 *pixels = s->buf + SHOT_PAD;
+		u32 late = 0;
 
 		for (u32 i = 1; i <= m->count; i++) {
 			u64 stamp;
@@ -247,6 +249,11 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 				break;
 			}
 			ret = READ_ONCE(q.result);
+			/* A single DMA slot can be reused before the worker runs.
+			 * Consume one completion per frame, never publish a torn copy.
+			 */
+			if (!ret && m->drop_late && READ_ONCE(q.sof) != i && ++late < 12)
+				continue;
 			if (ret || READ_ONCE(q.sof) != i) {
 				ret = ret ?: -EOVERFLOW;
 				break;
@@ -254,8 +261,13 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 			stamp = READ_ONCE(q.last_ns);
 			dma_rmb();
 			ret = m->deliver(pixels, m->pitch, bytes, m->height);
-			if (READ_ONCE(q.sof) != i)
+			dma_rmb();
+			if (!ret && READ_ONCE(q.sof) != i) {
+				if (m->drop_late && ++late < 12)
+					continue;
 				ret = -EOVERFLOW;
+			}
+			late = 0;
 			if (ret == -ECANCELED) {
 				stopped = true;
 				ret = 0;

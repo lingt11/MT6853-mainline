@@ -29,6 +29,16 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 {
 	if (READ_ONCE(cancelled))
 		return -ECANCELED;
+	if (source->wide) {
+		if (pitch != 2048 || bytes != 2040 || rows != 1224)
+			return -EINVAL;
+		for (unsigned int y = 0; y < 360; y++) {
+			unsigned int sy = 153 + 2 * ((y * 51 + 25) / 40);
+
+			memcpy(scratch + y * 4096, src + sy * 2048, 4096);
+		}
+		return 0;
+	}
 	if (pitch != 1600 || bytes != 1600 || rows != 720)
 		return -EINVAL;
 	/* No user-visible data until the capture path checks the next SOF. */
@@ -49,7 +59,9 @@ static int publish_hd(u32 frame, u64 stamp)
 	dst = vb2_plane_vaddr(vb, 0);
 	if (!dst)
 		return -EFAULT;
-	if (standard)
+	if (source->wide)
+		make_wide_yuv(dst, scratch, source->pix.pixelformat == V4L2_PIX_FMT_NV12);
+	else if (standard)
 		make_yuv(dst, scratch, source->rear || !scene,
 			 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
 	else
@@ -205,7 +217,7 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -EBUSY;
 	}
-	scratch = vzalloc(HD_BYTES);
+	scratch = vzalloc(n->wide ? 720U * 2048 : HD_BYTES);
 	if (!scratch) {
 		mutex_unlock(&stream_lock);
 		hd_return(n, VB2_BUF_STATE_QUEUED);
@@ -217,7 +229,10 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 	mutex_unlock(&stream_lock);
 	n->reads = 0;
 	cancelled = false;
-	queue_work(system_highpri_wq, &record_work);
+	if (n->wide && cpu_online(6))
+		queue_work_on(6, system_highpri_wq, &record_work);
+	else
+		queue_work(system_highpri_wq, &record_work);
 	return 0;
 }
 

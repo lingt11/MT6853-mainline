@@ -2,10 +2,14 @@
 /* IMGO stays off unless the separate single-shot parameter is set. */
 #include <linux/iopoll.h>
 #include "single.h"
+#ifdef CANNON_WIDE_VIDEO
+static const bool tg_test = true;
+#else
 static bool tg_test;
 module_param(tg_test, bool, 0400);
+#endif
 
-static int tg_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *r)
+static int ov_tg_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *r)
 {
 	const u32 clocks = BIT(6) | BIT(7) | GENMASK(12, 10);
 	void __iomem *cam, *sv;
@@ -51,7 +55,7 @@ static int tg_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *r)
 	if (!(readl(sv + 0x130) & 1) || readl(sv + 0x10) != 0x40000001 ||
 	    (readl(sv + 0x134) & 1) || readl(sv + 0x420))
 		goto restore;
-	if (single) {
+	if (ov_video || single) {
 		ret = capture_one(dev, ad, sv, r);
 		goto restore;
 	}

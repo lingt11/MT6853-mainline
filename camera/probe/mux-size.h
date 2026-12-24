@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "tg-test.h"
 /* CAM_MUX index 3 is a routing test, not proof of CAMSV instance ID. */
+#ifdef CANNON_WIDE_VIDEO
+static const bool cam_mux = true;
+#else
 static bool cam_mux;
 module_param(cam_mux, bool, 0400);
+#endif
 
-static int downstream_bars(struct device *dev, struct i2c_adapter *ad,
+static int ov_downstream_bars(struct device *dev, struct i2c_adapter *ad,
 			   void __iomem *r, u32 expected)
 {
 	void __iomem *c = r + 0x400;
@@ -33,7 +37,7 @@ static int downstream_bars(struct device *dev, struct i2c_adapter *ad,
 	if (readl(c + 0x10) != (enabled | BIT(idx)) || readl(chk + 4) != expected ||
 	    readl(chk + 8))
 		goto restore;
-	ret = tg_test ? tg_bars(dev, ad, r) : stream_bars(dev, ad, r, NULL);
+	ret = tg_test ? ov_tg_bars(dev, ad, r) : stream_bars(dev, ad, r, NULL);
 	size = readl(chk + 8);
 	err = readl(chk + 12);
 	irq = readl(c + 0xa0) & (3U << (idx * 2));
@@ -77,7 +81,7 @@ static int measure_bars(struct device *dev, struct i2c_adapter *ad, void __iomem
 	if (!(readl(m) & 1) || (readl(m + 4) & 0x30f) != 8 ||
 	    readl(m + 0x20) != expected || readl(m + 0x30))
 		goto restore;
-	ret = cam_mux ? downstream_bars(dev, ad, r, expected) :
+	ret = cam_mux ? ov_downstream_bars(dev, ad, r, expected) :
 			stream_bars(dev, ad, r, NULL);
 	size = readl(m + 0x30);
 	err = readl(m + 0x34);
