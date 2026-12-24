@@ -15,7 +15,7 @@ wpctl status
 
 ## 内置麦克风与听筒
 
-使用配套的 cannon_snd.ko、cannon_audio_amp.ko 和 HiFi.conf。声卡默认开启 capture=1，使用 UL1 采集 PCM 3，AIN3 路由复制到双声道。UCM Mic 使用 48 kHz，桌面可选择 Internal Microphone，USB 音频输入单独保留。capture=0 的安装应同时去掉 Mic 段。
+启用传感器硬件总线时，功放使用 I²C6，加载前需先注册该适配器。使用配套的 cannon_snd.ko、cannon_audio_amp.ko 和 HiFi.conf。声卡默认开启 capture=1，使用 UL1 采集 PCM 3，AIN3 路由复制到双声道。UCM Mic 使用 48 kHz，桌面可选择 Internal Microphone，USB 音频输入单独保留。capture=0 的安装应同时去掉 Mic 段。
 
 UCM Handset 先关闭外放、I2S3 和 HP，再切换 AW87359 接收模式及 MT6359 Voice Playback。初始 Handset Volume 使用最低档。退出时先断开模拟通道再恢复功放的扬声器模式。请通过声卡配置切换，避免单独改变功放控件。WirePlumber 下可选择 HiFi (Handset, Mic)，恢复外放选择 HiFi (Mic, Speaker)。
 

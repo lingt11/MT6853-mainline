@@ -11,6 +11,15 @@ static bool matches(const char *path, u32 id)
 	of_node_put(np);
 	return ok;
 }
+static bool exists(const char *path)
+{
+	struct device_node *np = of_find_node_by_path(path);
+	bool found = !!np;
+
+	of_node_put(np);
+	return found;
+}
+
 static int __init install_overlay(void)
 {
 	int ret;
@@ -19,6 +28,12 @@ static int __init install_overlay(void)
 	    !of_machine_is_compatible("mediatek,mt6853") ||
 	    !matches("/syscon@10000000", 0x10) ||
 	    !matches("/pinctrl@10005000", 0x1e))
+		return -ENODEV;
+	if (exists("/cannon-imu") || exists("/cannon-sensors") ||
+	    exists("/spi@11012000") || exists("/i2c@11d20000") ||
+	    exists("/i2c@11f00000"))
+		return -EBUSY;
+	if (!matches("/syscon@10001000", 0x0f))
 		return -ENODEV;
 	ret = of_overlay_fdt_apply(cam_blob, sizeof(cam_blob), &cookie, NULL);
 	if (ret && cookie > 0)

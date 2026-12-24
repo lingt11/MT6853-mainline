@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
-// Minimal AW87519 bring-up over bit-banged I2C6 GPIOs for Cannon.
+// Cannon AW87519 and AW87359 on I2C6, with legacy GPIO fallback.
 #include <linux/module.h>
 #include <linux/io.h>
+#include <linux/i2c.h>
+#include <linux/of.h>
 #include <linux/delay.h>
 
 #define PIN_BASE 0x10005000
@@ -16,6 +18,7 @@ extern int cannon_pmic_read16(u16 reg);
 extern int cannon_pmic_write16(u16 addr, u16 data);
 
 static void __iomem *pio;
+static struct i2c_adapter *amp_bus;
 
 static void pin_mode(int pin, int group_off, int group_base, int shift)
 {
@@ -111,6 +114,15 @@ static int aw_write_addr(u8 addr, u8 reg, u8 val)
     int try, ret = 0;
     for (try = 0; try < 5; try++) {
         ret = 0;
+        if (amp_bus) {
+            u8 bytes[] = { reg, val };
+            struct i2c_msg msg = { .addr = addr, .len = 2, .buf = bytes };
+
+            if (i2c_transfer(amp_bus, &msg, 1) == 1)
+                return 0;
+            msleep(2);
+            continue;
+        }
         i2c_start();
         ret |= i2c_write_byte(addr << 1);
         ret |= i2c_write_byte(reg);
@@ -130,6 +142,15 @@ static int aw_write(u8 reg, u8 val)
 static int aw_read_addr(u8 addr, u8 reg, u8 *val)
 {
     int ret = 0;
+
+    if (amp_bus) {
+        struct i2c_msg msgs[] = {
+            { .addr = addr, .len = 1, .buf = &reg },
+            { .addr = addr, .len = 1, .flags = I2C_M_RD, .buf = val },
+        };
+
+        return i2c_transfer(amp_bus, msgs, 2) == 2 ? 0 : -EIO;
+    }
     i2c_start();
     ret |= i2c_write_byte(addr << 1);
     ret |= i2c_write_byte(reg);
@@ -224,6 +245,7 @@ EXPORT_SYMBOL_GPL(cannon_receiver_mode);
 
 static int __init cannon_amp_init(void)
 {
+    struct device_node *np;
     int i, ret = 0;
     int (*pmic_r)(u16) = NULL;
     int (*pmic_w)(u16, u16) = NULL;
@@ -248,13 +270,29 @@ static int __init cannon_amp_init(void)
     pio = ioremap(PIN_BASE, 0x1000);
     if (!pio) return -ENOMEM;
 
-    /* I2C6 pins 109/110 -> GPIO mode; reset pin 140 -> GPIO out */
-    pin_mode(PIN_SCL, 0x3d0, 0, 4 * (PIN_SCL - 104));
-    pin_mode(PIN_SDA, 0x3d0, 0, 4 * (PIN_SDA - 104));
+    np = of_find_node_by_path("/i2c@11f00000");
+    if (np) {
+        /* The overlay can be visible before deferred pinctrl probe completes. */
+        for (i = 0; i < 100; i++) {
+            amp_bus = of_get_i2c_adapter_by_node(np);
+            if (amp_bus)
+                break;
+            msleep(20);
+        }
+        of_node_put(np);
+        if (!amp_bus) {
+            iounmap(pio);
+            return -ENODEV;
+        }
+        pr_info("cannon_amp: %s\n", amp_bus->name);
+    }
+    if (!amp_bus) {
+        pin_mode(PIN_SCL, 0x3d0, 0, 4 * (PIN_SCL - 104));
+        pin_mode(PIN_SDA, 0x3d0, 0, 4 * (PIN_SDA - 104));
+        set_dir(PIN_SCL, 0); set_out(PIN_SCL, 0);
+        set_dir(PIN_SDA, 0); set_out(PIN_SDA, 0);
+    }
     pin_mode(PIN_RST, 0x410, 0, 4 * (PIN_RST - 136));
-
-    set_dir(PIN_SCL, 0); set_out(PIN_SCL, 0);
-    set_dir(PIN_SDA, 0); set_out(PIN_SDA, 0);
     set_dir(PIN_RST, 1);
 
     set_out(PIN_RST, 0); msleep(5);
@@ -291,6 +329,8 @@ static int __init cannon_amp_init(void)
 
 static void __exit cannon_amp_exit(void)
 {
+    if (amp_bus)
+        i2c_put_adapter(amp_bus);
     if (pio) {
         set_out(PIN_RST, 0);
         iounmap(pio);

@@ -24,3 +24,12 @@ obj-m += industrialio.o industrialio-triggered-buffer.o kfifo_buf.o ak8975.o stk
 industrialio-y := industrialio-core.o industrialio-event.o inkern.o industrialio-buffer.o industrialio-trigger.o
 ccflags-y += -DCONFIG_IIO_CONSUMERS_PER_TRIGGER=2
 obj-m += bmi270_core.o cannon-imu.o
+ifeq ($(CONFIG_SPI_MT65XX),y)
+obj-m += cannon-bmi220.o cannon-i2c1.o cannon-hw-bus.o
+$(obj)/cannon-hw-bus.o: $(obj)/hardware-blob.h
+targets += hardware-blob.h hardware.dtbo
+$(obj)/hardware-blob.h: $(obj)/hardware.dtbo FORCE
+	$(call if_changed,camblob)
+$(obj)/hardware.dtbo: $(src)/hardware.dts FORCE
+	$(call if_changed,camtree)
+endif

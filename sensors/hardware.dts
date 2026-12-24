@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/pinctrl@10005000";
+		__overlay__ {
+			amp_i2c: amp-i2c6 {
+				pins { pinmux = <0x6d01 0x6e01>; };
+			};
+			sensor_spi: sensor-spi2 {
+				pins { pinmux = <0x1901 0x1801 0x1a01 0x1b01>; };
+			};
+			sensor_i2c: sensor-i2c1 {
+				pins { pinmux = <0x6301 0x6401>; };
+			};
+		};
+	};
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			spi@11012000 {
+				compatible = "mediatek,mt6765-spi";
+				reg = <0 0x11012000 0 0x100>;
+				interrupts = <0 161 4>;
+				clocks = <0x10 77>, <0x10 22>, <0x0f 62>;
+				clock-names = "parent-clk", "sel-clk", "spi-clk";
+				mediatek,pad-select = <0>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&sensor_spi>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				imu@0 {
+					compatible = "xiaomi,cannon-bmi220";
+					reg = <0>;
+					spi-max-frequency = <2000000>;
+				};
+			};
+			i2c@11f00000 {
+				compatible = "xiaomi,cannon-i2c6";
+				reg = <0 0x11f00000 0 0x1000>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&amp_i2c>;
+			};
+			i2c@11d20000 {
+				compatible = "xiaomi,cannon-i2c1";
+				reg = <0 0x11d20000 0 0x1000>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&sensor_i2c>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				light@46 { compatible = "sensortek,stk3335"; reg = <0x46>; };
+				magnetometer@c { compatible = "asahi-kasei,ak09918"; reg = <0xc>; };
+			};
+		};
+	};
+};
