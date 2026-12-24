@@ -27,11 +27,13 @@ static void bus_close(void)
 static bool otg_busy;
 #include "guard.inc"
 #include "fled.inc"
+#include "white.inc"
 #include "sd.inc"
 #include "otg.inc"
 static bool fled_ready;
 static void cleanup(void)
 {
+	stop_white();
 	stop_otg();
 	if (fled_ready)
 		device_remove_groups(parent, fled_groups);
@@ -93,8 +95,10 @@ static int __init start(void)
 		if (!ret) {
 			ret = device_add_groups(parent, fled_groups);
 			fled_ready = !ret;
-			if (!ret)
+			if (!ret) {
 				start_otg();
+				start_white();
+			}
 		}
 	}
 	if (ret)

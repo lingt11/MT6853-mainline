@@ -8,6 +8,12 @@
 #include "curve.inc"
 static DEFINE_MUTEX(lock);
 static struct class *leds;
+struct class *cannon_led_class(void);
+struct class *cannon_led_class(void)
+{
+	return leds;
+}
+EXPORT_SYMBOL_GPL(cannon_led_class);
 static struct device *dev;
 static struct backlight_device *bdev;
 static int last = 208, original;
