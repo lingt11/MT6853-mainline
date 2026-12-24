@@ -105,8 +105,10 @@ static int cannon_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
     return ret;
 }
 
+#include "jack.h"
 static int cannon_init(struct snd_soc_pcm_runtime *rtd)
 {
+    int ret;
     struct snd_soc_component *cmpnt_afe = snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
     struct snd_soc_component *cmpnt_codec = snd_soc_rtd_to_codec(rtd, 0)->component;
     struct mtk_base_afe *afe;
@@ -120,7 +122,10 @@ static int cannon_init(struct snd_soc_pcm_runtime *rtd)
     afe_priv = afe->platform_priv;
     mt6359_set_mtkaif_protocol(cmpnt_codec, 2);
     afe_priv->mtkaif_protocol = 2;
-    return cannon_mtkaif_calibration(rtd);
+    ret = cannon_mtkaif_calibration(rtd);
+    if (!ret)
+        hp_start(rtd);
+    return ret;
 }
 
 static struct snd_soc_dai_link_component cannon_cpu_dl1 = {
@@ -184,6 +189,7 @@ static struct snd_soc_dai_link cannon_dai_links[] = {
         .no_pcm = 1,
         .ignore_suspend = 1,
         .init = cannon_init,
+        .exit = hp_stop,
         .cpus = &cannon_cpu_adda,
         .num_cpus = 1,
         .codecs = &cannon_codec,
@@ -249,8 +255,10 @@ struct cannon_card_state {
     struct snd_soc_dai_link links[ARRAY_SIZE(cannon_dai_links)];
     struct snd_soc_aux_dev accdet;
     struct snd_soc_jack jack;
+    struct cannon_hp hp;
 };
 
+#include "jack-init.h"
 static int cannon_accdet_init(struct snd_soc_component *component)
 {
     struct cannon_card_state *state = snd_soc_card_get_drvdata(component->card);
