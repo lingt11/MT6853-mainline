@@ -25,3 +25,9 @@ python3 check.py
 ## 继续调试
 
 原厂 stp_chrdev_gps.c 的 ioctl 8 读取 WMT 芯片信息，不能证明 GPS 数据通道应答。原厂 libmnl 的 GFNS 发送路径包含 MCU 确认处理。下一步核对 mnld 与 libmnl 启动时的 STP 和 FWCTL 交互，区分用户态初始化缺失和 STP 接收问题。尚未确认固件直接输出 NMEA。
+
+## DSP 握手
+
+在上述设备上运行 `python3 handshake.py`。脚本核对 WMT 标识，只发送一次 116 字节的原厂 BootDSP 初始化请求。真机回复 20 字节，类型 0xfe31，校验通过。脚本不会下发 DSP 代码。
+
+隔离运行的原厂 libmnl 接收该回复后发出 0xfe0c 分片。首片序号 1，线上 1419 字节，解转义后 1412 字节。未转交分片时观察到相同序号三次。帧体中的 AA 编码为 DE DF，DE 编码为 DE E0。长度和累加校验均基于转义前的数据。下一步需核对板级初始化参数、固件来源和分片确认，再测试完整启动。当前不能用 gpsd 读取定位。
