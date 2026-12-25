@@ -95,7 +95,7 @@
 +	.popsection
 --- a/arch/arm64/kernel/setup.c
 +++ b/arch/arm64/kernel/setup.c
-@@ -167,6 +167,99 @@
+@@ -167,6 +167,185 @@
  		pr_warn("Large number of MPIDR hash buckets detected\n");
  }
  
@@ -192,10 +192,96 @@
 +	return added;
 +}
 +
++/* LK uses little-endian CCCI records, unlike the surrounding FDT cells.
++ * Only inspect the dedicated tag block. Never map the modem or AP/MD data.
++ */
++#include <linux/unaligned.h>
++static bool __init cannon_md_range(const void *fdt, const char *type,
++				   u64 addr, u64 size)
++{
++	int parent = fdt_path_offset(fdt, "/reserved-memory");
++	int node, len;
++	const fdt64_t *reg;
++
++	if (!size || addr + size < addr || parent < 0 ||
++	    memblock_overlaps_region(&memblock.memory, addr, size))
++		return false;
++	fdt_for_each_subnode(node, fdt, parent) {
++		if (fdt_node_check_compatible(fdt, node, type) ||
++		    !fdt_getprop(fdt, node, "no-map", NULL))
++			continue;
++		reg = fdt_getprop(fdt, node, "reg", &len);
++		if (reg && len == 16 && fdt64_ld(reg) == addr &&
++		    fdt64_ld(reg + 1) == size)
++			return true;
++	}
++	return false;
++}
++
++static void __init cannon_md_info(const void *fdt)
++{
++	static u8 buf[4096] __initdata;
++	const u8 *info, *t, *data;
++	u32 size, count, i, pos = 0, off, len, next;
++	int n, chosen = fdt_path_offset(fdt, "/chosen");
++	bool hdr = false, smem = false, cache = false, md1 = false;
++
++	if (chosen < 0)
++		return;
++	info = fdt_getprop(fdt, chosen, "ccci,modem_info_v2", &n);
++	if (!info || n != 48) {
++		pr_info("cannon-md: no LK v2 handoff\n");
++		return;
++	}
++	size = get_unaligned_le32(info + 8);
++	count = get_unaligned_le32(info + 20);
++	if (get_unaligned_le64(info) != 0xbff60000 ||
++	    get_unaligned_le32(info + 12) || get_unaligned_le32(info + 16) != 3 ||
++	    get_unaligned_le32(info + 24) != 1 || get_unaligned_le32(info + 28) ||
++	    size < 76 || size > sizeof(buf) || !count || count > size / 76 ||
++	    !cannon_md_range(fdt, "mediatek,ccci_tag_mem", 0xbff60000, 0x10000) ||
++	    !cannon_md_range(fdt, "mediatek,ap_md_nc_smem", 0x8e000000, 0x300000) ||
++	    !cannon_md_range(fdt, "mediatek,ap_md_c_smem", 0x88000000, 0x4960000)) {
++		pr_info("cannon-md: unrecognized LK layout, skipped\n");
++		return;
++	}
++	if (copy_from_early_mem(buf, 0xbff60000, size))
++		goto out;
++	for (i = 0; i < count; i++) {
++		if (pos > size - 76)
++			goto out;
++		t = buf + pos;
++		off = get_unaligned_le32(t + 64);
++		len = get_unaligned_le32(t + 68);
++		next = get_unaligned_le32(t + 72);
++		if (off > size || len > size - off || !memchr(t, 0, 64) ||
++		    (i + 1 < count && next < pos + 76))
++			goto out;
++		data = buf + off;
++		if (!strcmp((const char *)t, "hdr_count") && len == 4)
++			hdr = get_unaligned_le32(data) == 1;
++		if (!strcmp((const char *)t, "hdr_tbl_inf") && len >= 24)
++			md1 = !data[12] && !data[13] && get_unaligned_le32(data + 8);
++		if (!strcmp((const char *)t, "smem_layout") && len >= 36)
++			smem = get_unaligned_le64(data) == 0x8e000000 &&
++			       !get_unaligned_le32(data + 8) &&
++			       get_unaligned_le32(data + 12) == 0x300000 &&
++			       get_unaligned_le32(data + 32) == 0x300000;
++		if (!strcmp((const char *)t, "md1_bank4_cache_info") && len >= 20)
++			cache = get_unaligned_le64(data) == 0x88000000 &&
++				get_unaligned_le32(data + 12) == 0x4960000;
++		pos = next;
++	}
++	pr_info("cannon-md: LK tags=%u bytes=%u single=%d md1=%d nc=%d cache=%d\n",
++		count, size, hdr, md1, smem, cache);
++out:
++	memzero_explicit(buf, sizeof(buf));
++}
++
  static void __init setup_machine_fdt(phys_addr_t dt_phys)
  {
  	int size = 0;
-@@ -196,6 +289,14 @@
+@@ -196,6 +375,16 @@
  			cpu_relax();
  	}
  
@@ -204,6 +290,8 @@
 +		int mb = cannon_import_memory(cannon_lk_fdt);
 +
 +		pr_info("cannon10: additional RAM %d MiB (-1 invalid LK FDT)\n", mb);
++		if (mb >= 0)
++			cannon_md_info(cannon_lk_fdt);
 +		memzero_explicit(cannon_lk_fdt, sizeof(cannon_lk_fdt));
 +	}
 +

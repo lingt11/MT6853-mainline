@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 D=/opt/cannon-player
 V=$D/vdec
 [[ $EUID = 0 && $(stat -c '%u:%a' "$V") = 0:700 ]]
-grep -q ' #15[234] ' /proc/version
+grep -q ' #15[2345] ' /proc/version
 getent passwd qq >/dev/null
 for k in cannon_venc.ko cannon_vcu_caps.ko; do cmp "$k" "$V/$k"; done
 test ! -e /sys/module/cannon_venc
