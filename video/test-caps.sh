@@ -167,6 +167,11 @@ if [[ ${V4L2_DEC:-0} = 1 ]]; then
 fi
 module_height=$h
 if [[ ${NEGOTIATE:-0} = 1 ]]; then module_height=240; fi
+if [[ ${HEVC_PROBE:-0} = 1 ]]; then
+ test "${VPUD_PRELOAD:-}" = /vendor/lib/libhevc_fixture.so
+ test -s "$d$VPUD_PRELOAD"
+ native_args+=(hevc_probe=1)
+fi
 insmod ./cannon_vcu_caps.ko negotiate="${NEGOTIATE:-0}" lazy_decode="${LAZY_DECODE:-0}" inter="${INTER:-0}" m2m_decode="${V4L2_DEC:-0}" uhd_clock="${UHD_CLOCK:-0}" stock_clock="${STOCK_CLOCK:-0}" height="$module_height" sizes="${SIZES:-0}" init_h264="${INIT_H264:-0}" configure="${CONFIGURE:-0}" trace_frame="${TRACE_FRAME:-0}" encode="${ENCODE:-0}" header="${HEADER:-0}" decode="${DECODE:-0}" live="${LIVE:-0}" frames="$module_frames" "${native_args[@]}"
 cleanup(){
  if mountpoint -q "$d/proc";then umount "$d/proc";fi
@@ -389,6 +394,14 @@ if [[ ${TRACE_FRAME:-0} = 1 ]]; then
   test "$(cat "$params/mv_ok")" = "$count"
   check_log
   echo "VDEC_CLOSED frames=$count"
+  exit 0
+ fi
+ if [[ ${HEVC_PROBE:-0} = 1 ]]; then
+  test "$(cat "$params/parsed")" = 1
+  echo HEVC_HEADERS_OK
+  echo "hevc_refs=$(cat "$params/hevc_refs")"
+  test "$(cat "$params/hevc_refs")" = 1
+  echo HEVC_SHADOW_REFS_OK
   exit 0
  fi
  if [[ ${HEADER:-0} = 1 ]]; then echo "Header-only mode is diagnostic"; exit 2; fi

@@ -444,3 +444,17 @@ python3 -I decode_motion.py v4l2.h264 --hash-tiled decoded.raw > frames.sha
 - 解码仅向原厂服务映射四页寄存器。兼容库请求普通 MT21 输出，内核单独配置运动矢量缓冲区并检查回读。4K 图像按 3840×2176 存放，亮度块 16×32，色度块 16×16。含 B 帧时，前两个区保存参考画面，其余两个区存放 B 帧。复用前等待复制完成。UFO 压缩布局不在支持范围内。
 - 编解码均轮询硬件完成位。gce 目录的通道测试独立于这条路径。高频选项受原厂频率档与电压模式约束，遇到不匹配会拒绝启动。尚未接入系统级动态调压与带宽管理。
 - 默认 HEIGHT=240。旧的 ENCODE=1 诊断入口仅适用于 320×240，单帧使用 verify.py。V4L2 编码测试支持 1 至 60 帧，整批导出解码上限 30 帧。码流缓冲区为 64 KiB 或 1 MiB（高清预设），尾部预留 256 字节。三字节 IDR 起始码可补齐为四字节，补齐后仍须满足长度上限。
+
+## HEVC 诊断
+
+目前只验证了 320×240、8 位合成彩条的取码和部分寄存器配置。尚未输出解码帧，播放器仍走原有路径。测试需独占解码器，在独立测试目录运行，勿替换常驻服务的库。
+
+- `hevc_fetch=1` 单独加载诊断模块，硬件从内核专用缓冲区取码。读取模块参数 `fetch_result`，0 表示 IDR 的 526 字节全部匹配。确认 `dec_idle=1` 后再卸载。该模式不运行 vpud。
+- `HEVC_PROBE=1` 使用原厂服务和影子寄存器。测试库模拟固定样本的移位读取，不能用于真实解码。脚本核对 MM21 布局、两组参考帧和运动矢量基址。基址检查不覆盖整个 DMA 写入范围。
+
+在 video 源码目录构建 ARM32 测试库，将产物放入测试目录的 probe/vendor/lib/ 后，在测试目录运行第二条命令。
+
+```sh
+clang --target=armv7a-linux-androideabi30 -fPIC -Os -shared -nostdlib -fuse-ld=lld -Wl,-soname,libhevc_fixture.so -o libhevc_fixture.so hevc_fixture.c
+VPUD_PRELOAD=/vendor/lib/libhevc_fixture.so HEVC_PROBE=1 INIT_H264=1 TRACE_FRAME=1 DECODE=1 bash test-caps.sh
+```

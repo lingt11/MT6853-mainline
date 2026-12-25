@@ -18,6 +18,13 @@ struct packet {
 	u32 payload[20];
 };
 #include "bars_sample.h"
+#include "hevc_sample.h"
+static bool hevc_probe;
+module_param(hevc_probe, bool, 0400);
+static unsigned int dec_ipi(void)
+{
+	return hevc_probe ? 3 : 2;
+}
 #include "vcu_trace.h"
 static_assert(sizeof(struct packet) == 88);
 #define SEND _IOW('v', 0, struct packet)
@@ -26,8 +33,10 @@ static_assert(sizeof(struct packet) == 88);
 static void *shared, *shadow;
 #include "vdec_test.h"
 static int parsed;
+module_param(parsed, int, 0444);
 #include "vdec_rate.h"
 #include "vdec_live.h"
+#include "hevc_shadow.h"
 static unsigned long daemon_base;
 static DECLARE_WAIT_QUEUE_HEAD(queue);
 static atomic_t sent[2] = { ATOMIC_INIT(0), ATOMIC_INIT(0) };
@@ -122,8 +131,8 @@ static long reply(const struct packet *p)
 		mutex_lock(&lock);
 		answered |= BIT(enc);
 		mutex_unlock(&lock);
-		pr_info("cannon-vcu: %s H264 instance offset=%lx\n",
-			enc ? "enc" : "dec", off);
+		pr_info("cannon-vcu: %s instance ipi=%d offset=%lx\n",
+			enc ? "enc" : "dec", p->id, off);
 		return 0;
 	}
 	if (p->len < 36 || w[0] != (enc ? 0xd004 : 0xb006) || w[1] ||
@@ -218,6 +227,8 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			p.id, p.payload[0], p.payload[1], p.len, current->comm);
 		if (!p.id)
 			return reply(&p);
+		if (hevc_probe && (p.id != dec_ipi() || p.len < 8))
+			return -EINVAL;
 		enc = p.id >= 14;
 		if (live && p.id == 2 && p.len >= 16 && p.payload[0] == 0xc000) {
 			ret = dec_wait(&p, ptr);
@@ -275,6 +286,12 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 					return 0;
 				}
 			}
+			if (hevc_probe && (p.len < 16 || p.payload[2] != 0x100 ||
+					   !dec_layout_ok(pic, true) || (pic[13] & 7))) {
+				return wait_event_interruptible(queue, false);
+			}
+			if (hevc_probe && READ_ONCE(parsed) && !p.payload[1])
+				WRITE_ONCE(hevc_refs, check_hevc_refs());
 			if (!p.payload[1] && !READ_ONCE(parsed)) {
 				WRITE_ONCE(parsed, 1);
 				wake_up_interruptible(&queue);
@@ -367,7 +384,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 					*(u32 *)(vsi + 0x1af0) = 4;
 				}
 				p = (struct packet){
-					.id = 2,
+					.id = dec_ipi(),
 					.len = 24,
 					.payload = { 0xa001, instance[0],
 						     dec_len, dec_block, 0, 0 }
@@ -436,7 +453,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		    atomic_xchg(&sent[enc], 3) == 3)
 			return -EAGAIN;
 		p = (struct packet){
-			.id = enc ? 15 : 2,
+			.id = enc ? 15 : dec_ipi(),
 			.len = 8,
 			.payload = { enc ? 0xc003 : 0xa003,
 				     READ_ONCE(instance[enc]) },
@@ -452,7 +469,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	};
 	if (init_h264)
 		p = (struct packet){
-			.id = enc ? 15 : 2,
+			.id = enc ? 15 : dec_ipi(),
 			.len = 16,
 			.payload = { enc ? 0xc000 : 0xa000, 0, 0x100, 0 },
 		};
@@ -494,10 +511,15 @@ static struct miscdevice vcu = {
 	.fops = &ops,
 	.mode = 0600,
 };
+#include "hevc_fetch.h"
 static int __init start(void)
 {
 	int ret;
 
+	if (hevc_fetch)
+		return hevc_fetch_init();
+	if (hevc_probe && (!decode || live || m2m_decode || frames || height != 240))
+		return -EINVAL;
 	if (negotiate && (!lazy_decode || height != 240))
 		return -EINVAL;
 	if (lazy_decode && !m2m_decode)
@@ -573,6 +595,11 @@ static int __init start(void)
 }
 static void __exit stop(void)
 {
+	if (hevc_fetch) {
+		if (dec_shutdown())
+			pool_close();
+		return;
+	}
 	misc_deregister(&vcu);
 	put_pid(decoder_client);
 	drain_copies();

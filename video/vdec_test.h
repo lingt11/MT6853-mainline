@@ -221,13 +221,15 @@ static int start_decode(struct packet *p, u32 handle, unsigned long offset)
 			return ret;
 	}
 	vsi_offset = offset;
-	dec_len = bars_full_h264_len;
+	dec_len = hevc_probe ? sizeof(hevc_idr) : bars_full_h264_len;
+	if (dec_len > dec_block - 256)
+		return -EINVAL;
 	if (frames || m2m_decode) {
 		ret = prepare_picture(0);
 		if (ret)
 			return ret;
 	} else
-		memcpy(bs_in->cpu, bars_full_h264, dec_len);
+		memcpy(bs_in->cpu, hevc_probe ? hevc_idr : bars_full_h264, dec_len);
 	*(u64 *)(vsi + 0x1a38) = bs_in->addr;
 	*(u64 *)(vsi + 0x1a40) = U64_MAX;
 	*(u64 *)(vsi + 0x1a48) = raw_out->addr;
@@ -238,7 +240,7 @@ static int start_decode(struct packet *p, u32 handle, unsigned long offset)
 	*(u64 *)(vsi + 0x1ad0) = 0x600;
 	*(u32 *)(vsi + 0x1ad8) = 2;
 	smp_store_release(&dec_stream_ready, true);
-	*p = (struct packet){ .id = 2,
+	*p = (struct packet){ .id = dec_ipi(),
 			      .len = 24,
 			      .payload = { 0xa001, handle, dec_len, dec_block,
 					   0, 0 } };
