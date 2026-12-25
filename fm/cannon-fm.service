@@ -1,0 +1,15 @@
+[Unit]
+Description=Cannon FM receiver and CONNSYS audio routing
+After=cannon-wifi.service cannon-audio.service alsa-restore.service
+Wants=cannon-wifi.service cannon-audio.service
+ConditionPathExists=/sys/module/wmt_drv
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/modprobe fmradio_drv
+ExecStart=/usr/bin/amixer -q -c cannonmt6359 cset "name=UL3_CH1 CONNSYS_I2S_CH1" on
+ExecStart=/usr/bin/amixer -q -c cannonmt6359 cset "name=UL3_CH2 CONNSYS_I2S_CH2" on
+
+[Install]
+WantedBy=multi-user.target

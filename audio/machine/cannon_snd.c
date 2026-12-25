@@ -136,6 +136,14 @@ static struct snd_soc_dai_link_component cannon_cpu_ul1 = {
     .name = "11210000.syscon:audio-controller",
     .dai_name = "UL1",
 };
+static struct snd_soc_dai_link_component cannon_ul3 = {
+    .name = "11210000.syscon:audio-controller",
+    .dai_name = "UL3",
+};
+static struct snd_soc_dai_link_component cannon_conn = {
+    .name = "11210000.syscon:audio-controller",
+    .dai_name = "CONNSYS_I2S",
+};
 static struct snd_soc_dai_link_component cannon_cpu_adda = {
     .name = "11210000.syscon:audio-controller",
     .dai_name = "ADDA",
@@ -221,6 +229,31 @@ static struct snd_soc_dai_link cannon_dai_links[] = {
         .dynamic = 1,
         .capture_only = 1,
         .cpus = &cannon_cpu_ul1,
+        .num_cpus = 1,
+        .codecs = &snd_soc_dummy_dlc,
+        .num_codecs = 1,
+        .platforms = &cannon_platform,
+        .num_platforms = 1,
+    },
+    {
+        .name = "FM I2S",
+        .stream_name = "FM I2S",
+        .no_pcm = 1,
+        .capture_only = 1,
+        .cpus = &cannon_conn,
+        .num_cpus = 1,
+        .codecs = &snd_soc_dummy_dlc,
+        .num_codecs = 1,
+        .platforms = &cannon_platform,
+        .num_platforms = 1,
+    },
+    {
+        .name = "FM Radio",
+        .stream_name = "FM Radio",
+        .trigger = { SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE },
+        .dynamic = 1,
+        .capture_only = 1,
+        .cpus = &cannon_ul3,
         .num_cpus = 1,
         .codecs = &snd_soc_dummy_dlc,
         .num_codecs = 1,
@@ -356,6 +389,8 @@ static void cannon_configure_capture(struct snd_soc_card *card)
 	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH1", false, 0);
 	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH2", false, 1);
 	cannon_capture_control(card, "UL1_CH2 ADDA_UL_CH2", false, 1);
+	cannon_capture_control(card, "UL3_CH1 CONNSYS_I2S_CH1", false, 1);
+	cannon_capture_control(card, "UL3_CH2 CONNSYS_I2S_CH2", false, 1);
 	cannon_capture_control(card, "PGA1 Volume", false, 3);
 	cannon_capture_control(card, "PGA2 Volume", false, 3);
 }
@@ -374,7 +409,7 @@ static int cannon_snd_probe(struct platform_device *pdev)
     memcpy(state->links, cannon_dai_links, sizeof(state->links));
     state->card.dev = dev;
     state->card.dai_link = state->links;
-    state->card.num_links = ARRAY_SIZE(state->links) - !enable_capture;
+    state->card.num_links = enable_capture ? ARRAY_SIZE(state->links) : 3;
     state->links[1].playback_only = !enable_capture;
     snd_soc_card_set_drvdata(&state->card, state);
 

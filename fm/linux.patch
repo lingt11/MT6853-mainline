@@ -1,0 +1,39 @@
+--- a/Makefile
++++ b/Makefile
+@@ -47 +47 @@
+-obj-y += $(MODULE_NAME).o
++obj-m += $(MODULE_NAME).o
+@@ -121 +121 @@
+-$(FM_CHIP)-objs    += core/fm_module.o \
++$(FM_CHIP)-objs    += cannon-radio.o \
+@@ -140 +140 @@
+-    WMT_SRC_FOLDER := $(srctree)/drivers/misc/mediatek/connectivity/common
++    WMT_SRC_FOLDER := $(WMT)
+@@ -153,0 +154 @@
++ccflags-y += -I$(WMT)/../../include/mt-plat
+--- a/inc/fm_main.h
++++ b/inc/fm_main.h
+@@ -227 +227 @@
+-	struct timeval tvThd;	/* time value diff threshold */
++	struct __kernel_old_timeval tvThd;	/* time value diff threshold */
+@@ -232 +232 @@
+-		struct timeval tv;	/* time stamp value in RTC */
++		struct __kernel_old_timeval tv;	/* time stamp value in RTC */
+--- a/core/fm_utils.c
++++ b/core/fm_utils.c
+@@ -450 +450 @@
+-	del_timer(timerlist);
++	timer_delete(timerlist);
+--- a/core/fm_reg_utils.c
++++ b/core/fm_reg_utils.c
+@@ -34 +34 @@
+-	vir_addr = ioremap_nocache(addr, size);
++	vir_addr = ioremap(addr, size);
+@@ -56 +56 @@
+-	vir_addr = ioremap_nocache(addr, size);
++	vir_addr = ioremap(addr, size);
+--- a/core/fm_link.c
++++ b/core/fm_link.c
+@@ -192 +192 @@
+-	signed int len;
++	signed int len = 0;
