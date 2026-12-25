@@ -512,10 +512,16 @@ static struct miscdevice vcu = {
 	.mode = 0600,
 };
 #include "hevc_fetch.h"
+#include "hevc_stream.h"
 static int __init start(void)
 {
 	int ret;
 
+	if (hevc_stream) {
+		if (hevc_fetch || hevc_frame || hevc_repeat != 1)
+			return -EINVAL;
+		hevc_fetch = hevc_frame = true;
+	}
 	if (hevc_fetch)
 		return hevc_fetch_init();
 	if (hevc_frame)

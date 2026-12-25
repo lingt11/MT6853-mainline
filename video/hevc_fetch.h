@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Standalone bitstream reader check. No MMIO mmap or user input.
+/* Private decoder backend. Never map registers or DMA buffers into userspace.
  * Reuse the private coherent allocation otherwise used for AVC motion data.
  */
 #include "hevc_frame.h"
@@ -8,18 +8,18 @@ static int fetch_result = -ENODATA;
 module_param(hevc_fetch, bool, 0400);
 module_param(fetch_result, int, 0400);
 
-static int hevc_read_idr(const struct cannon_hevc_au *au)
+static int hevc_read_au(const struct cannon_hevc_au *au, struct cannon_slice *prev)
 {
 	void __iomem *vld, *hevc;
-	struct cannon_slice slice;
+	struct cannon_slice slice = {};
 	u32 state, base, pos, end;
 	int ret;
 
-	ret = parse_hevc_idr(au, &slice);
+	ret = parse_hevc_au(au, &slice, prev);
 	if (ret)
 		return ret;
 	ret = -ENODEV;
-	if (mv_bytes < (hevc_frame ? SZ_2M : SZ_64K) ||
+	if (mv_bytes < (hevc_frame ? (SZ_4M + SZ_2M) : SZ_64K) ||
 	    upper_32_bits(mv_dma + SZ_64K) || !IS_ALIGNED(mv_dma, 128) ||
 	    !dec_clock_ready() || readl(dec_smi))
 		return -EBUSY;
@@ -30,7 +30,15 @@ static int hevc_read_idr(const struct cannon_hevc_au *au)
 	BUILD_BUG_ON(sizeof(hevc_idr) != 614);
 	base = lower_32_bits(mv_dma);
 	end = base + SZ_64K;
-	memset(mv_cpu, 0, mv_bytes);
+	if (!slice.poc) {
+		memset(mv_cpu, 0, mv_bytes);
+	} else {
+		memset(mv_cpu, 0, SZ_64K);
+		memset(mv_cpu + hevc_vec_offset(slice.poc % 3), 0, SZ_256K);
+		memset(mv_cpu + hevc_pic_offset(slice.poc % 3), 0, HEVC_BANK);
+	}
+	width = dec_stride = slice.w;
+	height = slice.h;
 	memcpy(mv_cpu, au->data, au->size);
 	memcpy(mv_cpu + au->size, "\0\0\1\x48\1\x80", 6);
 	dma_wmb();
@@ -50,7 +58,7 @@ static int hevc_read_idr(const struct cannon_hevc_au *au)
 	/* FIFO bounds in 64-byte units. Keep the padded write pointer separate. */
 	writel(base >> 6, vld + 0xb4);
 	writel(end >> 6, vld + 0xb8);
-	writel(base + 88, vld + 0xb0);
+	writel(base + slice.nal, vld + 0xb0);
 	writel(base + ALIGN(au->size + 512, 128), vld + 0x110);
 	writel(0x100, vld + 0x108);
 	writel(0, vld + 0x108);
@@ -64,11 +72,14 @@ static int hevc_read_idr(const struct cannon_hevc_au *au)
 	if (ret)
 		goto reset;
 	writel(BIT(23), vld + 0x8c);
-	/* Consume the eight bytes before the IDR in the aligned 16-byte word. */
-	for (int i = 0; i < 8; i++)
+	/* Discard bytes preceding the NAL in the aligned fetch. */
+	for (u32 i = 0; i < (slice.nal & 15); i++)
 		readl(hevc + 0x20);
 	if (hevc_frame) {
 		ret = hevc_one(vld, hevc, au, &slice);
+		pr_debug("cannon-vcu: %ux%u poc=%u rc=%d\n", width, height, slice.poc, ret);
+		if (!ret)
+			*prev = slice;
 		goto reset;
 	}
 	/* This fixture has no emulation prevention bytes in the IDR. */
@@ -97,6 +108,7 @@ done:
 
 static int hevc_fetch_init(void)
 {
+	struct cannon_slice prev = {};
 	int ret;
 
 	if (!hevc_repeat || hevc_repeat > 30 || (!hevc_frame && hevc_repeat != 1))
@@ -111,12 +123,14 @@ static int hevc_fetch_init(void)
 	if (ret)
 		return ret;
 	if (hevc_frame)
-		mv_size = SZ_2M;
+		mv_size = (SZ_4M + SZ_2M);
 	ret = dec_setup();
 	if (ret) {
 		pool_close();
 		return ret;
 	}
+	if (hevc_stream)
+		return 0;
 	for (unsigned int i = 0; i < hevc_repeat; i++) {
 		if (read_core_uv() < DEC_OPP1_MIN_UV) {
 			fetch_result = -EAGAIN;
@@ -127,10 +141,10 @@ static int hevc_fetch_init(void)
 			if (fetch_result)
 				break;
 		}
-		fetch_result = hevc_read_idr(&hevc_set[i % ARRAY_SIZE(hevc_set)]);
+		fetch_result = hevc_read_au(&hevc_set[i % ARRAY_SIZE(hevc_set)], &prev);
 		if (fetch_result || !hevc_frame)
 			break;
-		if (memchr_inv(mv_cpu + SZ_1M + 122880, 0, SZ_1M - 122880) ||
+		if (memchr_inv(mv_cpu + SZ_1M + 3 * HEVC_BANK, 0, SZ_512K) ||
 		    memchr_inv(mv_cpu + SZ_64K, 0, SZ_256K - SZ_64K)) {
 			fetch_result = -EOVERFLOW;
 			break;

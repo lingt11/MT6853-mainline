@@ -40,4 +40,5 @@ struct cannon_codec_ops {
 	typeof(cannon_vdec_copy) *copy;
 };
 extern const struct cannon_codec_ops cannon_codec_v6;
+extern const struct cannon_codec_ops cannon_hevc_v1;
 #endif

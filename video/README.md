@@ -445,12 +445,31 @@ python3 -I decode_motion.py v4l2.h264 --hash-tiled decoded.raw > frames.sha
 - 编解码均轮询硬件完成位。gce 目录的通道测试独立于这条路径。高频选项受原厂频率档与电压模式约束，遇到不匹配会拒绝启动。尚未接入系统级动态调压与带宽管理。
 - 默认 HEIGHT=240。旧的 ENCODE=1 诊断入口仅适用于 320×240，单帧使用 verify.py。V4L2 编码测试支持 1 至 60 帧，整批导出解码上限 30 帧。码流缓冲区为 64 KiB 或 1 MiB（高清预设），尾部预留 256 字节。三字节 IDR 起始码可补齐为四字节，补齐后仍须满足长度上限。
 
-## HEVC 诊断
+## HEVC 动态尺寸和帧间解码
 
-真机已完成 320×240、8 位 Main 合成彩条的硬件解码。同一 IDR 重复解码 30 次，去除 MM21 填充并转换为 NV12 后，逐次核对可见区域的 CRC32，Y 为 822e16a9，UV 为 32621f60，与 FFmpeg 软件解码一致。每帧之间通过运行时电源管理重新初始化解码器。扩展测试中的 13 个独立 IDR 均通过软硬解对照，尚未验证帧间预测或接入播放器。测试需独占解码器，在独立测试目录运行，勿替换常驻服务的库。
+已在 Cannon 真机通过 FFmpeg 的 `hevc_v4l2m2m` 解码带时间戳的 720p MPEG-TS 合成短片。12 帧 NV12 与软件解码完整输出一致。另在同一 V4L2 文件描述符上验证 320×240 → 1280×720 → 320×240，两个方向都收到了 `V4L2_EVENT_SOURCE_CHANGE` 并保留了新尺寸的首帧。应用应在收到事件和空 LAST 后停止 CAPTURE、释放旧缓冲区、读取新格式并重新分配和启动 CAPTURE。OUTPUT 保持开启。
+
+这是只供管理员测试可信码流的独占模式。默认 H.264 前端不变，桌面代理没有自动启用 HEVC。只接受与测试参数集匹配的 8 位 Main 单层单切片 Annex B，每个 OUTPUT 缓冲区一帧，可带一个七字节 AUD。帧间路径使用 IDR 和按顺序到达的 P 帧，无 WPP、加权预测或 B 帧，保留最多两张历史图片，活动 L0 引用一张。宽 320 至 1280，步长 64，高 240 至 720，步长 16。单帧上限 64896 字节。分辨率只能在带参数集的 IDR 处切换。其他 SPS/PPS、裁剪、Main10、通用多参考和长片尚不支持。每帧仍重新启用解码电源域，短片结果不能保证实时性能。
+
+在已配置交叉编译环境的 video 目录构建。为与已安装的 H.264 前端区分，单独构建同源的 HEVC 前端。
+
+```sh
+make -C "$KDIR" M="$PWD" cannon_vcu_caps.ko
+front=$(mktemp -d)
+cp ./*.h "$front/"
+cp cannon_venc.c "$front/cannon_hevc.c"
+echo 'obj-m += cannon_hevc.o' > "$front/Makefile"
+make -C "$KDIR" M="$front" cannon_hevc.ko
+```
+
+手机端先取得现有解码服务的互斥锁，确认没有活动 VCU 会话。在独立目录加载 `cannon_vcu_caps.ko hevc_stream=1`，再加载 `cannon_hevc.ko decoder=1 hevc=1`。用 `ffmpeg -c:v hevc_v4l2m2m -i test.ts -pix_fmt nv12 -f rawvideo - | sha256sum` 对照软解结果。确认日志中的驱动为 `cannon-hevc`。裸流没有时间戳时使用 `-fps_mode passthrough`。结束后先卸载前端，检查后端的 `dec_idle=1` 再卸载后端。故障后停止提交，勿强制卸载。
+
+### HEVC 离线样本和真机诊断
+
+真机已完成 320×240、8 位 Main 合成彩条的硬件解码。同一 IDR 重复解码 30 次，去除 MM21 填充并转换为 NV12 后，逐次核对可见区域的 CRC32，Y 为 822e16a9，UV 为 32621f60，与 FFmpeg 软件解码一致。每帧之间通过运行时电源管理重新初始化解码器。扩展测试中的 13 个独立 IDR 均通过软硬解对照。测试需独占解码器，在独立测试目录运行，勿替换常驻服务的库。
 
 - `hevc_fetch=1` 单独加载诊断模块，硬件从内核专用缓冲区取码。读取模块参数 `fetch_result`，0 表示 IDR 的 526 字节全部匹配。确认 `dec_idle=1` 后再卸载。该模式不运行 vpud。
-- `hevc_fetch=1 hevc_frame=1 hevc_repeat=30` 按帧解析码流长度、量化参数和波前并行编码（WPP）配置，使用内核专用的 2 MiB 缓冲区。重复次数可选 1 至 30。成功时 `fetch_result=0` 且 `completed` 等于请求次数。卸载前同样确认 `dec_idle=1`。若忙则保留模块，停止测试。
+- `hevc_fetch=1 hevc_frame=1 hevc_repeat=30` 按帧解析码流长度、量化参数和波前并行编码（WPP）配置，使用内核专用的 6 MiB 缓冲区。重复次数可选 1 至 30。成功时 `fetch_result=0` 且 `completed` 等于请求次数。卸载前同样确认 `dec_idle=1`。若忙则保留模块，停止测试。
 - `HEVC_PROBE=1` 使用原厂服务和影子寄存器。测试库模拟固定样本的移位读取，不能用于真实解码。脚本核对 MM21 布局、两组参考帧和运动矢量基址。基址检查不覆盖整个 DMA 写入范围。
 
 在 video 源码目录构建 ARM32 测试库，将产物放入测试目录的 probe/vendor/lib/ 后，在测试目录运行第二条命令。
@@ -474,3 +493,6 @@ make -C "$KDIR" M="$PWD" "CFLAGS_cannon_vcu_caps.o=-include $tmpdir/hevc_set.h" 
 ```
 
 使用上面的单帧测试参数，将 `hevc_repeat` 设为 13。检查 `completed=13`、`fetch_result=0` 和 `dec_idle=1`。未编入扩展样本时相同参数会重复原彩条，可先用 `nm cannon_vcu_caps.ko` 确认存在 `hevc_clip_0` 至 `hevc_clip_11`。
+
+
+使用 `hevc_video.py` 代替 `hevc_set.py` 生成连续视频测试头文件，设置 `hevc_repeat=17`。测试集含原彩条和 320×240、1280×720、640×384 三段合成视频。真机 17 帧全部通过软解逐平面校验。参考帧只在同一序列内复用。
