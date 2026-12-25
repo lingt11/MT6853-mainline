@@ -5,6 +5,30 @@
 #include "hevc_sample.h"
 
 static unsigned pos = 80 * 8;
+static unsigned next_bit(void)
+{
+	if (pos >= sizeof(hevc_idr) * 8)
+		_exit(124);
+	unsigned bit = (hevc_idr[pos / 8] >> (7 - pos % 8)) & 1;
+	pos++;
+	return bit;
+}
+
+/* Unsigned and signed Exp-Golomb reads consume the complete codeword. */
+static unsigned golomb(unsigned sign)
+{
+	unsigned zeros = 0, code = 1;
+
+	while (!next_bit())
+		if (++zeros > 30)
+			_exit(124);
+	while (zeros--)
+		code = (code << 1) | next_bit();
+	code--;
+	if (!sign)
+		return code;
+	return code & 1 ? (code + 1) / 2 : -(code / 2);
+}
 
 #define READER(name) \
 	unsigned H265_HAL_Read##name(void *h, unsigned r, unsigned *v, void *p)
@@ -21,14 +45,20 @@ static unsigned pos = 80 * 8;
 READER(VLD)
 {
 	CALL_ORIGINAL(VLD);
-	if (r == 0xe8)
+	if (r == 0xe8) {
+		pos = 80 * 8;
 		*v = 1;
+	}
 	return rc;
 }
 
 READER(HEVCVLD)
 {
 	CALL_ORIGINAL(HEVCVLD);
+	if (r == 0x98 || r == 0x9c)
+		*v = golomb(r == 0x9c);
+	if (r == 0x84)
+		*v = (*v & ~0x700u) | ((pos & 7) << 8);
 	if (r == 0x94)
 		*v = 0;
 	if (r <= 128 && !(r % 4)) {

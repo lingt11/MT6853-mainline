@@ -518,6 +518,8 @@ static int __init start(void)
 
 	if (hevc_fetch)
 		return hevc_fetch_init();
+	if (hevc_frame)
+		return -EINVAL;
 	if (hevc_probe && (!decode || live || m2m_decode || frames || height != 240))
 		return -EINVAL;
 	if (negotiate && (!lazy_decode || height != 240))

@@ -1,0 +1,119 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include <linux/crc32.h>
+
+/* Fixed Main IDR only. FIFO, MV and MM21 stay inside one private mapping. */
+static bool hevc_frame;
+static unsigned int hevc_repeat = 1;
+module_param(hevc_repeat, uint, 0400);
+module_param(hevc_frame, bool, 0400);
+
+static int hevc_one(void __iomem *vld, void __iomem *h)
+{
+	void __iomem *mc, *pp, *mv, *top = vld + 0x800;
+	u32 y = mv_dma + SZ_1M, uv = y + 81920, vec = (mv_dma + SZ_256K) >> 4;
+	u32 status, luma, chroma;
+	unsigned int i;
+	int ret = -ENOMEM;
+	u8 *linear = vzalloc(320 * 360);
+
+	if (!linear)
+		return -ENOMEM;
+	mc = ioremap(0x16021000, SZ_4K);
+	pp = ioremap(0x16024000, SZ_4K);
+	mv = ioremap(0x16023000, SZ_4K);
+	if (!mc || !pp || !mv)
+		goto out;
+	ret = -EBADMSG;
+	/* 3-byte prefix, 2-byte NAL header, 8-byte aligned slice header. */
+	for (i = 88; i < 101; i++) {
+		if (readl(h) >> 24 != hevc_idr[i])
+			goto out;
+		readl(h + 0x20);
+	}
+	if (readl(h) != get_unaligned_be32(hevc_idr + 101))
+		goto out;
+	writel(0, mc + 0xa60);
+	writel(0, mc + 0xb5c);
+	writel(0, pp + 0xb80);
+	for (i = 0; i < 64; i += 4) {
+		writel(y, mc + 0x4dc + i);
+		writel(y, mc + 0x45c + i);
+		writel(uv, mc + 0xbe0 + i);
+		writel(uv, mc + 0xc60 + i);
+		writel(vec, mv + i);
+		writel(vec, mv + 0x40 + i);
+	}
+	writel(0xfffef7fb, h + 0xe0);
+	writel(0x213, h + 0xd0);
+	writel(BIT(31), h + 0x2ac);
+	writel(0x4011d01, h + 0xd4);
+	writel(0xf011, pp + 0x40);
+	writel(0, mv + 0x210);
+	writel(0, mv + 0x320);
+	writel(vec, mv + 0x20c);
+	writel(1, mc + 0xb5c);
+	writel(0x100, mc + 0xaf8);
+	writel(320, mc + 0x208);
+	writel(240, mc + 0x20c);
+	writel(20, mc + 0x980);
+	writel(1, mc + 0x220);
+	writel(y >> 9, mc + 0x224);
+	writel(uv >> 8, mc + 0x228);
+	writel(20, mc + 0x22c);
+	writel(3, mc + 0x238);
+	writel(1, mc + 0x250);
+	writel(19, mc + 0x260);
+	writel(15, mc + 0x264);
+	writel(0, pp + 0x630);
+	writel(0xa0500000, h + 0xbc);
+	writel(0x2260, h + 0xc0);
+	writel(0x280000ff, h + 0xc4);
+	writel(0, h + 0xc8);
+	writel(0, h + 0xcc);
+	writel(0xffff1415, h + 0xf4);
+	writel(0x30004, top + 0x68);
+	writel(0xf00140, top + 0x70);
+	writel(0x40005, top + 0x94);
+	writel(0, top + 0x100);
+	writel(0x77a1, h + 0xa0);
+	writel(0x11108, h + 0xa4);
+	writel(0x575263, h + 0xa8);
+	writel(0x2000211, h + 0xac);
+	writel(0x1a51, h + 0xb0);
+	writel(0x1000000, h + 0xb4);
+	writel(1, h + 0xb8);
+	for (i = 0; i < 64; i += 4) {
+		writel(i ? 0 : 16, h + 0x140 + i);
+		writel(i ? 0 : 8, h + 0x180 + i);
+	}
+	writel(0, h + 0x1c0);
+	writel(0, h + 0x1d0);
+	ret = -EIO;
+	if (readl(mc + 0x224) != y >> 9 || readl(mc + 0x228) != uv >> 8 ||
+	    readl(mv + 0x20c) != vec || (readl(dec_misc + 0xa4) & BIT(16)))
+		goto out;
+	writel(1, h + 0x90);
+	ret = readl_poll_timeout(dec_misc + 0xa4, status, status & BIT(16), 20, 250000);
+	pr_info_ratelimited("cannon-vcu: HEVC irq=%x e4=%x progress=%x\n",
+		status, readl(h + 0xe4), readl(h + 0x12c));
+	if (ret)
+		goto out;
+	writel(status | 0x11, dec_misc + 0xa4);
+	writel(readl(dec_misc + 0xa4) & ~0x10, dec_misc + 0xa4);
+	dma_rmb();
+	linearize_plane(linear, mv_cpu + SZ_1M, 240, 32);
+	linearize_plane(linear + 76800, mv_cpu + SZ_1M + 81920, 120, 16);
+	luma = crc32_le(~0, linear, 76800) ^ ~0;
+	chroma = crc32_le(~0, linear + 76800, 38400) ^ ~0;
+	pr_info_ratelimited("cannon-vcu: HEVC NV12 Y=%08x UV=%08x\n", luma, chroma);
+	ret = luma == 0x822e16a9 && chroma == 0x32621f60 ? 0 : -EILSEQ;
+out:
+	if (mv)
+		iounmap(mv);
+	if (pp)
+		iounmap(pp);
+	if (mc)
+		iounmap(mc);
+	vfree(linear);
+	return ret;
+}

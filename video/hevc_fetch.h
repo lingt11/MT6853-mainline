@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Standalone bitstream reader check. No frame output, MMIO mmap or user input.
+/* Standalone bitstream reader check. No MMIO mmap or user input.
  * Reuse the private coherent allocation otherwise used for AVC motion data.
  */
+#include "hevc_frame.h"
 static bool hevc_fetch;
 static int fetch_result = -ENODATA;
 module_param(hevc_fetch, bool, 0400);
@@ -58,6 +59,10 @@ static int hevc_read_idr(void)
 	/* Consume the eight bytes before the IDR in the aligned 16-byte word. */
 	for (int i = 0; i < 8; i++)
 		readl(hevc + 0x20);
+	if (hevc_frame) {
+		ret = hevc_one(vld, hevc);
+		goto reset;
+	}
 	/* This fixture has no emulation prevention bytes in the IDR. */
 	for (pos = 88; pos < sizeof(hevc_idr); pos++) {
 		if ((readl(hevc) >> 24) != hevc_idr[pos]) {
@@ -86,7 +91,9 @@ static int hevc_fetch_init(void)
 {
 	int ret;
 
-	if (live || hevc_probe || init_h264 || configure || encode || decode ||
+	if (!hevc_repeat || hevc_repeat > 30 || (!hevc_frame && hevc_repeat != 1))
+		return -EINVAL;
+	if (inter || live || hevc_probe || init_h264 || configure || encode || decode ||
 	    m2m_decode || frames || uhd_clock || stock_clock || height != 240)
 		return -EINVAL;
 	vcore_uv = read_core_uv();
@@ -95,11 +102,36 @@ static int hevc_fetch_init(void)
 	ret = pool_open();
 	if (ret)
 		return ret;
+	if (hevc_frame)
+		mv_size = SZ_2M;
 	ret = dec_setup();
 	if (ret) {
 		pool_close();
 		return ret;
 	}
-	fetch_result = hevc_read_idr();
+	for (unsigned int i = 0; i < hevc_repeat; i++) {
+		if (read_core_uv() < DEC_OPP1_MIN_UV) {
+			fetch_result = -EAGAIN;
+			break;
+		}
+		if (i) {
+			fetch_result = dec_rearm();
+			if (fetch_result)
+				break;
+		}
+		fetch_result = hevc_read_idr();
+		if (fetch_result || !hevc_frame)
+			break;
+		if (memchr_inv(mv_cpu + SZ_1M + 122880, 0, SZ_1M - 122880) ||
+		    memchr_inv(mv_cpu + SZ_64K, 0, SZ_256K - SZ_64K)) {
+			fetch_result = -EOVERFLOW;
+			break;
+		}
+		completed++;
+		cond_resched();
+	}
+	if (hevc_frame)
+		pr_info("cannon-vcu: HEVC verified %d/%u rc=%d\n",
+			completed, hevc_repeat, fetch_result);
 	return 0;
 }
