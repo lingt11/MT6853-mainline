@@ -447,10 +447,10 @@ python3 -I decode_motion.py v4l2.h264 --hash-tiled decoded.raw > frames.sha
 
 ## HEVC 诊断
 
-真机已完成 320×240、8 位 Main 合成彩条的硬件解码。同一 IDR 重复解码 30 次，去除 MM21 填充并转换为 NV12 后，逐次核对可见区域的 CRC32，Y 为 822e16a9，UV 为 32621f60，与 FFmpeg 软件解码一致。每帧之间通过运行时电源管理重新初始化解码器，尚未验证帧间预测或接入播放器。测试需独占解码器，在独立测试目录运行，勿替换常驻服务的库。
+真机已完成 320×240、8 位 Main 合成彩条的硬件解码。同一 IDR 重复解码 30 次，去除 MM21 填充并转换为 NV12 后，逐次核对可见区域的 CRC32，Y 为 822e16a9，UV 为 32621f60，与 FFmpeg 软件解码一致。每帧之间通过运行时电源管理重新初始化解码器。扩展测试中的 13 个独立 IDR 均通过软硬解对照，尚未验证帧间预测或接入播放器。测试需独占解码器，在独立测试目录运行，勿替换常驻服务的库。
 
 - `hevc_fetch=1` 单独加载诊断模块，硬件从内核专用缓冲区取码。读取模块参数 `fetch_result`，0 表示 IDR 的 526 字节全部匹配。确认 `dec_idle=1` 后再卸载。该模式不运行 vpud。
-- `hevc_fetch=1 hevc_frame=1 hevc_repeat=30` 使用固定寄存器配置和内核专用的 2 MiB 缓冲区。重复次数可选 1 至 30。成功时 `fetch_result=0` 且 `completed` 等于请求次数。卸载前同样确认 `dec_idle=1`。若忙则保留模块，停止测试。
+- `hevc_fetch=1 hevc_frame=1 hevc_repeat=30` 按帧解析码流长度、量化参数和波前并行编码（WPP）配置，使用内核专用的 2 MiB 缓冲区。重复次数可选 1 至 30。成功时 `fetch_result=0` 且 `completed` 等于请求次数。卸载前同样确认 `dec_idle=1`。若忙则保留模块，停止测试。
 - `HEVC_PROBE=1` 使用原厂服务和影子寄存器。测试库模拟固定样本的移位读取，不能用于真实解码。脚本核对 MM21 布局、两组参考帧和运动矢量基址。基址检查不覆盖整个 DMA 写入范围。
 
 在 video 源码目录构建 ARM32 测试库，将产物放入测试目录的 probe/vendor/lib/ 后，在测试目录运行第二条命令。
@@ -459,3 +459,18 @@ python3 -I decode_motion.py v4l2.h264 --hash-tiled decoded.raw > frames.sha
 clang --target=armv7a-linux-androideabi30 -fPIC -Os -shared -nostdlib -fuse-ld=lld -Wl,-soname,libhevc_fixture.so -o libhevc_fixture.so hevc_fixture.c
 VPUD_PRELOAD=/vendor/lib/libhevc_fixture.so HEVC_PROBE=1 INIT_H264=1 TRACE_FRAME=1 DECODE=1 bash test-caps.sh
 ```
+
+### 可选的 HEVC 多样本测试
+
+默认构建只含原彩条。运行下列命令可临时增加 6 组不同内容和压缩等级的合成画面，每组分别使用 WPP 开、关两种编码。生成器用 FFmpeg 软件解码得到每帧的 NV12 参考校验值。仅支持与内置样本参数集匹配的 320×240 单切片 Main IDR。不同版本的 libx265 可能生成不兼容的参数集，此时驱动拒绝提交。
+
+在 video 目录使用已配置的内核构建树和原交叉编译环境执行。临时头文件只传给诊断模块。
+
+```sh
+set -e
+tmpdir=$(mktemp -d)
+python3 hevc_set.py > "$tmpdir/hevc_set.h"
+make -C "$KDIR" M="$PWD" "CFLAGS_cannon_vcu_caps.o=-include $tmpdir/hevc_set.h" cannon_vcu_caps.ko
+```
+
+使用上面的单帧测试参数，将 `hevc_repeat` 设为 13。检查 `completed=13`、`fetch_result=0` 和 `dec_idle=1`。未编入扩展样本时相同参数会重复原彩条，可先用 `nm cannon_vcu_caps.ko` 确认存在 `hevc_clip_0` 至 `hevc_clip_11`。

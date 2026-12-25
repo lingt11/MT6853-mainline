@@ -8,13 +8,19 @@ static int fetch_result = -ENODATA;
 module_param(hevc_fetch, bool, 0400);
 module_param(fetch_result, int, 0400);
 
-static int hevc_read_idr(void)
+static int hevc_read_idr(const struct cannon_hevc_au *au)
 {
 	void __iomem *vld, *hevc;
-	u32 state, base, pos;
-	int ret = -ENODEV;
+	struct cannon_slice slice;
+	u32 state, base, pos, end;
+	int ret;
 
-	if (mv_bytes < SZ_4K || !IS_ALIGNED(mv_dma, 64) ||
+	ret = parse_hevc_idr(au, &slice);
+	if (ret)
+		return ret;
+	ret = -ENODEV;
+	if (mv_bytes < (hevc_frame ? SZ_2M : SZ_64K) ||
+	    upper_32_bits(mv_dma + SZ_64K) || !IS_ALIGNED(mv_dma, 128) ||
 	    !dec_clock_ready() || readl(dec_smi))
 		return -EBUSY;
 	vld = ioremap(0x16020000, SZ_4K);
@@ -23,8 +29,10 @@ static int hevc_read_idr(void)
 		goto done;
 	BUILD_BUG_ON(sizeof(hevc_idr) != 614);
 	base = lower_32_bits(mv_dma);
+	end = base + SZ_64K;
 	memset(mv_cpu, 0, mv_bytes);
-	memcpy(mv_cpu, hevc_idr, sizeof(hevc_idr));
+	memcpy(mv_cpu, au->data, au->size);
+	memcpy(mv_cpu + au->size, "\0\0\1\x48\1\x80", 6);
 	dma_wmb();
 	/* MT6853 VLD reset and HEVC reader mode. Leave SYS clocks to CCF. */
 	writel(0x101, vld + 0x108);
@@ -39,15 +47,15 @@ static int hevc_read_idr(void)
 	writel(0x100, dec_misc + 4);
 	writel(1, hevc + 0x84);
 	writel(0x10000000, vld + 0xec);
-	/* Bounds in 64-byte units, end rounded to 128 bytes for readback. */
+	/* FIFO bounds in 64-byte units. Keep the padded write pointer separate. */
 	writel(base >> 6, vld + 0xb4);
-	writel((base + 1152) >> 6, vld + 0xb8);
+	writel(end >> 6, vld + 0xb8);
 	writel(base + 88, vld + 0xb0);
-	writel(base + 1152, vld + 0x110);
+	writel(base + ALIGN(au->size + 512, 128), vld + 0x110);
 	writel(0x100, vld + 0x108);
 	writel(0, vld + 0x108);
 	if (readl(vld + 0xb4) != base >> 6 ||
-	    readl(vld + 0xb8) != (base + 1152) >> 6) {
+	    readl(vld + 0xb8) != end >> 6) {
 		ret = -EIO;
 		goto reset;
 	}
@@ -60,19 +68,19 @@ static int hevc_read_idr(void)
 	for (int i = 0; i < 8; i++)
 		readl(hevc + 0x20);
 	if (hevc_frame) {
-		ret = hevc_one(vld, hevc);
+		ret = hevc_one(vld, hevc, au, &slice);
 		goto reset;
 	}
 	/* This fixture has no emulation prevention bytes in the IDR. */
-	for (pos = 88; pos < sizeof(hevc_idr); pos++) {
-		if ((readl(hevc) >> 24) != hevc_idr[pos]) {
+	for (pos = 88; pos < au->size; pos++) {
+		if ((readl(hevc) >> 24) != au->data[pos]) {
 			ret = -EBADMSG;
 			break;
 		}
 		readl(hevc + 0x20);
 	}
-	pr_info("cannon-vcu: HEVC IDR matched %u/%zu bytes\n",
-		pos - 88, sizeof(hevc_idr) - 88);
+	pr_info("cannon-vcu: HEVC IDR matched %u/%u bytes\n",
+		pos - 88, au->size - 88);
 reset:
 	writel(0x101, vld + 0x108);
 	readl(vld + 0x108);
@@ -119,7 +127,7 @@ static int hevc_fetch_init(void)
 			if (fetch_result)
 				break;
 		}
-		fetch_result = hevc_read_idr();
+		fetch_result = hevc_read_idr(&hevc_set[i % ARRAY_SIZE(hevc_set)]);
 		if (fetch_result || !hevc_frame)
 			break;
 		if (memchr_inv(mv_cpu + SZ_1M + 122880, 0, SZ_1M - 122880) ||
