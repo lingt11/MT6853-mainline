@@ -23,8 +23,8 @@ static int hevc_format(unsigned int *w, unsigned int *h, unsigned int *limit)
 
 static int hevc_select(unsigned int w, unsigned int h)
 {
-	if (!hevc_stream || hevc_selected || w < 320 || w > 1280 || w % 64 ||
-	    h < 240 || h > 720 || h % 16)
+	if (!hevc_stream || hevc_selected || w < 320 || w > 1920 || w % 64 ||
+	    h < 240 || h > 1080 || h % 8)
 		return -EINVAL;
 	width = dec_stride = w;
 	height = h;
@@ -82,13 +82,14 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 	ret = hevc_read_au(&au, &hevc_prev);
 	if (ret)
 		goto fault;
-	if (memchr_inv(mv_cpu + SZ_1M + 3 * HEVC_BANK, 0, SZ_512K) ||
-	    memchr_inv(mv_cpu + SZ_64K, 0, SZ_256K - SZ_64K)) {
+	if (hevc_guard_changed()) {
 		ret = -EOVERFLOW;
 		goto fault;
 	}
-	pic->kind = slice.poc ? CANNON_P : CANNON_IDR;
-	pic->slot = slice.poc % 3;
+	pic->kind = slice.is_b ? CANNON_B : slice.poc ? CANNON_P : CANNON_IDR;
+	pic->delay = slice.reorder && slice.poc && !slice.is_b;
+	pic->release = slice.is_b;
+	pic->slot = slice.slot;
 	pic->drain_bank = true;
 	if (completed < INT_MAX)
 		WRITE_ONCE(completed, completed + 1);
@@ -101,14 +102,63 @@ out:
 	return ret;
 }
 
+/* Split at MM21 tile-row boundaries. Keep each 16-byte load contiguous
+ * and constant-sized, including at the right edge (width is CTU aligned).
+ * Capture stays owned until every strip is complete.
+ */
+struct hevc_strip {
+	struct work_struct work;
+	const u8 *bank;
+	u8 *dst;
+	u32 first, last;
+};
+
+static void hevc_unpack(struct work_struct *work)
+{
+	struct hevc_strip *strip = container_of(work, struct hevc_strip, work);
+	u32 w = width, rows = height, y, x, r;
+	const u8 *uv = strip->bank + w * ALIGN(rows, 64);
+
+	for (y = strip->first; y < strip->last; y += 32) {
+		u32 lines = min(32U, rows - y);
+		const u8 *src = strip->bank + y * w;
+		u8 *dst = strip->dst + y * w;
+
+		for (x = 0; x < w; x += 16, src += 512)
+			for (r = 0; r < lines; r++)
+				memcpy(dst + r * w + x, src + r * 16, 16);
+		src = uv + y / 2 * w;
+		dst = strip->dst + (rows + y / 2) * w;
+		for (x = 0; x < w; x += 16, src += 256)
+			for (r = 0; r < lines / 2; r++)
+				memcpy(dst + r * w + x, src + r * 16, 16);
+	}
+}
+
 static void hevc_copy(unsigned int slot, u8 *dst)
 {
-	const u8 *bank = mv_cpu + hevc_pic_offset(slot);
+	struct hevc_strip strip[4];
+	u32 tiles = DIV_ROUND_UP(height, 32);
+	u32 count = width >= 960 ? ARRAY_SIZE(strip) : 1;
+	u32 i;
 
 	dma_rmb();
-	linearize_plane(dst, bank, height, 32);
-	linearize_plane(dst + width * height, bank + width * ALIGN(height, 64),
-			height / 2, 16);
+	for (i = 0; i < count; i++) {
+		strip[i].bank = mv_cpu + hevc_pic_offset(slot);
+		strip[i].dst = dst;
+		strip[i].first = (tiles * i / count) * 32;
+		strip[i].last = (tiles * (i + 1) / count) * 32;
+		INIT_WORK_ONSTACK(&strip[i].work, hevc_unpack);
+		if (i + 1 < count)
+			queue_work(system_unbound_wq, &strip[i].work);
+		else
+			hevc_unpack(&strip[i].work);
+	}
+	for (i = 0; i < count; i++) {
+		if (i + 1 < count)
+			flush_work(&strip[i].work);
+		destroy_work_on_stack(&strip[i].work);
+	}
 }
 
 const struct cannon_codec_ops cannon_hevc_v1 = {

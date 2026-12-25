@@ -791,8 +791,8 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 		if (hevc) {
 			f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 			f->stepwise = (struct v4l2_frmsize_stepwise) {
-				.min_width = 320, .max_width = 1280, .step_width = 64,
-				.min_height = 240, .max_height = 720, .step_height = 16,
+				.min_width = 320, .max_width = 1920, .step_width = 64,
+				.min_height = 240, .max_height = 1080, .step_height = 8,
 			};
 			return 0;
 		}

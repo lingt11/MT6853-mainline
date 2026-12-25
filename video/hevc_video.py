@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Generate short single-reference HEVC sequences and decoded NV12 checksums."""
+import argparse
 import subprocess
+import sys
 import zlib
 
 
@@ -26,6 +28,20 @@ def sequence(w, h, count):
     for i, unit in enumerate(units):
         frame = raw[i*n*3//2:(i+1)*n*3//2]
         yield (marker if i else b'') + unit, zlib.crc32(frame[:n]), zlib.crc32(frame[n:])
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--bframes-ts', action='store_true',
+                    help='write a seven-frame 1080p I/P/B transport stream to stdout')
+if parser.parse_args().bframes_ts:
+    sys.stdout.buffer.write(run(
+        '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=30',
+        '-frames:v', '7', '-colorspace', 'bt470bg', '-pix_fmt', 'yuv420p',
+        '-c:v', 'libx265', '-crf', '30', '-x265-params',
+        'pools=1:frame-threads=1:log-level=error:info=0:repeat-headers=1:'
+        'wpp=0:bframes=1:b-adapt=0:b-pyramid=0:weightb=0:ref=1:weightp=0:scenecut=0',
+        '-f', 'mpegts'))
+    sys.exit(0)
 
 
 print('#define CANNON_HEVC_SET 1')

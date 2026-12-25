@@ -2,22 +2,69 @@
 #include <linux/crc32.h>
 #include "hevc_slice.h"
 
-/* FIFO, three MV banks and three MM21 pictures in one coherent allocation. */
+/* FIFO, five MV banks and five MM21 pictures in one coherent allocation. */
 static bool hevc_frame, hevc_stream;
 module_param(hevc_stream, bool, 0400);
 static unsigned int hevc_repeat = 1;
 module_param(hevc_repeat, uint, 0400);
 module_param(hevc_frame, bool, 0400);
 
-#define HEVC_BANK (SZ_1M + SZ_512K)
+/* Four reference slots plus a non-reference B picture. */
+#define HEVC_BANK (3 * SZ_1M)
+#define HEVC_MV_BASE SZ_256K
+#define HEVC_PIC_BASE (HEVC_MV_BASE + 5 * SZ_1M)
+#define HEVC_END (HEVC_PIC_BASE + 5 * HEVC_BANK)
+#define HEVC_POOL (HEVC_END + SZ_512K)
+
+/* Keep the FIFO and picture guards as in the original decoder. Check
+ * aligned groups to avoid branch-heavy byte scans of uncached DMA RAM. */
+static bool hevc_dirty(const void *addr, size_t size)
+{
+	const u64 *p = addr;
+
+	while (size >= 64) {
+		u64 a = p[0] | p[1] | p[2] | p[3];
+		u64 b = p[4] | p[5] | p[6] | p[7];
+
+		if (a | b)
+			return true;
+		p += 8;
+		size -= 64;
+	}
+	return size && memchr_inv(p, 0, size);
+}
+
+static bool hevc_guard_changed(void)
+{
+	return hevc_dirty(mv_cpu + HEVC_END, SZ_512K) ||
+	       hevc_dirty(mv_cpu + SZ_64K, HEVC_MV_BASE - SZ_64K);
+}
+
 static u32 hevc_pic_offset(u32 slot)
 {
-	return SZ_1M + slot * HEVC_BANK;
+	return HEVC_PIC_BASE + slot * HEVC_BANK;
 }
 
 static u32 hevc_vec_offset(u32 slot)
 {
-	return SZ_256K + slot * SZ_256K;
+	return HEVC_MV_BASE + slot * SZ_1M;
+}
+
+/* L0 lists recent past anchors first. L1 lists the future anchor first. */
+static u32 hevc_ref(const struct cannon_slice *s, u32 index, bool l1)
+{
+	u32 k;
+
+	if (!s->refs)
+		return 0;
+	k = index % s->refs;
+	if (s->is_b) {
+		if (l1)
+			return s->anchor - k;
+		if (k == s->refs - 1)
+			return s->anchor;
+	}
+	return s->anchor - 1 - k;
 }
 
 static int hevc_one(void __iomem *vld, void __iomem *h,
@@ -27,11 +74,11 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	u32 w = slice->w, rows = slice->h, pixels = w * rows;
 	u32 cols = w / 64, lines = DIV_ROUND_UP(rows, 64);
 	u32 plane = cols * lines * 4096;
-	u32 poc = slice->poc, slot = poc % 3;
+	u32 poc = slice->poc, slot = slice->slot;
 	u32 y = mv_dma + hevc_pic_offset(slot), uv = y + plane;
 	u32 vec = (mv_dma + hevc_vec_offset(slot)) >> 4;
 
-	u32 header = (poc ? 0x10000000 : 0xa0000000) |
+	u32 header = (slice->is_b ? 0 : poc ? 0x10000000 : 0xa0000000) |
 		     (order_base_2(cols * lines) << 20);
 	u8 *bank = mv_cpu + hevc_pic_offset(slot);
 	u32 status, luma, chroma;
@@ -61,18 +108,16 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	writel(0, mc + 0xa60);
 	writel(readl(mc + 0xb5c) & ~BIT(4), mc + 0xb5c);
 	writel(readl(pp + 0xb80) & ~BIT(2), pp + 0xb80);
-	for (i = 0; i < 64; i += 4) {
-		u32 age = poc ? 1 + ((i / 4) % slice->refs) : 0;
-		u32 ref = (poc - age) % 3;
+	for (i = 0; i < 32; i++) {
+		bool l1 = i >= 16;
+		u32 ref = hevc_ref(slice, i % 16, l1) % 4;
 		u32 prev_y = mv_dma + hevc_pic_offset(ref);
 		u32 prev_vec = (mv_dma + hevc_vec_offset(ref)) >> 4;
+		u32 off = 4 * (i % 16);
 
-		writel(prev_y, mc + 0x4dc + i);
-		writel(prev_y, mc + 0x45c + i);
-		writel(prev_y + plane, mc + 0xbe0 + i);
-		writel(prev_y + plane, mc + 0xc60 + i);
-		writel(prev_vec, mv + i);
-		writel(prev_vec, mv + 0x40 + i);
+		writel(prev_y, mc + (l1 ? 0x4dc : 0x45c) + off);
+		writel(prev_y + plane, mc + (l1 ? 0xc60 : 0xbe0) + off);
+		writel(prev_vec, mv + 4 * i);
 	}
 	writel(0xfffef7fb, h + 0xe0);
 	/* HAL counts the IDR from its start code plus five bytes. */
@@ -81,13 +126,14 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	writel(0x4011d01, h + 0xd4);
 	writel(0xf011, pp + 0x40);
 	writel(0, mv + 0x210);
-	writel(!!poc, mv + 0x320);
+	writel(poc && !slice->is_b, mv + 0x320);
 	if (poc) {
 		writel(0, mv + 0x324);
 		for (i = 0; i < 32; i++) {
-			u32 age = 1 + i % slice->refs;
+			u32 ref = hevc_ref(slice, i % 16, i >= 16);
+			u32 delta = poc - ref * (slice->reorder ? 2 : 1);
 
-			writel(((poc + 1 - age) << 8) | age, mv + 0x338 + 4 * i);
+			writel(((ref + 1) << 8) | (delta & 0xff), mv + 0x338 + 4 * i);
 		}
 	}
 	writel(vec, mv + 0x20c);
@@ -107,10 +153,10 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	writel(0, pp + 0x630);
 	writel(header, h + 0xbc);
 	writel((slice->qp << 8) | 0x60, h + 0xc0);
-	writel((slice->filter ? BIT(29) : 0) | (poc ? 0x0c0030f0 : 0x080000ff), h + 0xc4);
-	writel(poc << 8, h + 0xc8);
-	writel(slice->refs == 2 ? 0x12 : slice->refs, h + 0xcc);
-	writel(poc ? 0xffff0115 : 0xffff1415, h + 0xf4);
+	writel((slice->filter ? BIT(29) : 0) | (slice->is_b ? 0x04003000 : poc ? 0x0c0030f0 : 0x080000ff), h + 0xc4);
+	writel((slice->anchor + slice->is_b) << 8, h + 0xc8);
+	writel(slice->refs ? ((slice->refs - 1) << 4) | slice->refs : 0, h + 0xcc);
+	writel(slice->is_b ? 0xffff0015 : poc ? 0xffff0115 : 0xffff1415, h + 0xf4);
 	writel(((lines - 1) << 16) | (cols - 1), top + 0x68);
 	writel((rows << 16) | w, top + 0x70);
 	writel((lines << 16) | cols, top + 0x94);
@@ -141,7 +187,7 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	writel(status | 0x11, dec_misc + 0xa4);
 	writel(readl(dec_misc + 0xa4) & ~0x10, dec_misc + 0xa4);
 	dma_rmb();
-	if (memchr_inv(bank + plane * 3 / 2, 0, HEVC_BANK - plane * 3 / 2)) {
+	if (hevc_dirty(bank + plane * 3 / 2, HEVC_BANK - plane * 3 / 2)) {
 		ret = -EOVERFLOW;
 		goto out;
 	}

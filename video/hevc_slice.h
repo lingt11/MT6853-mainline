@@ -14,8 +14,8 @@ static const struct cannon_hevc_au hevc_set[] = {
 
 struct cannon_slice {
 	u32 start, qp;
-	bool wpp, video, filter;
-	u32 w, h, nal, poc, refs;
+	bool wpp, video, filter, reorder, is_b;
+	u32 w, h, nal, poc, refs, slot, anchor;
 };
 
 struct hevc_bits {
@@ -61,13 +61,22 @@ static int hevc_sequence(const u8 *d, struct cannon_slice *s)
 		0x65, 0xba, 0x92, 0x4c, 0xaf, 1, 0x6a, 4, 4, 0x0a,
 		8, 0, 0, 0, 8, 0, 0, 0, 0xf0, 0x40
 	};
+	static const u8 reordered[] = {
+		0x65, 0x91, 0x39, 0x24, 0xca, 0xf0, 0x16, 0xa0, 0x40, 0x40,
+		0xa0, 0x80, 0, 0, 0, 0x80, 0, 0, 0x0f, 4
+	};
+	const u8 *syntax;
+	u32 syntax_bits;
 	static const u8 pps[] = {0,0,0,1,0x44,1,0xc1,0x72,0xb0,0x22,0x40,
 				 0,0,1,0x28,1,0xaf};
 	u8 rbsp[40];
 	struct hevc_bits b = { .data = rbsp, .pos = 4 };
 	u32 i, n = 0;
 
-	if (memcmp(d, hevc_idr, 24) || memcmp(d + 25, "\xba\x02\x40", 3) ||
+	s->reorder = !memcmp(d + 25, "\x91\x30\x24", 3);
+	syntax = s->reorder ? reordered : tail;
+	syntax_bits = s->reorder ? 158 : 154;
+	if (memcmp(d, hevc_idr, 24) || (!s->reorder && memcmp(d + 25, "\xba\x02\x40", 3)) ||
 	    memcmp(d + 28, hevc_idr + 28, 21) || d[49] != d[24] ||
 	    (d[50] & 0xf0) != 0xa0)
 		return -EOPNOTSUPP;
@@ -80,12 +89,12 @@ static int hevc_sequence(const u8 *d, struct cannon_slice *s)
 	b.end = n * 8;
 	s->w = hevc_ue(&b);
 	s->h = hevc_ue(&b);
-	if (s->w < 256 || s->w > 1280 || s->w % 64 ||
-	    s->h < 192 || s->h > 720 || s->h % 16 ||
-	    b.end - b.pos < 154 || b.end - b.pos > 161)
+	if (s->w < 256 || s->w > 1920 || s->w % 64 ||
+	    s->h < 192 || s->h > 1080 || s->h % 8 ||
+	    b.end - b.pos < syntax_bits || b.end - b.pos >= syntax_bits + 8)
 		return -EOPNOTSUPP;
-	for (i = 0; i < 154; i++)
-		if (hevc_bits_get(&b, 1) != ((tail[i / 8] >> (7 - i % 8)) & 1))
+	for (i = 0; i < syntax_bits; i++)
+		if (hevc_bits_get(&b, 1) != ((syntax[i / 8] >> (7 - i % 8)) & 1))
 			return -EOPNOTSUPP;
 	if (hevc_bits_get(&b, b.end - b.pos) || b.bad)
 		return -EINVAL;
@@ -102,28 +111,58 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 
 	if (au->size < 16 || au->size > SZ_64K - 640)
 		return -EINVAL;
-	if (!memcmp(au->data, "\0\0\0\1\2\1", 6)) {
+	if (!memcmp(au->data, "\0\0\0\1", 4) &&
+	    (au->data[4] == 2 || !au->data[4]) && au->data[5] == 1) {
+		u32 step = prev->reorder ? 2 : 1;
+		u32 past, future;
+
 		if (!prev->video)
 			return -EINVAL;
 		s->video = true;
+		s->reorder = prev->reorder;
+		s->is_b = !au->data[4];
 		s->w = prev->w;
 		s->h = prev->h;
 		b.pos = 48;
-		if (hevc_bits_get(&b, 5) != 26)
+		if (hevc_bits_get(&b, 2) != 3 ||
+		    hevc_ue(&b) != (s->is_b ? 0 : 1))
 			return -EOPNOTSUPP;
 		s->poc = hevc_bits_get(&b, 8);
-		if (s->poc != prev->poc + 1 || hevc_bits_get(&b, 1))
-			return -EINVAL;
-		s->refs = hevc_ue(&b);
-		if (!s->refs || s->refs > 2 || s->refs > s->poc || hevc_ue(&b))
+		if (s->is_b) {
+			if (!s->reorder || !prev->poc || prev->is_b ||
+			    s->poc + 1 != prev->poc)
+				return -EINVAL;
+			s->anchor = prev->anchor;
+			s->slot = 4;
+		} else {
+			if ((s->reorder && prev->poc && !prev->is_b) ||
+			    s->poc != (prev->anchor + 1) * step)
+				return -EINVAL;
+			s->anchor = prev->anchor + 1;
+			s->slot = s->anchor % 4;
+		}
+		if (hevc_bits_get(&b, 1))
 			return -EOPNOTSUPP;
-		for (i = 0; i < s->refs; i++)
-			if (hevc_bits_get(&b, 2) != 3)
+		past = hevc_ue(&b);
+		future = hevc_ue(&b);
+		if (!past || past > s->anchor || past > (s->is_b ? 2 : 3) ||
+		    future != s->is_b)
+			return -EOPNOTSUPP;
+		s->refs = past + future;
+		for (i = 0; i < past; i++)
+			if (hevc_ue(&b) != (s->is_b && !i ? 0 : step - 1) ||
+			    !hevc_bits_get(&b, 1))
 				return -EOPNOTSUPP;
-		/* Temporal MVP, SAO Y/UV, default single L0, three merge candidates. */
-		if (hevc_bits_get(&b, 4) != 14 || hevc_ue(&b) != 2)
+		if (future && hevc_bits_get(&b, 2) != 3)
+			return -EOPNOTSUPP;
+		/* Temporal MVP, SAO, default reference counts, future collocated B. */
+		if (hevc_bits_get(&b, 4) != 14 ||
+		    (s->is_b && hevc_bits_get(&b, 2)) || hevc_ue(&b) != 2)
 			return -EOPNOTSUPP;
 	} else {
+		/* Do not strand a delayed P buffer across a new sequence. */
+		if (prev->reorder && prev->poc && !prev->is_b)
+			return -EINVAL;
 		if (au->size < 104)
 			return -EINVAL;
 		if (!memcmp(au->data, hevc_idr, 86) &&

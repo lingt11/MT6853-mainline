@@ -19,7 +19,7 @@ static int hevc_read_au(const struct cannon_hevc_au *au, struct cannon_slice *pr
 	if (ret)
 		return ret;
 	ret = -ENODEV;
-	if (mv_bytes < (hevc_frame ? (SZ_4M + SZ_2M) : SZ_64K) ||
+	if (mv_bytes < (hevc_frame ? HEVC_POOL : SZ_64K) ||
 	    upper_32_bits(mv_dma + SZ_64K) || !IS_ALIGNED(mv_dma, 128) ||
 	    !dec_clock_ready() || readl(dec_smi))
 		return -EBUSY;
@@ -34,8 +34,8 @@ static int hevc_read_au(const struct cannon_hevc_au *au, struct cannon_slice *pr
 		memset(mv_cpu, 0, mv_bytes);
 	} else {
 		memset(mv_cpu, 0, SZ_64K);
-		memset(mv_cpu + hevc_vec_offset(slice.poc % 3), 0, SZ_256K);
-		memset(mv_cpu + hevc_pic_offset(slice.poc % 3), 0, HEVC_BANK);
+		memset(mv_cpu + hevc_vec_offset(slice.slot), 0, SZ_1M);
+		memset(mv_cpu + hevc_pic_offset(slice.slot), 0, HEVC_BANK);
 	}
 	width = dec_stride = slice.w;
 	height = slice.h;
@@ -123,7 +123,7 @@ static int hevc_fetch_init(void)
 	if (ret)
 		return ret;
 	if (hevc_frame)
-		mv_size = (SZ_4M + SZ_2M);
+		mv_size = HEVC_POOL;
 	ret = dec_setup();
 	if (ret) {
 		pool_close();
@@ -144,8 +144,7 @@ static int hevc_fetch_init(void)
 		fetch_result = hevc_read_au(&hevc_set[i % ARRAY_SIZE(hevc_set)], &prev);
 		if (fetch_result || !hevc_frame)
 			break;
-		if (memchr_inv(mv_cpu + SZ_1M + 3 * HEVC_BANK, 0, SZ_512K) ||
-		    memchr_inv(mv_cpu + SZ_64K, 0, SZ_256K - SZ_64K)) {
+		if (hevc_guard_changed()) {
 			fetch_result = -EOVERFLOW;
 			break;
 		}
