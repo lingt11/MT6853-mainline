@@ -61,7 +61,8 @@ restore:
 static int measure_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *r)
 {
 	void __iomem *m = r + 0xd00;
-	const u32 expected = (CANNON_OV8856_HEIGHT << 16) | CANNON_OV8856_WIDTH;
+	const u32 expected = is_macro(dev) ? (1200U << 16) | 1600U :
+		(CANNON_OV8856_HEIGHT << 16) | CANNON_OV8856_WIDTH;
 	u32 top = readl(r + 0x10), ctl = readl(m), src = readl(m + 4);
 	u32 pol = readl(m + 8), old = readl(m + 0x20);
 	u32 size, err, status;
@@ -71,7 +72,7 @@ static int measure_bars(struct device *dev, struct i2c_adapter *ad, void __iomem
 	    readl(m + 0x30) || readl(m + 0x34))
 		return -EBUSY;
 	/* Port 4 CSI record (4, 0, 8), single pixel, no polarity reversal. */
-	change_field(r + 0x10, 15, 0);
+	change_field(r + 0x10, 15, is_macro(dev) ? 1 : 0);
 	change_field(m + 4, 0x30f, 8);
 	change_field(m + 8, 0x30000, 0);
 	writel(ctl | 6, m);

@@ -41,6 +41,8 @@ static int check_msg(struct cam_bus *b, struct i2c_msg *m, int n)
 		addrlen = 1;
 	else if (!b->power && m[0].addr == 0x36)
 		addrlen = 2;
+	else if (!b->power && m[0].addr == 0x30)
+		addrlen = 1;
 	else if (!b->power && m[0].addr == 0x3c)
 		addrlen = 1;
 	else if (!b->power && n == 2 && (m[0].addr == 0x50 || m[0].addr == 0x51))

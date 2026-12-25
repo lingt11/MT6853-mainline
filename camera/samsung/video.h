@@ -20,7 +20,7 @@ struct cannon_node {
 	struct list_head queued;
 	spinlock_t qlock;
 	struct v4l2_ioctl_ops ioctl;
-	bool rear, wide;
+	bool rear, wide, macro;
 	u32 reads;
 };
 static DEFINE_MUTEX(camera_lock);
@@ -31,7 +31,7 @@ static int cannon_query(struct file *file, void *priv, struct v4l2_capability *c
 
 	strscpy(cap->driver, "cannon-samsung", sizeof(cap->driver));
 	strscpy(cap->card, n->vdev.name, sizeof(cap->card));
-	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", n->wide ? "cannon-wide" : n->rear ? "cannon-rear" : "cannon-front");
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", n->macro ? "cannon-macro" : n->wide ? "cannon-wide" : n->rear ? "cannon-rear" : "cannon-front");
 	return 0;
 }
 
@@ -139,7 +139,9 @@ static int take_frame(struct device *dev)
 		goto off;
 	group = devres_open_group(dev, NULL, GFP_KERNEL);
 	if (group) {
-		if (of_device_is_compatible(dev->of_node, "xiaomi,cannon-wide-id")) {
+		if (is_macro(dev)) {
+			ret = acquire_macro(to_platform_device(dev));
+		} else if (of_device_is_compatible(dev->of_node, "xiaomi,cannon-wide-id")) {
 			exposure = line_count;
 			gain = gain_code;
 			ret = acquire_ov(to_platform_device(dev));
@@ -222,7 +224,8 @@ static void release_node(struct v4l2_device *v)
 
 static int probe_cam(struct platform_device *pdev)
 {
-	bool wide = of_device_is_compatible(pdev->dev.of_node, "xiaomi,cannon-wide-id");
+	bool macro = is_macro(&pdev->dev);
+	bool wide = macro || of_device_is_compatible(pdev->dev.of_node, "xiaomi,cannon-wide-id");
 	bool main = of_device_is_compatible(pdev->dev.of_node, "xiaomi,cannon-main-id");
 	struct cannon_node *n;
 	int ret;
@@ -243,6 +246,7 @@ static int probe_cam(struct platform_device *pdev)
 	n->pdev = pdev;
 	n->rear = main;
 	n->wide = wide;
+	n->macro = macro;
 	n->pix.width = hd_frames ? 1280 : main ? 4000 : 4208;
 	n->pix.height = hd_frames ? 720 : main ? 3000 : 3120;
 	n->pix.bytesperline = n->pix.width * 5 / 4;
@@ -272,10 +276,10 @@ static int probe_cam(struct platform_device *pdev)
 				V4L2_EXPOSURE_MANUAL, 0, auto_exposure ?
 				V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL);
 		n->exposure = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_EXPOSURE,
-					       wide ? 6 : 4, wide ? OFILM_EXP_MAX : hd_frames ? (main ? 6513 : 3264) : main ? 3190 : 3256, 1, wide ? OFILM_EXP_DEFAULT : hd_frames ? (main ? 5877 : 2940) : 1600);
+					       macro ? 4 : wide ? 6 : 4, macro ? 1446 : wide ? OFILM_EXP_MAX : hd_frames ? (main ? 6513 : 3264) : main ? 3190 : 3256, 1, macro ? 1200 : wide ? OFILM_EXP_DEFAULT : hd_frames ? (main ? 5877 : 2940) : 1600);
 		n->gain = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_ANALOGUE_GAIN,
-					   wide ? 128 : 32, wide ? 1920 : 512, wide ? 2 : 1,
-					   wide ? OFILM_GAIN_DEFAULT : hd_frames ? 256 : 96);
+					   macro ? 64 : wide ? 128 : 32, wide && !macro ? 1920 : 512, wide && !macro ? 2 : 1,
+					   macro ? 192 : wide ? OFILM_GAIN_DEFAULT : hd_frames ? 256 : 96);
 		if (main && hd_frames) {
 			n->af = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_FOCUS_AUTO, 0, 1, 1, 1);
 			n->focus = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_FOCUS_ABSOLUTE, 320, 800, 1, 448);
@@ -295,11 +299,11 @@ static int probe_cam(struct platform_device *pdev)
 	n->vdev.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE;
 	n->vdev.vfl_dir = VFL_DIR_RX;
 	snprintf(n->vdev.name, sizeof(n->vdev.name), "Cannon %s %s",
-		 wide ? "OV8856 Wide" : main ? "GM1ST" : "3L6", scene ? "live" : "bars");
+		 macro ? "HI259 Macro" : wide ? "OV8856 Wide" : main ? "GM1ST" : "3L6", scene ? "live" : "bars");
 	video_set_drvdata(&n->vdev, n);
 	ret = hd_frames ? hd_init(n) : 0;
 	if (!ret) {
-		ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, wide ? 4 : -1);
+		ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, macro ? 5 : wide ? 4 : -1);
 		if (ret && hd_frames)
 			vb2_queue_release(&n->queue);
 	}

@@ -190,6 +190,7 @@ put:
 	return ret ?: (cleanup ? -EIO : -ENXIO);
 }
 
+#include "hi259.h"
 #define CANNON_WIDE_VIDEO
 #include "../probe/bars.h"
 #include "../probe/acquire.h"
@@ -198,6 +199,7 @@ put:
 static const struct of_device_id match[] = {
 	{ .compatible = "xiaomi,cannon-main-id" },
 	{ .compatible = "xiaomi,cannon-front-id" },
+	{ .compatible = "xiaomi,cannon-macro-id" },
 	{ .compatible = "xiaomi,cannon-wide-id" }, {}
 };
 static struct platform_driver cam = {

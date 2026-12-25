@@ -16,7 +16,7 @@ static int ov_stream(struct i2c_adapter *ad, u16 addr, bool enable)
 static int capture_one(struct device *dev, struct i2c_adapter *ad,
 		       void __iomem *sv, void __iomem *r)
 {
-	const struct shot_mode mode = {
+	struct shot_mode mode = {
 		.width = 1632, .height = 1224, .pitch = 2048, .stride_flags = 0x08010000,
 		.addr = 0x36, .scene = scene,
 #ifdef CANNON_WIDE_VIDEO
@@ -27,5 +27,16 @@ static int capture_one(struct device *dev, struct i2c_adapter *ad,
 		.check = ov_check, .stream = ov_stream,
 	};
 
+	#ifdef CANNON_WIDE_VIDEO
+	if (is_macro(dev)) {
+		mode.width = 1600;
+		mode.height = 1200;
+		mode.addr = 0x30;
+		mode.idle = macro_idle;
+		mode.check = macro_check;
+		mode.stream = macro_stream;
+		mode.name = scene ? "cannon-hi259-scene" : "cannon-hi259-bars";
+	}
+#endif
 	return capture_mode(dev, ad, sv, r, &mode);
 }

@@ -100,3 +100,9 @@ v4l2-ctl -d /dev/videoN --set-ctrl=focus_automatic_continuous=1
 ```
 
 主摄测光同时约束平均亮度和亮部，录像转换器压缩高光。已完成主摄实景自动对焦 120 帧，首末帧间隔 3967080 微秒，停流、归位和断电成功。手动位置和持续跟焦尚未单独验证。请配套更新总线模块、传感器模块和 develop.so。录像样片不随套件分发。
+
+### HI259 OFILM 微距
+
+标准模式按需注册 Cannon HI259 Macro，优先使用 /dev/video5。与其他相机共用采集锁和 CAMSV3。原厂 CAM3 配置使用端口 5、PHY A 第二半、单通道 784 Mbps。GPIO58 高电平复位，GPIO82 仅确认状态。上电后两次校验 0xe1，再装载 24 MHz 预览表。寄存器表取自 AOSP-on-Cannon/kernel_xiaomi_cannon 的 575094594b96，文件为 hi259ofilm_mipiraw_Sensor.c。
+
+接收 1600×1200 RAW10，中心裁剪后转换为 1280×720 YUYV 或 NV12。曝光为 4–1446 行，模拟增益 64–512（64 为 1 倍），在开始采集时应用。传感器彩条已验证两种输出及切换回广角，尚未验证实景色彩和曝光。

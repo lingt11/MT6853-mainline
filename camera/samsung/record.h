@@ -30,10 +30,12 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 	if (READ_ONCE(cancelled))
 		return -ECANCELED;
 	if (source->wide) {
-		if (pitch != 2048 || bytes != 2040 || rows != 1224)
+		if (pitch != 2048 || bytes != (source->macro ? 2000 : 2040) ||
+		    rows != (source->macro ? 1200 : 1224))
 			return -EINVAL;
 		for (unsigned int y = 0; y < 360; y++) {
-			unsigned int sy = 153 + 2 * ((y * 51 + 25) / 40);
+			unsigned int sy = source->macro ? 151 + 2 * ((y * 5 + 2) / 4) :
+				153 + 2 * ((y * 51 + 25) / 40);
 
 			memcpy(scratch + y * 4096, src + sy * 2048, 4096);
 		}
@@ -60,7 +62,7 @@ static int publish_hd(u32 frame, u64 stamp)
 	if (!dst)
 		return -EFAULT;
 	if (source->wide)
-		make_wide_yuv(dst, scratch, source->pix.pixelformat == V4L2_PIX_FMT_NV12);
+		make_wide_yuv(dst, scratch, source->macro, source->pix.pixelformat == V4L2_PIX_FMT_NV12);
 	else if (standard)
 		make_yuv(dst, scratch, source->rear || !scene,
 			 source->pix.pixelformat == V4L2_PIX_FMT_NV12);

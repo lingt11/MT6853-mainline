@@ -82,6 +82,7 @@ struct shot_mode {
 	int (*publish)(u32 frame, u64 stamp);
 	int (*meter)(struct i2c_adapter *ad, u16 addr, u32 frame);
 	bool *quarantined;
+	int (*idle)(struct i2c_adapter *, u16);
 	int (*check)(struct i2c_adapter *, u16);
 	int (*stream)(struct i2c_adapter *, u16, bool);
 };
@@ -170,7 +171,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	    readl(s->larb) || readl(s->larb + 0x298) || readl(sv + 0x420) ||
 	    readl(sv + 0x428) || readl(sv + 0x134) || readl(sv + 0x18) ||
 	    readl(sv + 0x10) != 0x40000001 || readl(sv + 0xa00) ||
-	    read_byte(ad, m->addr, 0x0100) || m->check(ad, m->addr))
+	    (m->idle ? m->idle(ad, m->addr) : read_byte(ad, m->addr, 0x0100)) || m->check(ad, m->addr))
 		goto done;
 	ret = drain(sv, s->larb, 3);
 	dev_info(dev, "CAMSV shot preflight=%d reset=%08x\n", ret, readl(sv + 0x20));
@@ -298,7 +299,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	if (m->count)
 		dev_info(dev, "HD sof=%u done=%u span_us=%llu gap_us=%llu err=%d\n",
 			 q.sof, q.finished, (q.last_ns - q.first_ns) / 1000, q.max_gap / 1000, ret);
-	if (stop || read_byte(ad, m->addr, 0x0100) ||
+	if (stop || (m->idle ? m->idle(ad, m->addr) : read_byte(ad, m->addr, 0x0100)) ||
 	    (!ret && !stopped && frames != ((m->count ?: 1) & 255)))
 		ret = -EIO;
 finish:

@@ -44,8 +44,8 @@ static int ov_tg_bars(struct device *dev, struct i2c_adapter *ad, void __iomem *
 	if (clk == U32_MAX)
 		goto gate;
 	stamp = readl(sv + 0x1a0);
-	writel(CANNON_OV8856_WIDTH << 16, sv + 0x138);
-	writel(CANNON_OV8856_HEIGHT << 16, sv + 0x13c);
+	writel((is_macro(dev) ? 1600 : CANNON_OV8856_WIDTH) << 16, sv + 0x138);
+	writel((is_macro(dev) ? 1200 : CANNON_OV8856_HEIGHT) << 16, sv + 0x13c);
 	writel((en & ~GENMASK(29, 28)) | 1, sv + 0x10);
 	writel(clk | 0x8005, sv + 0x30);
 	writel(1, sv + 0x10);

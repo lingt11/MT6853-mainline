@@ -8,7 +8,17 @@ static bool link_test;
 module_param(link_test, bool, 0400);
 #endif
 
+static bool is_macro(struct device *dev)
+{
+#ifdef CANNON_WIDE_VIDEO
+	return of_device_is_compatible(dev->of_node, "xiaomi,cannon-macro-id");
+#else
+	return false;
+#endif
+}
+
 struct ov_link_ctx {
+	void __iomem *top;
 	struct i2c_adapter *ad;
 	void __iomem *ana, *mipi;
 };
@@ -40,8 +50,7 @@ static void ov_phy_off(void __iomem *a)
 	usleep_range(200, 250);
 }
 
-/* Port 4 uses the first half of PHY A. Only the CSI receiver is enabled.
- * No CAMSV, interrupts or DMA addresses are programmed.
+/* Ports 4 and 5 share PHY A and use separate CSI receivers.
  */
 static int ov_link_run(struct device *dev, void __iomem *d, void __iomem *r, void *arg)
 {
@@ -56,11 +65,11 @@ static int ov_link_run(struct device *dev, void __iomem *d, void __iomem *r, voi
 		{ r + 0xac0, BIT(31) | 0x58, 0x58 },
 		{ r + 0xa10, BIT(8), BIT(8) },
 		{ r + 0xa04, 1, 0 },
-		{ r + 0xa00, 15, 3 },
+		{ r + 0xa00, 15, is_macro(dev) ? 1 : 3 },
 		{ r + 0xa08, 0x7ff, 0 },
 		{ r + 0x210, 1, 1 },
 		{ r + 0x200, 1, 1 },
-		{ r + 0x60, 3, 1 },
+		{ ctx->top + 0x60, 3, 1 },
 		{ a, 0x107700, 0x2000 },
 		{ a + 0x14, 0xff7f, 0x45 },
 	};
@@ -94,15 +103,15 @@ static int ov_link_run(struct device *dev, void __iomem *d, void __iomem *r, voi
 	change_field(d, 2, 2);
 	change_field(d + 4, BIT(31), BIT(31));
 	before = readl(r + 0xadc);
-	dev_info(dev, "CAM2 link phy=%08x lanes=%08x map=%08x packets=%08x irq=%08x\n",
+	dev_info(dev, "CSI link phy=%08x lanes=%08x map=%08x packets=%08x irq=%08x\n",
 		 readl(a), readl(d), readl(d + 4), before, readl(r + 0xac8));
 	if ((readl(a) & 3) == 3 && (readl(d) & 0xf03) == 0xf03 &&
 	    (readl(d + 4) & 0x777777) == 0x532041 && before != U32_MAX) {
-		ret = mux_size ? measure_bars(dev, ctx->ad, r) :
+		ret = mux_size ? measure_bars(dev, ctx->ad, ctx->top) :
 			stream_bars(dev, ctx->ad, r, NULL);
 		after = readl(r + 0xadc);
 		irq = readl(r + 0xac8);
-		dev_info(dev, "CAM2 stopped packets=%08x irq=%08x\n", after, irq);
+		dev_info(dev, "CSI stopped packets=%08x irq=%08x\n", after, irq);
 		if (!ret && (irq & ~0x324U))
 			ret = -EIO;
 		if (!ret && (before == after || after == U32_MAX))
@@ -158,13 +167,14 @@ static int ov_test_link(struct device *dev, struct i2c_adapter *ad)
 		goto out;
 	top = devm_ioremap(dev, 0x10000000, SZ_4K);
 	cam = devm_ioremap(dev, 0x1a000000, SZ_4K);
-	rx = devm_ioremap(dev, 0x1a004000, SZ_4K);
-	if (!devm_request_mem_region(dev, 0x11c80000, SZ_4K, "cam2-ana") ||
+	ctx.top = devm_ioremap(dev, 0x1a004000, SZ_4K);
+	rx = is_macro(dev) ? devm_ioremap(dev, 0x1a005000, SZ_4K) : ctx.top;
+	if (!devm_request_mem_region(dev, is_macro(dev) ? 0x11c81000 : 0x11c80000, SZ_4K, "cam2-ana") ||
 	    !devm_request_mem_region(dev, 0x11c83000, SZ_4K, "cam2-mipi"))
 		goto out;
-	ctx.ana = a = devm_ioremap(dev, 0x11c80000, SZ_4K);
+	ctx.ana = a = devm_ioremap(dev, is_macro(dev) ? 0x11c81000 : 0x11c80000, SZ_4K);
 	ctx.mipi = devm_ioremap(dev, 0x11c83000, SZ_4K);
-	if (!top || !cam || !rx || !a || !ctx.mipi ||
+	if (!top || !ctx.top || !cam || !rx || !a || !ctx.mipi ||
 	    (readl(top + 0xb0) & (BIT(23) | BIT(31))) ||
 	    (readl(top + 0xc0) & BIT(7)) || !(readl(cam) & BIT(8)))
 		goto out;
@@ -173,7 +183,7 @@ static int ov_test_link(struct device *dev, struct i2c_adapter *ad)
 	writel(BIT(8), cam + 8);
 	if (readl(cam) & BIT(8))
 		goto gate;
-	dev_info(dev, "CAM2 idle ANA=%08x bias=%08x CSI=%08x\n",
+	dev_info(dev, "CSI idle ANA=%08x bias=%08x CSI=%08x\n",
 		 readl(a), readl(a + 0x20), readl(rx + 0xa00));
 	if ((readl(a) & 3) || (readl(a + 0x20) & GENMASK(21, 16)))
 		goto gate;
@@ -190,7 +200,7 @@ restore:
 		if ((readl(a + init[i].off) ^ saved[i]) & init[i].mask)
 			ret = -EIO;
 	}
-	dev_info(dev, "CAM2 restored ANA=%08x bias=%08x ret=%d\n",
+	dev_info(dev, "CSI restored ANA=%08x bias=%08x ret=%d\n",
 		 readl(a), readl(a + 0x20), ret);
 gate:
 	writel(BIT(8), cam + 4);

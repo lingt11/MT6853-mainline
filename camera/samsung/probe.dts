@@ -6,7 +6,9 @@
 		target-path = "/pinctrl@10005000";
 		__overlay__ {
 			wide_clk: wide-run { pins { pinmux = <0x3301>; }; };
+			macro_clk: macro-run { pins { pinmux = <0x3101>; }; };
 			wide_off: wide-stop { pins { pinmux = <0x3300>; output-low; }; };
+			macro_off: macro-stop { pins { pinmux = <0x3100>; output-low; }; };
 			main_clk: main-run { pins { pinmux = <0x3401>; }; };
 			main_off: main-stop { pins { pinmux = <0x3400>; output-low; }; };
 			front_clk: front-run { pins { pinmux = <0x3201>; }; };
@@ -48,6 +50,7 @@
 					l1: cam-l1 { regulator-name = "cam-l1"; };
 					l2: cam-l2 { regulator-name = "cam-l2"; };
 					l3: cam-l3 { regulator-name = "cam-l3"; };
+					l4: cam-l4 { regulator-name = "cam-l4"; };
 					l5: cam-l5 { regulator-name = "cam-l5"; };
 					l6: cam-l6 { regulator-name = "cam-l6"; };
 				l7: cam-l7 { regulator-name = "cam-l7"; };
@@ -93,6 +96,19 @@
 				core-gpios = <0x1e 82 0>;
 				dovdd-supply = <&cam_io>;
 				avdd-supply = <&l6>;
+				i2c-bus = <&wide_bus>;
+			};
+			macro-identify {
+				compatible = "xiaomi,cannon-macro-id";
+				pinctrl-names = "run", "stop";
+				pinctrl-0 = <&macro_clk>;
+				pinctrl-1 = <&macro_off>;
+				clocks = <0x10 15>;
+				clock-names = "xclk";
+				reset-gpios = <0x1e 58 0>;
+				core-gpios = <0x1e 82 0>;
+				dovdd-supply = <&cam_io>;
+				avdd-supply = <&l4>;
 				i2c-bus = <&wide_bus>;
 			};
 		};

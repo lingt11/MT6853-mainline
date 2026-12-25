@@ -160,6 +160,8 @@ static const struct regulator_desc desc[] = {
 	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 1104000 },
 	{ .name = "cam-l3", .id = 3, .ops = &cam_ops, .owner = THIS_MODULE,
 	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
+	{ .name = "cam-l4", .id = 4, .ops = &cam_ops, .owner = THIS_MODULE,
+	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
 	{ .name = "cam-l5", .id = 5, .ops = &cam_ops, .owner = THIS_MODULE,
 	  .type = REGULATOR_VOLTAGE, .n_voltages = 1, .fixed_uV = 2804000 },
 	{ .name = "cam-l7", .id = 7, .ops = &cam_ops, .owner = THIS_MODULE,
