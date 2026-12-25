@@ -95,7 +95,7 @@
 +	.popsection
 --- a/arch/arm64/kernel/setup.c
 +++ b/arch/arm64/kernel/setup.c
-@@ -167,6 +167,185 @@
+@@ -167,6 +167,299 @@
  		pr_warn("Large number of MPIDR hash buckets detected\n");
  }
  
@@ -196,6 +196,97 @@
 + * Only inspect the dedicated tag block. Never map the modem or AP/MD data.
 + */
 +#include <linux/unaligned.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++
++/* MT6853 LK v3. These are offsets, not DMA addresses. */
++struct cannon_md_region {
++	u32 id, ap, md, size;
++};
++
++struct cannon_md_table {
++	struct cannon_md_region rows[64];
++	u32 count, errors;
++};
++
++static struct cannon_md_table cannon_md_tables[2] __ro_after_init;
++static bool cannon_md_checked __ro_after_init;
++
++static bool __init cannon_md_overlap(u32 a, u32 b, u32 na, u32 nb)
++{
++	return na && nb && (u64)a + na > b && (u64)b + nb > a;
++}
++
++static void __init cannon_md_decode(bool cached, const u8 *raw, u32 bytes, u32 count)
++{
++	struct cannon_md_table *table = &cannon_md_tables[cached];
++	u32 stride = cached ? 24 : 16;
++	u32 limit = cached ? 0x4960000 : 0x300000;
++	u32 i, j;
++
++	if (!raw || !count || count > ARRAY_SIZE(table->rows) ||
++	    bytes != count * stride) {
++		table->errors = BIT(0);
++		return;
++	}
++	table->count = count;
++	for (i = 0; i < count; i++, raw += stride) {
++		struct cannon_md_region *r = &table->rows[i];
++
++		/* Vendor get_md_cache_region_info returns md_offset for both
++		 * views. The first u64 is not used as an address here.
++		 */
++		r->md = get_unaligned_le32(raw + (cached ? 8 : 4));
++		r->ap = cached ? r->md : get_unaligned_le32(raw);
++		r->size = get_unaligned_le32(raw + (cached ? 12 : 8));
++		r->id = get_unaligned_le32(raw + (cached ? 16 : 12));
++		if (r->id >= 35)
++			table->errors |= BIT(1);
++		if (r->size && ((u64)r->ap + r->size > limit ||
++				(u64)r->md + r->size > limit))
++			table->errors |= BIT(2);
++		if (r->size && ((r->ap | r->md | r->size) & 3))
++			table->errors |= BIT(3);
++		for (j = 0; j < i; j++) {
++			const struct cannon_md_region *p = &table->rows[j];
++
++			if (p->id == r->id)
++				table->errors |= BIT(4);
++			if (cannon_md_overlap(p->ap, r->ap, p->size, r->size) ||
++			    cannon_md_overlap(p->md, r->md, p->size, r->size))
++				table->errors |= BIT(5);
++		}
++	}
++}
++
++static int cannon_md_show(struct seq_file *s, void *unused)
++{
++	unsigned int i, j;
++
++	for (i = 0; i < ARRAY_SIZE(cannon_md_tables); i++) {
++		const struct cannon_md_table *t = &cannon_md_tables[i];
++
++		seq_printf(s, "%s count=%u errors=%#x\n",
++			   i ? "cache" : "nc", t->count, t->errors);
++		for (j = 0; j < t->count; j++) {
++			const struct cannon_md_region *r = &t->rows[j];
++
++			seq_printf(s, "%u %08x %08x %08x\n",
++				   r->id, r->ap, r->md, r->size);
++		}
++	}
++	return 0;
++}
++
++static int __init cannon_md_proc_init(void)
++{
++	if (cannon_md_checked &&
++	    !proc_create_single("cannon_md_layout", 0400, NULL, cannon_md_show))
++		return -ENOMEM;
++	return 0;
++}
++late_initcall(cannon_md_proc_init);
++
 +static bool __init cannon_md_range(const void *fdt, const char *type,
 +				   u64 addr, u64 size)
 +{
@@ -223,6 +314,8 @@
 +	static u8 buf[4096] __initdata;
 +	const u8 *info, *t, *data;
 +	u32 size, count, i, pos = 0, off, len, next;
++	const u8 *nc_rows = NULL, *cache_rows = NULL;
++	u32 nc_len = 0, cache_len = 0, nc_count = 0, cache_count = 0;
 +	int n, chosen = fdt_path_offset(fdt, "/chosen");
 +	bool hdr = false, smem = false, cache = false, md1 = false;
 +
@@ -267,13 +360,34 @@
 +			       !get_unaligned_le32(data + 8) &&
 +			       get_unaligned_le32(data + 12) == 0x300000 &&
 +			       get_unaligned_le32(data + 32) == 0x300000;
-+		if (!strcmp((const char *)t, "md1_bank4_cache_info") && len >= 20)
++		if (!strcmp((const char *)t, "nc_smem_info_ext_num") && len == 4)
++			nc_count = get_unaligned_le32(data);
++		if (!strcmp((const char *)t, "nc_smem_info_ext")) {
++			if (nc_rows)
++				goto out;
++			nc_rows = data;
++			nc_len = len;
++		}
++		if (!strcmp((const char *)t, "md1_bank4_cache_layout")) {
++			if (cache_rows)
++				goto out;
++			cache_rows = data;
++			cache_len = len;
++		}
++		if (!strcmp((const char *)t, "md1_bank4_cache_info") && len >= 20) {
++			cache_count = get_unaligned_le32(data + 16);
 +			cache = get_unaligned_le64(data) == 0x88000000 &&
 +				get_unaligned_le32(data + 12) == 0x4960000;
++		}
 +		pos = next;
 +	}
 +	pr_info("cannon-md: LK tags=%u bytes=%u single=%d md1=%d nc=%d cache=%d\n",
 +		count, size, hdr, md1, smem, cache);
++	if (hdr && md1 && smem && cache) {
++		cannon_md_decode(false, nc_rows, nc_len, nc_count);
++		cannon_md_decode(true, cache_rows, cache_len, cache_count);
++		cannon_md_checked = true;
++	}
 +out:
 +	memzero_explicit(buf, sizeof(buf));
 +}
@@ -281,7 +395,7 @@
  static void __init setup_machine_fdt(phys_addr_t dt_phys)
  {
  	int size = 0;
-@@ -196,6 +375,16 @@
+@@ -196,6 +489,16 @@
  			cpu_relax();
  	}
  
