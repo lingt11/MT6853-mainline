@@ -16,3 +16,7 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera" \
 将 cannon_camera.ko、cannon_battery、regmap-i2c、videobuf2 系列模块和 mt6853-camsv-reset 安装到同一内核模块树，运行 depmod。通过 `modprobe cannon_camera` 注册总线、电源、设备树覆盖层和采集节点。Arch 支持包提供开机加载配置。更新时移除旧的 initramfs 相机加载入口，避免重复注册。
 
 [独立 OV8856 子设备](ov8856-ofilm/)需要单独的媒体图和供电描述，不能与这套采集驱动同时控制同一颗传感器。
+
+## DMA-BUF 导出
+
+四路相机的 MMAP 采集队列支持 `VIDIOC_EXPBUF`。选择 NV12 可以将转换后的帧交给 [MDP 或 JPEG](../video/README.md)。等待采集完成再提交给消费者，所有消费者用完后才能重新入队。导出的是 V4L2 成品帧，传感器 RAW 转换仍由相机驱动处理。

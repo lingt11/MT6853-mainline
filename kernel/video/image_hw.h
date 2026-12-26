@@ -269,10 +269,15 @@ static int image_mdp(const struct transform *t, u32 src, u32 dst)
 	return ret ? ret : (int)t->dst.sizeimage;
 }
 
-/* Only coherent private storage is reachable by DMA. The session lock
- * also excludes streaming codecs during clock and LARB transitions. */
-int cannon_image_run(const struct transform *t, const void *src, void *dst)
+#include "image_dma.h"
+
+int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
+		     struct vb2_buffer *output)
 {
+	struct image_map rd = {}, wr = {};
+	struct dma_buf *import = input->planes[0].dbuf;
+	void *src = vb2_plane_vaddr(input, 0);
+	void *dst = vb2_plane_vaddr(output, 0);
 	bool jpeg = t->dst.pixelformat == V4L2_PIX_FMT_JPEG;
 	u32 w = t->src.width, h = t->src.height, src_uv = w * ALIGN(h, 16);
 	size_t in = PAGE_ALIGN(src_uv * 3 / 2) + SZ_64K,
@@ -283,6 +288,16 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 	bool split = false;
 	u8 *mem;
 	int ret;
+
+	if (!src || !dst || src == dst ||
+	    vb2_plane_size(output, 0) < t->dst.sizeimage + SZ_64K)
+		return -EINVAL;
+	if (import) {
+		long ready = dma_resv_wait_timeout(import->resv,
+			DMA_RESV_USAGE_WRITE, true, msecs_to_jiffies(500));
+		if (ready <= 0)
+			return ready ?: -ETIMEDOUT;
+	}
 
 	/* Match the scaler in sensor coordinates, before WROT. */
 	if (!jpeg) {
@@ -317,6 +332,29 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 		ret = -ENODEV;
 		goto close;
 	}
+	/* Capture is always driver-owned. Keep both attachments alive if
+	 * a failed reset leaves DMA running, even after userspace closes.
+	 */
+	if (!split && (!jpeg || IS_ALIGNED(h, 16))) {
+		memset(dst + t->dst.sizeimage, 0xa5, SZ_64K);
+		if (image_map_plane(&rd, input, t->src.sizeimage, DMA_TO_DEVICE) &&
+		    image_map_plane(&wr, output, t->dst.sizeimage + SZ_64K,
+				    DMA_BIDIRECTIONAL)) {
+			ret = jpeg ? image_jpeg(t, rd.addr, wr.addr, t->dst.sizeimage) :
+				     image_mdp(t, rd.addr, wr.addr);
+			if (quarantined)
+				goto retain;
+			image_unmap(&wr);
+			image_unmap(&rd);
+			mem = dst;
+			in = 0;
+			if (ret > 0)
+				image_direct_frames++;
+			goto validate;
+		}
+		image_unmap(&wr);
+		image_unmap(&rd);
+	}
 	total = in + out;
 	mem = dma_alloc_coherent(pool_dev, total, &bus, GFP_KERNEL);
 	if (!mem) {
@@ -326,11 +364,21 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 	ret = -ERANGE;
 	if (!bus || upper_32_bits(bus + in + out - 1))
 		goto free;
+	if (import) {
+		ret = dma_buf_begin_cpu_access(import, DMA_FROM_DEVICE);
+		if (ret)
+			goto free;
+	}
 	if (jpeg) {
 		memcpy(mem, src, w * h);
 		memcpy(mem + src_uv, src + w * h, w * h / 2);
 	} else
 		memcpy(mem, src, t->src.sizeimage);
+	if (import) {
+		ret = dma_buf_end_cpu_access(import, DMA_FROM_DEVICE);
+		if (ret)
+			goto free;
+	}
 	memset(mem + in + t->dst.sizeimage, 0xa5, SZ_64K);
 	ret = jpeg ? image_jpeg(t, bus, bus + in, t->dst.sizeimage) :
 		     image_mdp(split ? &first : t, bus, bus + in);
@@ -354,10 +402,12 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 	}
 	dma_rmb();
 	if (quarantined) {
+retain:
 		__module_get(THIS_MODULE);
 		pr_err("cannon-image: DMA not idle, retaining buffers and power\n");
 		return -EIO;
 	}
+validate:
 	if (memchr_inv(mem + in + t->dst.sizeimage, 0xa5, SZ_64K) ||
 	    ret > (int)t->dst.sizeimage)
 		ret = -EOVERFLOW;
@@ -369,6 +419,8 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 		    mem[in + ret - 2] != 0xff || mem[in + ret - 1] != 0xd9)
 			ret = -EBADMSG;
 	}
+	if (mem == dst)
+		goto close;
 	if (ret > 0)
 		memcpy(dst, mem + in, ret);
 free:

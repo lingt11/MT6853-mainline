@@ -160,6 +160,7 @@ static const struct v4l2_ioctl_ops io = {
 	.vidioc_g_fmt_vid_out = get_fmt,
 	.vidioc_g_selection = get_selection,
 	.vidioc_s_selection = set_selection,
+	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
@@ -176,7 +177,7 @@ static int setup(struct vb2_queue *q, unsigned *count, unsigned *planes,
 		return -EINVAL;
 	*count = min(*count, min(8U, (unsigned)(SZ_64M / bytes)));
 	*planes = 1;
-	sizes[0] = bytes;
+	sizes[0] = bytes + (V4L2_TYPE_IS_OUTPUT(q->type) ? 0 : SZ_64K);
 	return 0;
 }
 static int prepare(struct vb2_buffer *b)
@@ -216,7 +217,7 @@ static int queues(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
 		int ret;
 		q->type = i ? V4L2_BUF_TYPE_VIDEO_CAPTURE :
 			      V4L2_BUF_TYPE_VIDEO_OUTPUT;
-		q->io_modes = VB2_MMAP;
+		q->io_modes = VB2_MMAP | (i ? 0 : VB2_DMABUF);
 		q->drv_priv = c;
 		q->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 		q->ops = &qops;
@@ -242,8 +243,7 @@ static void worker(struct work_struct *work)
 	else
 		t.rotate = v4l2_ctrl_g_ctrl(c->ctrl);
 
-	ret = cannon_image_run(&t, vb2_plane_vaddr(&src->vb2_buf, 0),
-			       vb2_plane_vaddr(&dst->vb2_buf, 0));
+	ret = cannon_image_run(&t, &src->vb2_buf, &dst->vb2_buf);
 	if (ret < 0)
 		pr_warn_ratelimited("%s: job error %d\n", c->node->video.name,
 				    ret);

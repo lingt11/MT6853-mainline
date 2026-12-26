@@ -19,7 +19,8 @@ static inline const struct scaling *find_scale(const struct transform *t)
 	return NULL;
 }
 bool cannon_image_allowed(void);
-int cannon_image_run(const struct transform *t, const void *src, void *dst);
+struct vb2_buffer;
+int cannon_image_run(const struct transform *t, struct vb2_buffer *input, struct vb2_buffer *output);
 int cannon_image_register(void);
 void cannon_image_unregister(void);
 #endif

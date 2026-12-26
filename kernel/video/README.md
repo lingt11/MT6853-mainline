@@ -47,3 +47,11 @@ HEVC、VP8、VP9、MPEG-2、MPEG-4 和 H.263 解码在驱动内完成。H.264 �
 | 1280×720 | 320×180、640×360、1920×1080 |
 | 1920×1080 | 640×360、960×540、1280×720 |
 | 3840×2160 | 1280×720、1920×1080 |
+
+### DMA-BUF 共享
+
+MDP 和 JPEG 的 OUTPUT 可使用单平面 `V4L2_MEMORY_DMABUF` 导入可 vmap 的线性 NV12/NV21，要求无额外行填充，数据从偏移 0 开始。CAPTURE 使用 MMAP，可用 `VIDIOC_EXPBUF` 导出。按 QUERYBUF 的长度映射，按 DQBUF 的 bytesused 读取有效数据。
+
+例如将 MDP 的 NV12 输出交给 JPEG 时，等待 MDP 出队，用导出的 fd 在 JPEG 的 OUTPUT 入队。等 JPEG 完成并归还输入后才能复用 MDP 缓冲区。应用负责跨设备同步，提交期间不能并发读写。不支持同一缓冲区原地处理。
+
+两端 IOVA 连续、地址对齐且可在 32 位寻址范围内访问时，单步 MDP 和高度为 16 倍数的 JPEG 可以直接访问队列。组合缩放旋转、JPEG 补行或映射不合适时，使用内部缓冲区。可通过 `/sys/module/cannon_video/parameters/image_direct_frames` 查看硬件直连完成次数。视频编解码器与图像任务仍互斥。

@@ -336,6 +336,7 @@ static int hd_init(struct cannon_node *n)
 	n->ioctl.vidioc_prepare_buf = vb2_ioctl_prepare_buf;
 	n->ioctl.vidioc_remove_bufs = vb2_ioctl_remove_bufs;
 	n->ioctl.vidioc_querybuf = vb2_ioctl_querybuf;
+	n->ioctl.vidioc_expbuf = vb2_ioctl_expbuf;
 	n->ioctl.vidioc_qbuf = vb2_ioctl_qbuf;
 	n->ioctl.vidioc_dqbuf = vb2_ioctl_dqbuf;
 	n->ioctl.vidioc_streamon = vb2_ioctl_streamon;
