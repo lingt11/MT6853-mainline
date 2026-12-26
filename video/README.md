@@ -1,6 +1,6 @@
 # Cannon 视频编解码
 
-MT6853 已在真机上用 FFmpeg 的 `h264_v4l2m2m` 完成 H.264 硬编码和硬解码。编码支持 IDR、P 帧和目标码率调节，解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立的 HEVC、VP8 和 VP9 服务。尚未接入 Android MediaCodec。
+MT6853 已在真机上通过 FFmpeg 和 V4L2 M2M 完成 H.264 与 HEVC 硬件编解码。编码支持 IDR、P 帧和目标码率调节，H.264 解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立的 HEVC、VP8 和 VP9 服务。尚未接入 Android MediaCodec。
 
 ## 桌面播放器直连
 
@@ -219,7 +219,30 @@ bash codec-job.sh stop
 
 两段均为零解码错误，P 帧和 B 帧的参考地址及运动矢量检查全部通过。空输出仍包含 MP4 解封装、硬解、MT21 转 NV12 和 FFmpeg 取帧，省去逐帧打包与校验。4K 约 32.8 FPS。使用 Python 直接操作 V4L2 并计算 SHA-256，4K 同一段码流曾跑到 5.321 秒。客户端、摘要实现、调度及负载不同，这些观测值不能直接换算成带显示的持续帧率。
 
-### 手机硬编码
+### HEVC 硬编码
+
+HEVC Main、8 位 NV12 输入，支持 320×240、1280×720、1920×1080、3840×2160 四档。输出为每秒 30 帧的时间基，支持 IDR、P 帧和 1–30 帧的 GOP。默认 GOP 为 30。按编码字节数调节下一帧的量化参数，码率为近似目标。暂不支持 B 帧、Main 10 或手动指定 HEVC QP。
+
+沿用 H.264 编码节点、管理员权限与独占锁。空闲时设备名称仍为 `Cannon H264 Encoder`。任务开始时，隔离的原厂服务在内存中生成 HEVC 参数，内核核对配置与 DMA 缓冲区。关闭原厂进程后，编码节点对本次会话提供 HEVC 格式，FFmpeg 使用 `hevc_v4l2m2m`。任务完成后释放后端并恢复默认格式。单独安装 FFmpeg 或直接打开空闲节点无法完成这一步初始化。
+
+部署需要配套更新 `cannon_venc.ko`、`cannon_vcu_caps.ko`、`test-caps.sh` 和 `codec-job.sh`，并安装 `cannon-henc@.service`。依赖现有的私有原厂运行环境、已运行的 `cannon-v4l2.service` 和带 HEVC V4L2 M2M 编码支持的 FFmpeg。以 root 将 1–60 帧无行填充的 NV12 放入 `/opt/cannon-player/vdec/input.nv12`，按高度选择服务实例。以下命令使用 1280×720 输入。
+
+```sh
+systemctl start cannon-henc@720.service
+```
+
+输出为同一目录中的 `v4l2.hevc` 与 `encoded-hevc.mp4`，再次运行会覆盖同名文件。H.264 原有的 `encoded.mp4` 保留。标准入口使用文件输入，现有 `pipe` 子命令仍为 H.264。
+
+真机简测使用合成动画，软件解码 MP4 后逐帧与原始 NV12 比较。720p 的顺序为 IDR、P、P、P、IDR。另用 3 帧复测 H.264 编码。样片较短，未测持续吞吐或长期码率。
+
+| 尺寸 | 帧数 | 最低逐帧 PSNR |
+| --- | ---: | ---: |
+| 320×240 | 3 | 43.00 dB |
+| 1280×720 | 5 | 44.84 dB |
+| 1920×1080 | 3 | 45.19 dB |
+| 3840×2160 | 3 | 44.76 dB |
+
+### H.264 硬编码
 
 以下各组是 FFmpeg 将 30 帧合成 NV12 动画交给 V4L2 的结果。每段恰好 1 秒，码率按裸码流总字节数计算。GOP 表示相邻 IDR 的帧间隔。PSNR 比较软件解码画面与原始 NV12，HD 输入和输出均使用 BT.709 矩阵。
 

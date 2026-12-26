@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* MT6853 Cannon H.264 M2M and opt-in HEVC, VP8 and VP9 decoders. */
+/* MT6853 Cannon H.264/HEVC M2M and opt-in VP8 and VP9 decoders. */
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
@@ -13,6 +13,7 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-vmalloc.h>
 #include "venc_regs.h"
+#include "venc_hevc.h"
 #include "vdec_queue.h"
 
 /* One direction per temporary VCU session. No decoder MMIO in this module. */
@@ -62,13 +63,13 @@ module_param(vp9, bool, 0400);
 static bool hevc;
 module_param(hevc, bool, 0400);
 
-static u32 compressed_format(void)
+static u32 compressed_format(bool henc)
 {
 	if (vp8)
 		return V4L2_PIX_FMT_VP8;
 	if (vp9)
 		return V4L2_PIX_FMT_VP9;
-	return hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
+	return hevc || henc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
 }
 
 static bool decoder;
@@ -98,6 +99,7 @@ struct cannon_enc {
 	struct mutex lock;
 	atomic_t opened;
 	bool wedged, retain, decode, pending_size;
+	const struct henc_preset *henc;
 	const struct cannon_codec_ops *backend;
 	struct cannon_workspace pool;
 	void *y, *uv, *bs;
@@ -175,6 +177,67 @@ static u32 picture_value(const struct cannon_workspace *pool, unsigned int i,
 	}
 }
 
+/* Swap reconstructed/reference surfaces in pairs. The table supplied
+ * by the backend contains only privately allocated DMA slots. */
+static void henc_program(struct cannon_enc *enc, void __iomem *base, u32 frame, u32 qp)
+{
+	struct henc_reg regs[HE_REGS];
+	u32 slot = 0;
+
+	henc_template(regs, enc->henc, &enc->pool);
+	for (int i = 0; i < HE_REGS; i++) {
+		u32 reg = regs[i].reg, value = regs[i].val;
+
+		if (slot < HE_COUNT && reg == henc_ports[slot]) {
+			u32 index = slot++;
+
+			if (frame & 1) {
+				if (index >= HE_REC && index <= HE_REF_UV)
+					index = index < HE_REF ? index + 2 : index - 2;
+				else if (index == HE_MV || index == HE_LAST_MV)
+					index = index == HE_MV ? HE_LAST_MV : HE_MV;
+			}
+			value = enc->pool.dma[index] >> 4;
+		}
+		/* Drive both quantizers explicitly. The VENC power cycle
+		 * between pictures discards the firmware rate controller state. */
+		switch (reg) {
+		case 0:
+			value = 0x0200ffe5;
+			break;
+		case 4:
+			value = (value & ~GENMASK(31, 26)) | (qp << 26);
+			break;
+		case 8:
+			value = (value & ~GENMASK(15, 10)) | (qp << 10);
+			break;
+		case 0x48:
+			value = 0;
+			break;
+		case 0x4c:
+			value = 30 << 16;
+			break;
+		case 0x10:
+			/* IDR, first P after IDR, then P referencing P. */
+			if (frame)
+				value = frame == 1 ? 0x8000 : 0x8100;
+			break;
+		case 0x14:
+		case 0x18:
+			value = frame;
+			break;
+		}
+		writel(value, base + reg);
+	}
+}
+
+static bool henc_valid(const u8 *bs, bool inter)
+{
+	if (bs[0] || bs[1] || bs[2] || bs[3] != 1 || bs[5] != 1)
+		return false;
+	return inter ? bs[4] == 2 : bs[4] == 38 || bs[4] == 40;
+}
+
 static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 		       unsigned int frame, u32 qp)
 {
@@ -190,6 +253,11 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 
 	if (enc->wedged)
 		return -EIO;
+	if (enc->henc) {
+		head = frame ? 0 : enc->pool.header_size;
+		geometry = ((ALIGN(enc->pool.height, 32) / 16) << 16) |
+			   (enc->pool.width / 16);
+	}
 	ret = pm_runtime_resume_and_get(&enc->larb->dev);
 	if (ret)
 		return ret;
@@ -209,11 +277,14 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 	writel(geometry, base + 0x24);
 	if (readl(base + 0x24) != geometry)
 		goto off;
-	for (i = 0; i < ARRAY_SIZE(frame_regs); i++) {
-		const struct reg_template *r = &enc->pool.regs[i];
+	if (enc->henc) {
+		henc_program(enc, base, frame, qp);
+	} else {
+		for (i = 0; i < ARRAY_SIZE(frame_regs); i++) {
+			const struct reg_template *r = &enc->pool.regs[i];
 
-		writel(picture_value(&enc->pool, i, frame, qp),
-		       base + r->reg);
+			writel(picture_value(&enc->pool, i, frame, qp), base + r->reg);
+		}
 	}
 	dma_wmb();
 	started = ktime_get_ns();
@@ -222,6 +293,8 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 	done = ktime_get_ns();
 	bytes = readl(base + 0x98);
 	writel(irq & 0x3f, base + 0x60);
+	if (enc->henc)
+		writel(0, base + 0x38);
 	writel(0, base + 0xec);
 	writel(0, base + 0xa8);
 	readl(base + 0xa8);
@@ -235,19 +308,25 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 	}
 	dma_rmb();
 	if (ret || bytes < 6 || bytes > enc->pool.bs_size ||
-	    memcmp(enc->bs, frame ? p_prefix : idr_prefix, sizeof(idr_prefix))) {
+	    (enc->henc ? !henc_valid(enc->bs, frame) :
+	     memcmp(enc->bs, frame ? p_prefix : idr_prefix, sizeof(idr_prefix)))) {
 		dev_err_ratelimited(enc->v4l2.dev,
-				    "bad AVC picture irq=%x bytes=%u rc=%d\n", irq,
-				    bytes, ret);
+				    "bad %s picture irq=%x bytes=%u rc=%d\n",
+				    enc->henc ? "HEVC" : "AVC", irq, bytes, ret);
 		ret = ret ?: -EIO;
 		goto off;
 	}
-	memcpy(dst, aud, sizeof(aud));
-	if (frame)
-		dst[sizeof(aud) - 1] = 0x30;
-	else
-		memcpy(dst + sizeof(aud), enc->pool.sps_pps,
-		       enc->pool.header_size);
+	if (enc->henc) {
+		if (!frame)
+			memcpy(dst, enc->henc->header, head);
+	} else {
+		memcpy(dst, aud, sizeof(aud));
+		if (frame)
+			dst[sizeof(aud) - 1] = 0x30;
+		else
+			memcpy(dst + sizeof(aud), enc->pool.sps_pps,
+			       enc->pool.header_size);
+	}
 	memcpy(dst + head, enc->bs, bytes);
 	ret = head + bytes;
 	if (!enc->jobs++)
@@ -310,7 +389,7 @@ static int encode_input(struct enc_session *s, const struct enc_input *in,
 	int bytes, delta;
 
 	if (s->restart || s->last_rate != in->rate) {
-		s->qp = 24;
+		s->qp = s->enc->henc ? 28 : 24;
 		s->debt = 0;
 		s->last_rate = in->rate;
 	}
@@ -636,7 +715,10 @@ static void detach_backend(struct cannon_enc *enc)
 	enc->y = enc->uv = enc->bs = NULL;
 	if (enc->backend) {
 		enc->backend = NULL;
-		if (vp8)
+		if (enc->henc) {
+			enc->henc = NULL;
+			symbol_put(cannon_henc_v1);
+		} else if (vp8)
 			symbol_put(cannon_vp8_v1);
 		else if (vp9)
 			symbol_put(cannon_vp9_v2);
@@ -652,6 +734,23 @@ static int attach_backend(struct cannon_enc *enc)
 	int ret = -ENODEV;
 
 	enc->pending_size = false;
+	if (!enc->decode) {
+		enc->backend = symbol_get(cannon_henc_v1);
+		if (enc->backend) {
+			ret = bind_encoder(enc);
+			if (!ret) {
+				enc->henc = henc_preset(enc->pool.height);
+				if (enc->henc && enc->pool.header_size &&
+				    enc->pool.header_size <= sizeof(enc->henc->header))
+					goto controls;
+				ret = -EINVAL;
+			}
+			enc->backend = NULL;
+			symbol_put(cannon_henc_v1);
+			if (ret != -ENODATA)
+				return ret;
+		}
+	}
 	enc->backend = vp8 ? symbol_get(cannon_vp8_v1) :
 		       vp9 ? symbol_get(cannon_vp9_v2) :
 		       hevc ? symbol_get(cannon_hevc_v1) : symbol_get(cannon_codec_v6);
@@ -679,9 +778,14 @@ static int attach_backend(struct cannon_enc *enc)
 		enc->pool.height = 240;
 		enc->pool.bs_size = enc->decode ? SZ_64K : SZ_1M;
 	}
+controls:
 	if (!enc->decode) {
 		u32 rate = enc->pool.target_rate ?: 1000000;
 
+		mutex_lock(enc->controls.lock);
+		v4l2_ctrl_activate(enc->min_qp, !enc->henc);
+		v4l2_ctrl_activate(enc->max_qp, !enc->henc);
+		mutex_unlock(enc->controls.lock);
 		v4l2_ctrl_s_ctrl(enc->rate, rate);
 		v4l2_ctrl_s_ctrl(enc->gop, 1);
 		v4l2_ctrl_s_ctrl(enc->min_qp, 2);
@@ -829,7 +933,7 @@ static int enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 	if (!!V4L2_TYPE_IS_OUTPUT(f->type) != enc->decode)
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 	else {
-		f->pixelformat = compressed_format();
+		f->pixelformat = compressed_format(enc->henc);
 		f->flags = V4L2_FMT_FLAG_COMPRESSED;
 	}
 	return 0;
@@ -844,7 +948,7 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 	};
 
 	if (enc->decode && (!enc->backend || enc->pending_size)) {
-		if (f->index || (f->pixel_format != compressed_format() &&
+		if (f->index || (f->pixel_format != compressed_format(enc->henc) &&
 				 f->pixel_format != V4L2_PIX_FMT_NV12))
 			return -EINVAL;
 		if (hevc || vp8 || vp9) {
@@ -865,7 +969,7 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 		return 0;
 	}
 	if (f->index >= (enc->backend && !enc->pending_size ? 1 : ARRAY_SIZE(profiles)) ||
-	    (f->pixel_format != compressed_format() &&
+	    (f->pixel_format != compressed_format(enc->henc) &&
 	     f->pixel_format != V4L2_PIX_FMT_NV12))
 		return -EINVAL;
 	f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
@@ -887,7 +991,7 @@ static int fmt(struct file *file, void *priv, struct v4l2_format *f)
 		.width = enc->pool.width,
 		.height = enc->pool.height,
 		.field = V4L2_FIELD_NONE,
-		.pixelformat = raw ? V4L2_PIX_FMT_NV12 : compressed_format(),
+		.pixelformat = raw ? V4L2_PIX_FMT_NV12 : compressed_format(enc->henc),
 		.bytesperline = raw ? enc->pool.width : 0,
 		.sizeimage = image_size(enc, f->type),
 		.colorspace = enc->pool.height == 240 ?
@@ -966,7 +1070,7 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		if (!enc->decode || !desktop_allowed() || !enc->pending_size)
 			return -EAGAIN;
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) ||
-		    pix->pixelformat != compressed_format() ||
+		    pix->pixelformat != compressed_format(enc->henc) ||
 		    !cannon_size_ok(pix->width, pix->height))
 			return -EINVAL;
 		if (vp8 && !vp8_size_ok(pix->width, pix->height))
@@ -984,7 +1088,7 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		int ret;
 
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) ||
-		    pix->pixelformat != compressed_format())
+		    pix->pixelformat != compressed_format(enc->henc))
 			return -EINVAL;
 		ret = enc->backend->select_size(pix->width, pix->height);
 		if (ret)
@@ -1382,5 +1486,5 @@ static void __exit codec_exit(void)
 }
 module_init(codec_init);
 module_exit(codec_exit);
-MODULE_DESCRIPTION("Cannon V4L2 H.264 encoder and H.264/HEVC/VP8/VP9 decoder");
+MODULE_DESCRIPTION("Cannon V4L2 H.264/HEVC encoder and H.264/HEVC/VP8/VP9 decoder");
 MODULE_LICENSE("GPL");

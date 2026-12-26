@@ -25,6 +25,12 @@ static unsigned int dec_ipi(void)
 {
 	return hevc_probe ? 3 : 2;
 }
+static bool hevc_encode;
+module_param(hevc_encode, bool, 0400);
+static unsigned int enc_ipi(void)
+{
+	return hevc_encode ? 16 : 15;
+}
 #include "vcu_trace.h"
 static_assert(sizeof(struct packet) == 88);
 #define SEND _IOW('v', 0, struct packet)
@@ -44,6 +50,8 @@ static atomic_t sent[2] = { ATOMIC_INIT(0), ATOMIC_INIT(0) };
 static u32 instance[2];
 static int ready, answered, closed;
 #include "vdec_submit.h"
+const struct cannon_codec_ops cannon_henc_v1 = { .claim = claim_hevc };
+EXPORT_SYMBOL_GPL(cannon_henc_v1);
 module_param(closed, int, 0444);
 static bool sizes;
 module_param(sizes, bool, 0400);
@@ -413,7 +421,9 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 					       30,
 					       30,
 					       30,
-					       0,
+					       hevc_encode ? 2 : 0,
+					       hevc_encode ? (height == 2160 ? 16 :
+							      height == 1080 ? 10 : 8) :
 					       height == 2160 ? 15 :
 					       height == 1080 ? 11 :
 								9,
@@ -430,7 +440,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 				return -EINVAL;
 			memcpy(shared + off, config, sizeof(config));
 			p = (struct packet){
-				.id = 15,
+				.id = enc_ipi(),
 				.len = 48,
 				.payload = { 0xc001, instance[1], 0, 0 },
 			};
@@ -454,7 +464,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		    atomic_xchg(&sent[enc], 3) == 3)
 			return -EAGAIN;
 		p = (struct packet){
-			.id = enc ? 15 : dec_ipi(),
+			.id = enc ? enc_ipi() : dec_ipi(),
 			.len = 8,
 			.payload = { enc ? 0xc003 : 0xa003,
 				     READ_ONCE(instance[enc]) },
@@ -470,7 +480,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	};
 	if (init_h264)
 		p = (struct packet){
-			.id = enc ? 15 : dec_ipi(),
+			.id = enc ? enc_ipi() : dec_ipi(),
 			.len = 16,
 			.payload = { enc ? 0xc000 : 0xa000, 0, 0x100, 0 },
 		};
@@ -522,6 +532,10 @@ static int __init start(void)
 {
 	int ret;
 
+	if (hevc_encode && (!configure || !trace_frame || !init_h264 || encode ||
+			    decode || live || header || frames || vp8_stream || vp9_stream ||
+			    hevc_stream || hevc_fetch))
+		return -EINVAL;
 	if (vp8_stream)
 		return vp8_init();
 	if (vp9_stream)

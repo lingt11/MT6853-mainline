@@ -63,6 +63,11 @@ for ts, msg in stamps:
 PYTHON
 }
 h=${HEIGHT:-240}
+encoder=h264
+if [[ ${HEVC_ENC:-0} = 1 ]]; then
+ test "${V4L2_ENC:-0}:${FFMPEG_ENC:-0}" = 1:1
+ encoder=hevc
+fi
 if [[ -n ${NATIVE_ID:-} ]]; then
  w=${WIDTH:?}
  [[ $w =~ ^[1-9][0-9]{2,3}$ && $h =~ ^[1-9][0-9]{2,3}$ ]]
@@ -93,6 +98,9 @@ if [[ $h != 240 ]]; then
 fi
 if [[ ${V4L2_ENC:-0} = 1 ]]; then
  gop=${GOP:-1}
+ if [[ $encoder = hevc ]]; then
+  [[ ${QMIN:-2}:${QMAX:-51} = 2:51 ]] || { echo "HEVC uses automatic QP" >&2; exit 2; }
+ fi
  rate=${BITRATE:-$rate}
  qmin=${QMIN:-2}
  qmax=${QMAX:-51}
@@ -142,6 +150,7 @@ if [[ ${V4L2_ENC:-0} = 1 ]]; then
  test "${INIT_H264:-0}${CONFIGURE:-0}${TRACE_FRAME:-0}${ENCODE:-0}${HEADER:-0}${DECODE:-0}" = 111000
 fi
 native_args=()
+if [[ $encoder = hevc ]]; then native_args+=(hevc_encode=1); fi
 module_frames=${FRAMES:-0}
 if [[ ${V4L2_DEC:-0} = 1 ]]; then
  if [[ ${SAVE_NV12:-0} = 1 ]]; then
@@ -452,10 +461,12 @@ if [[ ${TRACE_FRAME:-0} = 1 ]]; then
   if command -v udevadm >/dev/null; then udevadm settle --timeout=5; fi
   if [[ ${FFMPEG_ENC:-0} = 1 ]]; then
    v4l2-ctl -d "$dev" --list-ctrls-menus --get-output-parm > controls.log
+   qp_args=(-qmin "$qmin" -qmax "$qmax")
+   if [[ $encoder = hevc ]]; then qp_args=(); fi
    timeout -k 2 20 bash ffmpeg-m2m.sh "$dev" -y \
     -f rawvideo -video_size "${w}x${h}" -framerate 30 -pixel_format "$pixel" -i "$source_file" "${convert[@]}" \
-    -pix_fmt nv12 -c:v h264_v4l2m2m -bf 0 "${key_args[@]}" -g "$gop" -b:v "$rate" -qmin "$qmin" -qmax "$qmax" -num_output_buffers 4 \
-    -num_capture_buffers 4 -f h264 v4l2.h264 2> ffmpeg.log
+    -pix_fmt nv12 -c:v "${encoder}_v4l2m2m" -bf 0 "${key_args[@]}" -g "$gop" -b:v "$rate" "${qp_args[@]}" -num_output_buffers 4 \
+    -num_capture_buffers 4 -f "$encoder" "v4l2.$encoder" 2> ffmpeg.log
    grep -q "driver 'cannon-venc'" ffmpeg.log
   else
   time timeout -k 2 20 v4l2-ctl -d "$dev" \
@@ -465,6 +476,22 @@ if [[ ${TRACE_FRAME:-0} = 1 ]]; then
    --stream-to=v4l2.h264 --stream-count="$n"
   fi
   check_log
+  if [[ $encoder = hevc ]]; then
+   python3 -I - "$n" "$gop" "$key" <<'PYHEVC'
+import re, sys
+from pathlib import Path
+n, gop, key = map(int, sys.argv[1:])
+units = re.split(b'\x00\x00\x00?\x01', Path('v4l2.hevc').read_bytes())
+types = [b[0] >> 1 for b in units[1:] if len(b) >= 3]
+expected = []
+for i in range(n):
+    expected.extend([1] if (i if i < key else i - key) % gop else [32, 33, 34, 19])
+if units[0] or len(types) != len(units) - 1 or [19 if t == 20 else t for t in types] != expected:
+    sys.exit(f"Unexpected HEVC NAL sequence {types[:20]}")
+print(f"V4L2 HEVC: {n} frames, GOP {gop}")
+PYHEVC
+   exit 0
+  fi
   test -s v4l2.h264
   python3 -I - "$n" "$gop" "$key" <<'PYTHON'
 import sys

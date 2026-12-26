@@ -18,7 +18,7 @@ for name in mpv ffmpeg ffprobe; do
 done
 install -m755 arch-media "$D/ffmpeg"
 install -m644 check-idle.py native-broker.py frontend.sh media-client.py codec-job.sh test-caps.sh "$V/"
-install -m644 cannon-native.service cannon-v4l2.service cannon-vdec.service cannon-media@.service cannon-venc@.service /etc/systemd/system/
+install -m644 cannon-native.service cannon-v4l2.service cannon-vdec.service cannon-media@.service cannon-venc@.service cannon-henc@.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now cannon-v4l2.service
 bash "$V/codec-job.sh" idle

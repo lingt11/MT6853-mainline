@@ -80,8 +80,8 @@ case ${1:-} in
   done
   echo "VDEC_DONE sessions=$completed"
   exit;;
- encode|pipe|decode) ;;
- *) echo 'Usage: codec-job.sh start|idle|stop|serve-once|serve [COUNT]|encode HEIGHT|pipe HEIGHT FRAMES|decode [HEIGHT FRAMES]' >&2; exit 2;;
+ encode|hevc|pipe|decode) ;;
+ *) echo 'Usage: codec-job.sh start|idle|stop|serve-once|serve [COUNT]|encode HEIGHT|hevc HEIGHT|pipe HEIGHT FRAMES|decode [HEIGHT FRAMES]' >&2; exit 2;;
 esac
 if [[ $1 = decode ]]; then
  test -s input.mp4
@@ -113,7 +113,14 @@ codec() {
  shift
  timeout -k 2 "${unpack_limit:-20}" bash ffmpeg-m2m.sh "$dev" -y "$@"
 }
-if [[ $1 = encode || $1 = pipe ]]; then
+if [[ $1 = encode || $1 = hevc || $1 = pipe ]]; then
+ stream=v4l2.h264
+ target=encoded.mp4
+ if [[ $1 = hevc ]]; then
+  common+=(HEVC_ENC=1)
+  stream=v4l2.hevc
+  target=encoded-hevc.mp4
+ fi
  if [[ ${CAMERA_NV12:-0} = 1 ]]; then
   [[ $height = 720 && ${YUYV:-0} = 0 ]] || exit 2
  fi
@@ -125,7 +132,7 @@ if [[ $1 = encode || $1 = pipe ]]; then
  else
   test "$#" = 2
  fi
- if [[ $1 = encode ]]; then
+ if [[ $1 != pipe ]]; then
   if [[ ${YUYV:-0} = 1 ]]; then test -s input.yuyv; else test -s input.nv12; fi
  fi
  prepare_job
@@ -133,10 +140,10 @@ if [[ $1 = encode || $1 = pipe ]]; then
     BITRATE="${BITRATE:-}" QMIN="${QMIN:-2}" QMAX="${QMAX:-51}" KEYFRAME_AT="${KEYFRAME_AT:-}" \
     "${runner[@]}" >encoder.log
  idle
- codec Encoder -r 30 -i v4l2.h264 -map 0:v:0 -c copy \
+ codec Encoder -r 30 -i "$stream" -map 0:v:0 -c copy \
     -bsf:v 'setts=pts=N:dts=N:duration=1:time_base=1/30' \
     -video_track_timescale 90000 -movflags +faststart -f mp4 encoded.part >pack.log 2>&1
- mv -fT encoded.part encoded.mp4
+ mv -fT encoded.part "$target"
  tail -1 encoder.log
 else
  test "$#" = 3

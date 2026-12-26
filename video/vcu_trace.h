@@ -40,8 +40,13 @@ static int trace_commands(void __user *ptr)
 		WRITE_ONCE(captured, list->count);
 		if (!encode && frame_bs && !header) {
 			guard(mutex)(&pool_mutex);
-			if (!setup_valid)
-				setup_valid = !check_frame(list);
+			if (!setup_valid) {
+				int rc = hevc_encode ? check_hevc_job(list) : check_frame(list);
+
+				setup_valid = !rc;
+				if (rc)
+					pr_err("cannon-vcu: rejected encoder setup (%d)\n", rc);
+			}
 		} else if (encode) {
 			int rc = encode_one(list);
 			pr_info("cannon-vcu: frame result=%d\n", rc);
@@ -93,7 +98,7 @@ static int bars(struct packet *p, u32 handle)
 	frame_uv = uv;
 	frame_bs = bs;
 	*p = (struct packet){
-		.id = 15,
+		.id = enc_ipi(),
 		.len = 64,
 		.payload = { 0xc002, handle, y->addr, uv->addr, 0,
 			     width * ALIGN(height, 32),

@@ -61,13 +61,14 @@ module_param(frame_bytes, int, 0444);
 static struct slot *frame_y, *frame_uv, *frame_bs;
 static atomic_t attempted = ATOMIC_INIT(0);
 #include "venc_regs.h"
+#include "venc_hevc.h"
 
 static struct cannon_workspace prepared;
 static bool setup_valid;
 static struct device *claimed;
 static unsigned int users;
 
-int cannon_venc_claim(struct device *dev, struct cannon_workspace *pool)
+static int claim_prepared(struct device *dev, struct cannon_workspace *pool)
 {
 	guard(mutex)(&pool_mutex);
 	if (users || (claimed && claimed != dev))
@@ -83,6 +84,74 @@ int cannon_venc_claim(struct device *dev, struct cannon_workspace *pool)
 	return 0;
 }
 
+
+int cannon_venc_claim(struct device *dev, struct cannon_workspace *pool)
+{
+	return hevc_encode ? -ENODATA : claim_prepared(dev, pool);
+}
+
+static int claim_hevc(struct device *dev, struct cannon_workspace *pool)
+{
+	return hevc_encode ? claim_prepared(dev, pool) : -ENODATA;
+}
+
+/* Accept a matching stock IDR configuration, never a userspace register
+ * list for execution. Only retain DMA addresses owned by this pool. */
+static int check_hevc_job(const struct command_list *l)
+{
+	const struct henc_preset *p = henc_preset(height);
+	struct henc_reg regs[HE_REGS];
+	DECLARE_BITMAP(seen, ARRAY_SIZE(slots)) = {};
+	struct slot *input[] = { frame_bs, frame_y, frame_uv };
+	unsigned int slot = 0;
+
+	if (!p || !frame_bs || l->count != HE_REGS + 10 || l->op[64] != 1 ||
+	    l->addr[64] != 0x17020058 || l->data[64] != 4 || l->op[65] != 3)
+		return -EINVAL;
+	prepared.width = width;
+	prepared.height = height;
+	prepared.target_rate = rate;
+	prepared.bs_size = bs_alloc;
+	prepared.header_size = sizeof(p->header);
+	while (prepared.header_size && !p->header[prepared.header_size - 1])
+		prepared.header_size--;
+	henc_template(regs, p, &prepared);
+	for (int i = 0; i < HE_REGS; i++) {
+		u32 n = i + 4, reg = regs[i].reg;
+		u64 v = l->data[n];
+		u32 bytes, j;
+
+		if (l->op[n] != 1 || l->addr[n] != 0x17020000 + reg ||
+		    l->mask[n] != U32_MAX)
+			return -EINVAL;
+		if (slot == HE_COUNT || reg != henc_ports[slot]) {
+			if (v != regs[i].val)
+				return -EINVAL;
+			continue;
+		}
+		switch (slot) {
+		case HE_BS: bytes = bs_alloc; break;
+		case HE_Y: bytes = y_alloc; break;
+		case HE_UV: bytes = uv_alloc; break;
+		case HE_REC: case HE_REF: bytes = p->ref; break;
+		case HE_REC_UV: case HE_REF_UV: bytes = p->chroma; break;
+		case HE_MV: case HE_LAST_MV: bytes = p->mv; break;
+		case HE_CTX: bytes = 0x9000; break;
+		default: bytes = SZ_4K; break;
+		}
+		for (j = 0; j < used && (slots[j].addr >> 4) != v; j++)
+			;
+		if (j == used || slots[j].bytes < bytes || slots[j].retired ||
+		    slots[j].scratch || test_and_set_bit(j, seen) ||
+		    (slot < ARRAY_SIZE(input) && &slots[j] != input[slot]) ||
+		    (slot == HE_CTX && !memchr_inv(slots[j].cpu, 0, bytes)))
+			return -ERANGE;
+		prepared.regs[slot] = (struct reg_template){ reg, 0, bytes };
+		prepared.dma[slot] = slots[j].addr;
+		prepared.cpu[slot++] = slots[j].cpu;
+	}
+	return slot == HE_COUNT ? 0 : -EINVAL;
+}
 
 /* vpud parameter sets for the selected presets. The 2160p SPS needs
  * Level 5.1 for 32400 macroblocks at 30 Hz; vpud clamps it to 4.1.
