@@ -54,6 +54,32 @@ static const u32 ccm_d1[] = {
 	0x00000009, 0x0fdf0020, 0x1ce729ce,
 };
 
+/* GGM_D1 uses three equal 10-bit channels with progressively wider
+ * input intervals. The last four entries share the same endpoint.
+ */
+#define DIP_GGM_ENTRIES 192
+static u32 dip_gamma(unsigned int i)
+{
+	u32 level;
+
+	if (i < 64)
+		level = i * 2;
+	else if (i < 96)
+		level = 128 + (i - 64) * 4;
+	else
+		level = min(256U + (i - 96) * 8, 992U);
+
+	return level | level << 10 | level << 20;
+}
+
+/* MT6853 reads back bit 28 of the generic 0x100307ff preset as zero. */
+static const u32 ggm_ctrl[] = { 0x000307ff, 0 };
+
+/* G2C_D1 signed 11-bit coefficients, scale 512. */
+static const u32 g2c_d1[] = {
+	0x012d0099, 0x003a, 0x075607aa, 0x0100, 0x072a0100, 0x07d6,
+};
+
 struct dip_reg {
 	u32 offset;
 	u32 saved;
@@ -69,8 +95,9 @@ struct cannon_dip {
 	void __iomem *larb;
 	struct clk *clk;
 	struct dip_layout layout;
-	struct dip_tile tile;
-	struct dip_reg regs[ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
+	struct dip_strip strips[2];
+	struct dip_reg regs[DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
+			    ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
 	u32 saved[ARRAY_SIZE(dip_setup)];
 };
@@ -112,7 +139,9 @@ static int dip_submit(struct cannon_dip *dip)
 		goto release;
 	cl->client.rx_callback = dip_done;
 	reinit_completion(&q->done);
-	ret = cmdq_pkt_create(cl, &pkt, PAGE_SIZE);
+	/* Two instructions per physical write, then EOC and jump. */
+	ret = cmdq_pkt_create(cl, &pkt, PAGE_ALIGN((ARRAY_SIZE(dip->regs) + 1) *
+						   2 * CMDQ_INST_SIZE));
 	if (ret)
 		goto put;
 	dma_sync_single_for_cpu(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
@@ -157,7 +186,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	int ret;
 
 	/* Keep the template in CPU memory until a complete P2 job exists. */
-	ret = dip_pack_tile(&dip->tile, &dip->layout, misc & GENMASK(1, 0));
+	ret = dip_pack_tiles(dip->strips, &dip->layout, misc & GENMASK(1, 0));
 	if (ret)
 		return ret;
 
@@ -190,6 +219,17 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->offset = 0x3040 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = ccm_d1[i];
+	}
+	for (int i = 0; i < DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl); i++, reg++) {
+		reg->offset = 0x30c0 + i * 4;
+		reg->saved = readl(dip->base + reg->offset);
+		reg->value = i < DIP_GGM_ENTRIES ? dip_gamma(i) :
+			     ggm_ctrl[i - DIP_GGM_ENTRIES];
+	}
+	for (int i = 0; i < ARRAY_SIZE(g2c_d1); i++, reg++) {
+		reg->offset = 0x6180 + i * 4;
+		reg->saved = readl(dip->base + reg->offset);
+		reg->value = g2c_d1[i];
 	}
 	ret = dip_submit(dip);
 	if (ret)
@@ -351,7 +391,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM and CQ0 ready\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM, GGM and G2C ready\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);
