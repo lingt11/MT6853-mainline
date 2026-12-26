@@ -17,6 +17,8 @@
 
 #define DIP_TDRI_BASE	0x004
 #define DIP_START	0x1000
+#define DIP_DMA_EN1	0x1024
+#define DIP_DMA_EN2	0x1028
 #define DIP_MISC_SEL	0x1058
 #define DIP_CQ0_BASE	0x1208
 #define LARB_PORT(n)	(0x380 + (n) * 4)
@@ -88,7 +90,16 @@ struct dip_reg {
 	u32 value;
 };
 
-static const u8 dip_fields[] = { DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
+/* IMGI, IMG3O and IMG3BO each have a base and a byte offset.
+ * Tile offsets are relative to these plane bases.
+ */
+static const u8 dip_fields[] = { 0, 4, DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
+
+struct dip_buffer {
+	void *cpu;
+	dma_addr_t dma;
+	size_t size;
+};
 
 struct cannon_dip {
 	struct device *dev;
@@ -97,6 +108,8 @@ struct cannon_dip {
 	void __iomem *larb;
 	struct clk *clk;
 	struct dip_layout layout;
+	struct dip_buffer raw;
+	struct dip_buffer nv12;
 	struct dip_tile *tiles;
 	dma_addr_t tdri;
 	struct dip_cq *cq;
@@ -106,6 +119,60 @@ struct cannon_dip {
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
 	u32 saved[ARRAY_SIZE(dip_setup)];
 };
+
+static void dip_free_buffer(struct cannon_dip *dip, struct dip_buffer *buf)
+{
+	if (buf->cpu)
+		dmam_free_coherent(dip->dev, buf->size, buf->cpu, buf->dma);
+	*buf = (struct dip_buffer){};
+}
+
+static int dip_alloc_buffer(struct cannon_dip *dip, struct dip_buffer *buf, size_t size)
+{
+	if (buf->cpu)
+		return -EBUSY;
+	buf->size = size;
+	buf->cpu = dmam_alloc_coherent(dip->dev, size, &buf->dma, GFP_KERNEL);
+	if (!buf->cpu)
+		return -ENOMEM;
+	if (!buf->dma || !IS_ALIGNED(buf->dma, 16) || buf->dma > U32_MAX - (size - 1)) {
+		dip_free_buffer(dip, buf);
+		return -ERANGE;
+	}
+	return 0;
+}
+
+/* Validate both rows and the last accessed byte of each tile. An
+ * in-range IOVA alone would allow UV writes to land in the Y plane.
+ */
+static bool dip_span_ok(u32 offset, u32 size, u32 pitch, u32 capacity)
+{
+	u32 bytes = (size & 0xffff) + 1;
+	u32 rows = (size >> 16) + 1;
+
+	return offset < pitch && bytes <= pitch - offset &&
+	       (u64)(rows - 1) * pitch + offset + bytes <= capacity;
+}
+
+static bool dip_tiles_fit(struct cannon_dip *dip)
+{
+	const struct dip_layout *l = &dip->layout;
+
+	if (l->uv_offset >= dip->nv12.size || !IS_ALIGNED(l->uv_offset, 16))
+		return false;
+	for (int i = 0; i < 2; i++) {
+		const struct dip_tile *t = &dip->tiles[i];
+
+		if (!dip_span_ok(le32_to_cpu(t->raw_offset), le32_to_cpu(t->raw_size),
+				 l->plane[0].pitch, dip->raw.size) ||
+		    !dip_span_ok(le32_to_cpu(t->y.offset), le32_to_cpu(t->y.size),
+				 l->plane[1].pitch, l->uv_offset) ||
+		    !dip_span_ok(le32_to_cpu(t->uv.offset), le32_to_cpu(t->uv.size),
+				 l->plane[2].pitch, dip->nv12.size - l->uv_offset))
+			return false;
+	}
+	return true;
+}
 
 static void dip_done(struct mbox_client *cl, void *data)
 {
@@ -181,8 +248,17 @@ static int dip_submit(struct cannon_dip *dip, unsigned int tile)
 	ret = mbox_send_message(cl->chan, &pkt);
 	if (ret >= 0) {
 		mbox_client_txdone(cl->chan, 0);
-		ret = wait_for_completion_timeout(&q->done, HZ) ?
-		      q->status : -ETIMEDOUT;
+		if (wait_for_completion_timeout(&q->done, HZ)) {
+			ret = q->status;
+		} else {
+			/* Cancel a pending GCE wait before the channel shutdown.
+			 * This cannot abort a running DIP image transfer.
+			 */
+			ret = mbox_flush(cl->chan, 10000);
+			dev_err(dip->dev, "GCE timeout, flush returned %d\n", ret);
+			if (!ret)
+				ret = -ETIMEDOUT;
+		}
 	}
 	if (!ret && (readl(dip->base + DIP_TDRI_BASE) != addr ||
 		     readl(dip->base + DIP_CQ0_BASE) != lower_32_bits(dip->cq_dma)))
@@ -201,9 +277,25 @@ release:
 	return ret;
 }
 
+static int dip_unstage(struct cannon_dip *dip)
+{
+	int ret;
+
+	writel(0, dip->base + DIP_CQ0_BASE);
+	writel(0, dip->base + DIP_TDRI_BASE);
+	/* Always restore plane addresses, even if a descriptor base sticks. */
+	ret = dip_restore_layout(dip);
+	if (readl(dip->base + DIP_CQ0_BASE) || readl(dip->base + DIP_TDRI_BASE))
+		return -EIO;
+	return ret;
+}
+
 static int dip_apply_layout(struct cannon_dip *dip)
 {
 	struct dip_reg *reg = dip->regs;
+	const u32 bases[] = { lower_32_bits(dip->raw.dma),
+			      lower_32_bits(dip->nv12.dma),
+			      lower_32_bits(dip->nv12.dma + dip->layout.uv_offset) };
 	u32 misc = readl(dip->base + DIP_MISC_SEL);
 	int ret;
 
@@ -212,15 +304,19 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	if (ret)
 		return ret;
 
+	if (!dip_tiles_fit(dip))
+		return -ERANGE;
 	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
 		const struct dip_plane *plane = &dip->layout.plane[i];
-		const u16 value[] = { plane->row_bytes - 1, plane->rows - 1,
-				      plane->pitch };
+		const u32 value[] = { bases[i], 0, plane->row_bytes - 1,
+				      plane->rows - 1, plane->pitch };
 
 		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++, reg++) {
 			reg->offset = plane->reg + dip_fields[j];
 			reg->saved = readl(dip->base + reg->offset);
-			reg->value = (reg->saved & ~DIP_FIELD) | value[j];
+			reg->value = value[j];
+			if (dip_fields[j] >= DIP_XSIZE)
+				reg->value |= reg->saved & ~DIP_FIELD;
 		}
 	}
 	for (int i = 0; i < ARRAY_SIZE(dm_d1); i++, reg++) {
@@ -279,10 +375,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	if (!ret)
 		return 0;
 restore:
-	writel(0, dip->base + DIP_CQ0_BASE);
-	writel(0, dip->base + DIP_TDRI_BASE);
-	readl(dip->base + DIP_TDRI_BASE);
-	if (dip_restore_layout(dip))
+	if (dip_unstage(dip))
 		dev_err(dip->dev, "DIP register restore failed\n");
 	return ret;
 }
@@ -324,7 +417,7 @@ static int dip_resume(struct device *dev)
 		return ret;
 	if (!dip_idle(dip) || readl(dip->base + DIP_TDRI_BASE) ||
 	    readl(dip->base + DIP_CQ0_BASE) ||
-	    readl(dip->base + 0x1024) || readl(dip->base + 0x1028)) {
+	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2)) {
 		ret = -EBUSY;
 		goto off;
 	}
@@ -340,9 +433,19 @@ static int dip_resume(struct device *dev)
 			goto off;
 		}
 	}
+	ret = dip_alloc_buffer(dip, &dip->raw, dip->layout.input_size);
+	if (ret)
+		goto restore;
+	ret = dip_alloc_buffer(dip, &dip->nv12, dip->layout.output_size);
+	if (ret)
+		goto free_raw;
 	ret = dip_apply_layout(dip);
 	if (!ret)
 		return 0;
+	dip_free_buffer(dip, &dip->nv12);
+free_raw:
+	dip_free_buffer(dip, &dip->raw);
+restore:
 	dip_restore(dip);
 off:
 	clk_disable_unprepare(dip->clk);
@@ -353,15 +456,14 @@ static int dip_suspend(struct device *dev)
 {
 	struct cannon_dip *dip = dev_get_drvdata(dev);
 
-	if (!dip_idle(dip))
+	if (!dip_idle(dip) || readl(dip->base + DIP_DMA_EN1) ||
+	    readl(dip->base + DIP_DMA_EN2))
 		return -EBUSY;
-	writel(0, dip->base + DIP_CQ0_BASE);
-	writel(0, dip->base + DIP_TDRI_BASE);
-	if (readl(dip->base + DIP_CQ0_BASE) || readl(dip->base + DIP_TDRI_BASE))
-		return -EIO;
-	if (dip_restore_layout(dip))
+	if (dip_unstage(dip))
 		return -EIO;
 	dip_restore(dip);
+	dip_free_buffer(dip, &dip->nv12);
+	dip_free_buffer(dip, &dip->raw);
 	clk_disable_unprepare(dip->clk);
 	return 0;
 }
@@ -449,7 +551,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM, GGM, G2C, TDRI and CQ0 staged\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE planes, P2, TDRI and CQ0 staged\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);
