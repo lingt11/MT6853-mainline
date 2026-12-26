@@ -204,7 +204,7 @@ static int dip_check_output(struct cannon_dip *dip)
 	if (ret)
 		return ret;
 	if (crzo_only) {
-		u8 low = 255, high = 0;
+		u8 low = 255, high = 0, cmin = 255, cmax = 0;
 		bool valid = true;
 
 		if (memchr_inv(out + CRZO_BYTES, 0x5a, dip->layout.output_size - CRZO_BYTES)) {
@@ -213,13 +213,22 @@ static int dip_check_output(struct cannon_dip *dip)
 		}
 		for (int y = 0; y < CRZO_HEIGHT; y++) {
 			u8 *row = out + y * CRZO_PITCH;
+			u32 left = 0, right = 0;
 
-			low = min(low, row[320]);
-			high = max(high, row[960]);
-			if (row[960] < row[320] + 48)
+			for (int x = 0; x < CRZO_PITCH; x += 2) {
+				low = min(low, row[x]);
+				high = max(high, row[x]);
+				cmin = min(cmin, row[x + 1]);
+				cmax = max(cmax, row[x + 1]);
+				if (x < CRZO_PITCH / 2)
+					left += row[x];
+				else
+					right += row[x];
+			}
+			if (right < left + 48 * (CRZO_WIDTH / 2))
 				valid = false;
 		}
-		dev_info(dip->dev, "CRZO dark min=%u bright max=%u\n", low, high);
+		dev_info(dip->dev, "CRZO Y=%u..%u UV=%u..%u\n", low, high, cmin, cmax);
 		return valid ? 0 : -ENODATA;
 	}
 	for (int x = 0; x < 1280; x += 640) {
