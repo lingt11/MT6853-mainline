@@ -14,6 +14,7 @@
 #include "dip-tile.h"
 #include "dip-gce.h"
 
+#define DIP_TDRI_BASE	0x004
 #define DIP_START	0x1000
 #define DIP_MISC_SEL	0x1058
 #define DIP_CQ0_BASE	0x1208
@@ -95,7 +96,8 @@ struct cannon_dip {
 	void __iomem *larb;
 	struct clk *clk;
 	struct dip_layout layout;
-	struct dip_strip strips[2];
+	struct dip_tile *tiles;
+	dma_addr_t tdri;
 	struct dip_reg regs[DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
 			    ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
@@ -185,8 +187,8 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	u32 misc = readl(dip->base + DIP_MISC_SEL);
 	int ret;
 
-	/* Keep the template in CPU memory until a complete P2 job exists. */
-	ret = dip_pack_tiles(dip->strips, &dip->layout, misc & GENMASK(1, 0));
+	/* Both tiles must be complete before the base register is programmed. */
+	ret = dip_pack_tiles(dip->tiles, &dip->layout, misc & GENMASK(1, 0));
 	if (ret)
 		return ret;
 
@@ -245,8 +247,18 @@ static int dip_apply_layout(struct cannon_dip *dip)
 			ret = -EIO;
 		}
 	}
-	if (!ret)
-		return 0;
+	if (!ret) {
+		/* TDRI uses byte addresses. START and DMA enables stay clear.
+		 * Leave the first tile selected until runtime suspend.
+		 */
+		dma_wmb();
+		writel(lower_32_bits(dip->tdri), dip->base + DIP_TDRI_BASE);
+		if (readl(dip->base + DIP_TDRI_BASE) == lower_32_bits(dip->tdri))
+			return 0;
+		writel(0, dip->base + DIP_TDRI_BASE);
+		readl(dip->base + DIP_TDRI_BASE);
+		ret = -EIO;
+	}
 restore:
 	if (dip_restore_layout(dip))
 		dev_err(dip->dev, "DIP register restore failed\n");
@@ -288,7 +300,8 @@ static int dip_resume(struct device *dev)
 	ret = clk_prepare_enable(dip->clk);
 	if (ret)
 		return ret;
-	if (!dip_idle(dip) || readl(dip->base + DIP_CQ0_BASE) ||
+	if (!dip_idle(dip) || readl(dip->base + DIP_TDRI_BASE) ||
+	    readl(dip->base + DIP_CQ0_BASE) ||
 	    readl(dip->base + 0x1024) || readl(dip->base + 0x1028)) {
 		ret = -EBUSY;
 		goto off;
@@ -320,6 +333,9 @@ static int dip_suspend(struct device *dev)
 
 	if (!dip_idle(dip))
 		return -EBUSY;
+	writel(0, dip->base + DIP_TDRI_BASE);
+	if (readl(dip->base + DIP_TDRI_BASE))
+		return -EIO;
 	if (dip_restore_layout(dip))
 		return -EIO;
 	dip_restore(dip);
@@ -382,6 +398,14 @@ put:
 	ret = dip_layout_init(&dip->layout, 1280, 720);
 	if (ret)
 		return ret;
+	static_assert(sizeof(struct dip_tile) == 17 * sizeof(__le32));
+	dip->tiles = dmam_alloc_coherent(dev, 2 * sizeof(*dip->tiles),
+					 &dip->tdri, GFP_KERNEL);
+	if (!dip->tiles)
+		return -ENOMEM;
+	if (!dip->tdri || !IS_ALIGNED(dip->tdri, 16) ||
+	    dip->tdri > U32_MAX - (2 * sizeof(*dip->tiles) - 1))
+		return -ERANGE;
 	dip->dev = dev;
 	init_completion(&dip->queue.done);
 	platform_set_drvdata(pdev, dip);
@@ -391,7 +415,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM, GGM and G2C ready\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM, GGM, G2C and TDRI ready\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);

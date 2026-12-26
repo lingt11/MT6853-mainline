@@ -15,17 +15,12 @@ struct dip_tile {
 		__le32 size;
 		__le32 origin;
 	} uv, y;
+	__le32 raw_offset;
+	__le32 raw_size;
 	__le32 unpack;
 };
 
-struct dip_strip {
-	struct dip_tile tdr;
-	u16 raw_offset;
-	u16 raw_bytes;
-};
-
-/* Keep software-only input windows outside the hardware TDR stream. */
-static inline int dip_pack_tiles(struct dip_strip strips[2], const struct dip_layout *l,
+static inline int dip_pack_tiles(struct dip_tile tiles[2], const struct dip_layout *l,
 				u32 pixel_id)
 {
 	const struct dip_plane *raw = &l->plane[0];
@@ -44,16 +39,21 @@ static inline int dip_pack_tiles(struct dip_strip strips[2], const struct dip_la
 		return -EINVAL;
 
 	/* Default DM width limit 744, four neighbouring samples per side.
-	 * Round the halo to 16 pixels for word-aligned RAW10 input windows.
+	 * IMGI reads whole words, UNP selects the exact RAW10 bit range.
 	 */
 	for (int i = 0; i < 2; i++) {
 		u32 x = width * i;
 		u32 edges = BIT(2) | BIT(3) | BIT(i);
 		u32 last_irq = i ? BIT(5) : 0;
+		u32 first_bit = (i ? x - 4 : 0) * 10;
+		u32 end_bit = first_bit + (width + 4) * 10;
+		u32 raw_offset = (first_bit / 32) * 4;
+		u32 raw_bytes = ((end_bit + 31) / 32) * 4 - raw_offset;
 
-		strips[i].raw_offset = (i ? x - 16 : 0) * 5 / 4;
-		strips[i].raw_bytes = (width + 16) * 5 / 4;
-		strips[i].tdr = (struct dip_tile) {
+		if (raw_offset + raw_bytes > raw->row_bytes ||
+		    ((raw_offset | raw_bytes) & 3))
+			return -EINVAL;
+		tiles[i] = (struct dip_tile) {
 			.ctrl = {
 				/* C42, load size minus one, Bayer phase, last IRQ, edges */
 				cpu_to_le32(BIT(31) | ((words - 1) << 12) |
@@ -72,8 +72,10 @@ static inline int dip_pack_tiles(struct dip_strip strips[2], const struct dip_la
 			.y.offset = cpu_to_le32(x),
 			.uv.size = cpu_to_le32(((uv->rows - 1) << 16) | (width - 1)),
 			.y.size = cpu_to_le32(((y->rows - 1) << 16) | (width - 1)),
-			/* RAW10 rows are an integral number of 32-bit words. */
-			.unpack = 0,
+			.raw_offset = cpu_to_le32(raw_offset),
+			.raw_size = cpu_to_le32(((raw->rows - 1) << 16) | (raw_bytes - 1)),
+			/* Exclusive end bit modulo 32, then first bit. */
+			.unpack = cpu_to_le32(((end_bit & 31) << 16) | (first_bit & 31)),
 		};
 	}
 	return 0;
