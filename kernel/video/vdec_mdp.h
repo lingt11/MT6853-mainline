@@ -28,6 +28,8 @@ static unsigned long mdp_hz;
 static struct platform_device *mdp_common;
 static bool mdp = true;
 static unsigned int mdp_frames, mdp_fallbacks;
+static unsigned long vdec_direct_frames;
+module_param_named(vdec_direct_frames, vdec_direct_frames, ulong, 0444);
 static u64 mdp_us, mdp_map_us;
 module_param(mdp, bool, 0400);
 MODULE_PARM_DESC(mdp, "Use MT6853 MDP to unpack H.264/HEVC MM21 when available");
@@ -510,6 +512,7 @@ static bool mdp_unpack(dma_addr_t base, size_t capacity, u32 stride, u32 plane, 
 		return false;
 	}
 	mdp_frames++;
+	vdec_direct_frames++;
 	return true;
 }
 

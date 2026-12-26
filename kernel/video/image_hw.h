@@ -277,6 +277,8 @@ module_param_named(image_direct_frames, image_direct_frames, ulong, 0444);
 struct device *cannon_venc_acquire(void)
 {
 	mutex_lock(&session_lock);
+	if (!quarantined && venc_dma.dev)
+		return venc_dma.dev;
 	if (quarantined || !owner || !configure || !pool_dev) {
 		mutex_unlock(&session_lock);
 		return ERR_PTR(-EIO);

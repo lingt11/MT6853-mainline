@@ -75,5 +75,6 @@ int cannon_vcu_register(void);
 void cannon_vcu_unregister(void);
 const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 						 unsigned int w, unsigned int h);
-void cannon_session_end(const struct cannon_codec_ops *ops);
+void cannon_venc_ready(void);
+void cannon_session_end(const struct cannon_codec_ops *ops, bool encode);
 #endif

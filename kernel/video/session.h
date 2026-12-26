@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* VDEC, VENC and MDP share a single hardware context. A file may
+/* VDEC and VENC share firmware setup but own separate DMA banks. A file may
  * acquire it in S_FMT or REQBUFS and release it from another task.
  * Never hold a task-owned mutex across those calls.
  */
@@ -238,6 +238,44 @@ unsafe:
 	pr_err("cannon-video: device still owned, retaining mappings until reboot\\n");
 }
 
+/* After the setup daemon exits, VENC only needs the register template
+ * copied by the frontend and its DMA slots. Transfer the allocation records
+ * and device reference intact before reusing firmware state for decoding.
+ * The shared AVC ops pointer alone cannot identify which fd is closing.
+ */
+static struct {
+	struct device *dev;
+	struct slot bank[ARRAY_SIZE(slots)];
+	unsigned int count;
+	bool ready;
+} venc_dma;
+
+void cannon_venc_ready(void)
+{
+	guard(mutex)(&session_lock);
+	venc_dma.ready = true;
+}
+
+static int separate_venc(void)
+{
+	lockdep_assert_held(&session_lock);
+	if (!venc_dma.ready || venc_dma.dev || !pool_dev || !used)
+		return -EBUSY;
+	{
+		guard(mutex)(&pool_mutex);
+		if (!claimed || users || fw_running || fw_pending)
+			return -EBUSY;
+		venc_dma.dev = pool_dev;
+		venc_dma.count = used;
+		memcpy(venc_dma.bank, slots, sizeof(slots));
+		memset(slots, 0, sizeof(slots));
+		pool_dev = NULL;
+		used = total = 0;
+	}
+	release_session();
+	return quarantined ? -EIO : 0;
+}
+
 const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 						 unsigned int w, unsigned int h)
 {
@@ -245,7 +283,12 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 
 	if (!mutex_trylock(&session_lock))
 		return ERR_PTR(-EBUSY);
-	if (owner || quarantined) {
+	if (!encode && owner && configure && !quarantined) {
+		ret = separate_venc();
+		if (ret)
+			goto out;
+	}
+	if (owner || quarantined || (encode && venc_dma.dev)) {
 		ret = quarantined ? -EIO : -EBUSY;
 		goto out;
 	}
@@ -292,12 +335,25 @@ out:
 	return ret ? ERR_PTR(ret) : owner;
 }
 
-void cannon_session_end(const struct cannon_codec_ops *ops)
+void cannon_session_end(const struct cannon_codec_ops *ops, bool encode)
 {
 	guard(mutex)(&session_lock);
 	if (quarantined)
 		return;
-	if (WARN_ON(!owner || ops != owner))
+	if (encode) {
+		venc_dma.ready = false;
+		if (venc_dma.dev) {
+			while (venc_dma.count) {
+				struct slot *s = &venc_dma.bank[--venc_dma.count];
+
+				dma_free_coherent(venc_dma.dev, s->bytes, s->cpu, s->addr);
+			}
+			put_device(venc_dma.dev);
+			memset(&venc_dma, 0, sizeof(venc_dma));
+			return;
+		}
+	}
+	if (WARN_ON(!owner || ops != owner || configure != encode))
 		return;
 	if (!configure && ops->finish)
 		ops->finish();

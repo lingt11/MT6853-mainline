@@ -135,17 +135,27 @@ static bool ip_start(const u8 *p, const u8 *end, u8 header)
 	return end - p >= 5 && get_unaligned_be32(p) == 1 && p[4] == header;
 }
 
+/* x264 commonly uses three-byte prefixes for SEI and IDR even
+ * when the preceding SPS and PPS use four-byte prefixes. */
+static unsigned int ip_prefix(const u8 *p, const u8 *end, u8 header)
+{
+	if (ip_start(p, end, header))
+		return 4;
+	return end - p >= 4 && !p[0] && !p[1] && p[2] == 1 &&
+	       p[3] == header ? 3 : 0;
+}
+
 /* Accept a single, unescaped user_data_unregistered message before
  * the SPS or between PPS and IDR. Do not discard timing, captions or other SEI messages.
  */
 static int skip_encoder_sei(u8 *dst, unsigned int len, u8 following)
 {
 	u8 *end = dst + len, *p, *next;
-	unsigned int bytes = 0;
+	unsigned int bytes = 0, prefix = ip_prefix(dst, end, 6);
 
-	if (!ip_start(dst, end, 6))
+	if (!prefix)
 		return len;
-	p = dst + 5;
+	p = dst + prefix + 1;
 	if (p >= end || *p++ != 5)
 		return -EINVAL;
 	while (p < end && *p == 255) {
@@ -159,12 +169,17 @@ static int skip_encoder_sei(u8 *dst, unsigned int len, u8 following)
 	if (bytes < 16 || bytes > 4096 || end - p <= bytes || p[bytes] != 0x80)
 		return -EINVAL;
 	next = ip_next(p, end);
-	if (next != p + bytes + 1 || !ip_start(next, end, following))
+	if (next != p + bytes + 1 || !ip_prefix(next, end, following))
 		return -EINVAL;
 	for (; p + 2 < next; p++)
 		if (!p[0] && !p[1] && p[2] <= 3)
 			return -EINVAL;
 	len = end - next;
+	if (ip_prefix(next, end, following) == 3) {
+		memmove(dst + 1, next, len);
+		dst[0] = 0;
+		return len + 1;
+	}
 	memmove(dst, next, len);
 	return len;
 }
@@ -272,7 +287,7 @@ static int stage_ip(u8 *dst, const u8 *src, unsigned int len,
 			return -EINVAL;
 	}
 	params = slice - dst;
-	if (params && !had_sei && ip_start(slice, end, 6)) {
+	if (params && !had_sei && ip_prefix(slice, end, 6)) {
 		payload = skip_encoder_sei(slice, end - slice, 0x65);
 		if (payload < 0)
 			return payload;

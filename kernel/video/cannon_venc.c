@@ -630,6 +630,11 @@ static int setup(struct vb2_queue *q, unsigned int *count, unsigned int *planes,
 		return -EINVAL;
 	*planes = 1;
 	sizes[0] = image_size(s->enc, q->type);
+	/* Export a tight NV12 image with room for the chroma fetch of the
+	 * last VENC CTU. The extra bytes never enter the visible payload. */
+	if (enc->decode && !V4L2_TYPE_IS_OUTPUT(q->type))
+		sizes[0] += enc->pool.width * (ALIGN(enc->pool.height, 32) -
+					       enc->pool.height) / 2;
 	return 0;
 }
 
@@ -768,7 +773,7 @@ static void detach_backend(struct cannon_enc *enc)
 	if (enc->retain)
 		return;
 	if (enc->backend)
-		cannon_session_end(enc->backend);
+		cannon_session_end(enc->backend, !enc->decode);
 	enc->backend = NULL;
 	enc->pool = (struct cannon_workspace){};
 	enc->henc = NULL;
@@ -1147,6 +1152,7 @@ static int request_codec(struct cannon_enc *enc, unsigned int width, unsigned in
 		return ret;
 	}
 	clear_workspace(enc);
+	cannon_venc_ready();
 	return 0;
 }
 
