@@ -141,7 +141,13 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 				return -EINVAL;
 			s->pending = prev->pending - 1;
 			s->anchor = prev->anchor;
-			s->slot = 4;
+			/* The first of two disposable B pictures can borrow the
+			 * next P slot. The current anchor A and up to two past
+			 * anchors A-1, A-2 are live. A-3 is outside both lists
+			 * and the next P also references at most those three.
+			 * Keep the last B in slot 4 so its conversion overlaps P.
+			 */
+			s->slot = s->pending ? (s->anchor + 1) % 4 : 4;
 		} else {
 			if (prev->pending || s->poc != (prev->anchor + 1) * step)
 				return -EINVAL;

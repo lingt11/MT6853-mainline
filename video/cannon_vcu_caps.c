@@ -36,6 +36,7 @@ static int parsed;
 module_param(parsed, int, 0444);
 #include "vdec_rate.h"
 #include "vdec_live.h"
+#include "vdec_mdp.h"
 #include "hevc_shadow.h"
 static unsigned long daemon_base;
 static DECLARE_WAIT_QUEUE_HEAD(queue);
@@ -594,6 +595,8 @@ static int __init start(void)
 	init_copies();
 	if (!ret)
 		ret = misc_register(&vcu);
+	if (!ret && m2m_decode && !lazy_decode && mdp)
+		mdp_open();
 	if (ret) {
 		vfree(input_frames);
 		vfree(encoded_frames);
@@ -616,6 +619,7 @@ static void __exit stop(void)
 	misc_deregister(&vcu);
 	put_pid(decoder_client);
 	drain_copies();
+	mdp_report();
 	vfree(input_frames);
 	vfree(encoded_frames);
 	vfree(shadow);

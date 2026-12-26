@@ -30,7 +30,7 @@ module_param(mdp_frames, uint, 0444);
 module_param(mdp_fallbacks, uint, 0444);
 module_param(mdp_us, ullong, 0444);
 module_param(mdp_map_us, ullong, 0444);
-MODULE_PARM_DESC(mdp, "Use MT6853 MDP to unpack HEVC MM21 when available");
+MODULE_PARM_DESC(mdp, "Use MT6853 MDP to unpack H.264/HEVC MM21 when available");
 #define MDP_TAIL SZ_64K
 #define MDP_GUARD (PAGE_SIZE + MDP_TAIL)
 static u8 *mdp_guard;
@@ -206,9 +206,16 @@ static int mdp_reset(void)
 /* RDMA0 reads 16x32 luma and 16x16 interleaved chroma blocks.
  * HDR, AAL, RSZ, TDSHP and COLOR are in relay mode, no scaling or CSC.
  * WROT0 writes NV12 into the guarded, driver-owned CAPTURE buffer.
- */
-static void mdp_frame(u32 src, u32 dst, u32 w, u32 plane, u32 out)
+ * The AVC firmware can narrow the negotiated pitch. Never derive
+ * the chroma offset from the visible dimensions of a capture buffer. */
+struct mdp_source {
+	u32 addr, stride, plane;
+};
+
+static void mdp_frame(const struct mdp_source *in, u32 dst, u32 w, u32 out)
 {
+	u32 src = in->addr, plane = in->plane;
+
 	mmask(0x7000, 0x30000001, 0x10000001);
 	mw(0x7004, 1);
 	mw(0x5000, 1);
@@ -235,8 +242,8 @@ static void mdp_frame(u32 src, u32 dst, u32 w, u32 plane, u32 out)
 	mw(0x3100, src + plane);
 	mw(0x3108, src + plane + plane / 2);
 	mw(0x3110, 0);
-	mw(0x3060, w * 32);
-	mw(0x3090, w * 16);
+	mw(0x3060, in->stride * 32);
+	mw(0x3090, in->stride * 16);
 	mmask(0x3200, 0xf810000, 0);
 	mmask(0x3240, 0x7ff007f, 0x3000020);
 	mmask(0x3258, 0x77f003f, 0x1000010);
@@ -324,14 +331,11 @@ off:
 	return ret;
 }
 
-static int mdp_run(u32 src, u32 dst, u32 w, u32 h)
+static int mdp_run(const struct mdp_source *src, u32 dst, u32 w, u32 h)
 {
-	u32 plane = w * ALIGN(h, 64);
 	int ret;
 
-	if (!mdp_guard || mdp_wedged || w < 320 || w > 3840 || w % 64 ||
-	    h < 240 || h > 2160 || h % 8 || plane * 3 / 2 > HEVC_MAX_BANK ||
-	    !src || src > U32_MAX - plane * 3 / 2 || !IS_ALIGNED(src, 512) ||
+	if (!mdp_guard || mdp_wedged ||
 	    (mr(MDP_RPORT) & 0xff01) != 1 || (mr(MDP_WPORT) & 0xff01) != 1 ||
 	    mr(MDP_LARB) || clk_get_rate(mdp_clk) != mdp_hz ||
 	    read_core_uv() < mdp_min_uv)
@@ -339,7 +343,7 @@ static int mdp_run(u32 src, u32 dst, u32 w, u32 h)
 	ret = mdp_reset();
 	if (ret)
 		return ret;
-	mdp_frame(src, dst, w, plane, w * h);
+	mdp_frame(src, dst, w, w * h);
 	dma_wmb();
 	for (u32 x = 0; x < w; x += 512) {
 		ret = mdp_tile(x, min(512U, w - x), h);
@@ -359,13 +363,12 @@ static int mdp_run(u32 src, u32 dst, u32 w, u32 h)
 	return ret;
 }
 
-
 /* VB2_MMAP only. Map the vmalloc pages owned by the active CAPTURE
  * buffer as a single IOVA interval. No imported buffers or user pointers.
  * Account for the last partial page and allow a full chroma tile of
  * padding in the trailing canary. This is a check, not DMA isolation.
  */
-static int mdp_blit(u32 src, u8 *dst, u32 bytes)
+static int mdp_blit(const struct mdp_source *src, u8 *dst, u32 bytes)
 {
 	struct sg_table table;
 	struct scatterlist *sg;
@@ -436,21 +439,25 @@ free_table:
 	return ret;
 }
 
-static bool mdp_unpack(unsigned int slot, u8 *dst)
+/* Slot, pitch, plane offset and allocation length are all kernel-owned.
+ * Do the address arithmetic in dma_addr_t before narrowing to 32 bits. */
+static bool mdp_unpack(dma_addr_t base, size_t capacity, u32 stride, u32 plane, u8 *dst)
 {
-	u32 offset;
+	struct mdp_source src;
 	u64 start, before;
 	int ret;
 
-	if (!mdp_guard || mdp_wedged || slot >= 5 || !width || !height ||
-	    width > 3840 || height > 2160)
+	if (!mdp_guard || mdp_wedged || !cannon_size_ok(width, height) ||
+	    width % 16 || height % 8 || stride < width || stride > ALIGN(width, 64) ||
+	    stride % 16 || plane < stride * ALIGN(height, 32) ||
+	    plane > stride * ALIGN(height, 64) || !IS_ALIGNED(plane, 512) ||
+	    plane * 3 / 2 > capacity || !base || !IS_ALIGNED(base, 512) ||
+	    base > U32_MAX - plane * 3 / 2)
 		return false;
-	offset = hevc_pic_offset(slot);
-	if (offset > HEVC_END - hevc_bank_size())
-		return false;
+	src = (struct mdp_source){ .addr = base, .stride = stride, .plane = plane };
 	before = mdp_us;
 	start = ktime_get_ns();
-	ret = mdp_blit(mv_dma + offset, dst, width * height * 3 / 2);
+	ret = mdp_blit(&src, dst, width * height * 3 / 2);
 	mdp_map_us += div_u64(ktime_get_ns() - start, 1000) - (mdp_us - before);
 	if (ret) {
 		pr_warn("cannon-mdp: disabling hardware conversion (%d)\n", ret);

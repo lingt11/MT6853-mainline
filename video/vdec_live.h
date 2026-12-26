@@ -215,7 +215,14 @@ drop:
 	return ret;
 }
 
-static int dec_rearm(void)
+/* The HEVC broker loads before S_FMT. Select the VDEC parent only
+ * after accepting an IDR, while the decoder is powered down anyway.
+ * Leave AVC clock policy to its broker. */
+static bool hevc_fast = true;
+module_param(hevc_fast, bool, 0400);
+MODULE_PARM_DESC(hevc_fast, "Use the stock 416 MHz VDEC OPP above 1080p");
+
+static int dec_rearm_mode(bool hevc)
 {
 	unsigned int i;
 	u32 busy;
@@ -229,6 +236,24 @@ static int dec_rearm(void)
 		pm_runtime_get_noresume(dev);
 		return ret;
 	}
+	if (hevc && stock_clock != (hevc_fast && width * height > 1920U * 1080)) {
+		if (stock_clock) {
+			dec_clock_restore();
+			dec_rate = 0;
+			stock_clock = false;
+		} else {
+			stock_clock = true;
+			vcore_uv = read_core_uv();
+			ret = dec_clock_prepare(dev);
+			if (ret) {
+				dec_clock_restore();
+				dec_rate = 0;
+				stock_clock = false;
+				hevc_fast = false;
+				pr_info("cannon-vcu: keeping boot VDEC clock (%d)\n", ret);
+			}
+		}
+	}
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0) {
 		dec_suspended = true;
@@ -239,6 +264,12 @@ static int dec_rearm(void)
 			return -EIO;
 	return 0;
 }
+
+static int dec_rearm(void)
+{
+	return dec_rearm_mode(false);
+}
+
 /* Queried only after client, workers and firmware have relinquished
  * their module references. Do not unload while the SMI port is busy. */
 static int read_dec_idle(char *buf, const struct kernel_param *kp)

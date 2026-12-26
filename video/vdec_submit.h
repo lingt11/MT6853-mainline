@@ -103,6 +103,8 @@ static int activate_decoder(void)
 	ret = dec_setup();
 	if (!ret)
 		ret = reserve_decode_banks();
+	if (!ret && mdp)
+		mdp_open();
 	smp_store_release(&activated, ret ?: 1);
 	return ret;
 }
@@ -170,7 +172,8 @@ int cannon_vdec_submit(const u8 *access_unit, unsigned int len, bool restart,
 	int ret;
 
 	guard(mutex)(&submit_lock);
-	if (!m2m_decode || (negotiate && !selected) || READ_ONCE(cancelled))
+	if (!m2m_decode || (negotiate && !selected) || READ_ONCE(cancelled) ||
+	    READ_ONCE(mdp_wedged))
 		return -EIO;
 	n = READ_ONCE(delivered);
 	if (n >= decode_limit())
@@ -250,10 +253,18 @@ void cannon_vdec_copy(unsigned int slot, u8 *nv12)
 {
 	const u8 *bank;
 
-	if (WARN_ON_ONCE(!m2m_decode || !raw_out || slot >= ARRAY_SIZE(copies)))
+	if (WARN_ON_ONCE(!m2m_decode || !raw_out || slot >= ARRAY_SIZE(copies) ||
+			 (slot + 1) * dec_bank > raw_out->bytes || MT21_FRAME > dec_bank))
 		return;
 	bank = raw_out->cpu + slot * dec_bank;
 	dma_rmb();
+	if (mdp_unpack(raw_out->addr + slot * dec_bank, dec_bank, dec_stride, dec_y, nv12))
+		return;
+	if (READ_ONCE(mdp_wedged)) {
+		cancel_decode();
+		return;
+	}
+	mdp_fallbacks++;
 	linearize_plane(nv12, bank, height, 32);
 	linearize_plane(nv12 + width * height, bank + dec_y, height / 2, 16);
 }

@@ -8,16 +8,22 @@ static int fetch_result = -ENODATA;
 module_param(hevc_fetch, bool, 0400);
 module_param(fetch_result, int, 0400);
 
-static int hevc_read_au(const struct cannon_hevc_au *au, struct cannon_slice *prev)
+static int hevc_read_au(const struct cannon_hevc_au *au, struct cannon_slice *prev,
+			const struct cannon_slice *validated)
 {
 	void __iomem *vld, *hevc;
 	struct cannon_slice slice = {};
 	u32 state, base, pos, end;
 	int ret;
 
-	ret = parse_hevc_au(au, &slice, prev);
-	if (ret)
-		return ret;
+	/* Stream input is an immutable snapshot parsed once before slot selection. */
+	if (validated) {
+		slice = *validated;
+	} else {
+		ret = parse_hevc_au(au, &slice, prev);
+		if (ret)
+			return ret;
+	}
 	ret = -ENODEV;
 	if (mv_bytes < (hevc_frame ? HEVC_POOL : SZ_64K) ||
 	    upper_32_bits(mv_dma + mv_bytes) || !IS_ALIGNED(mv_dma, 128) ||
@@ -143,7 +149,7 @@ static int hevc_fetch_init(void)
 			if (fetch_result)
 				break;
 		}
-		fetch_result = hevc_read_au(&hevc_set[i % ARRAY_SIZE(hevc_set)], &prev);
+		fetch_result = hevc_read_au(&hevc_set[i % ARRAY_SIZE(hevc_set)], &prev, NULL);
 		if (fetch_result || !hevc_frame)
 			break;
 		if (hevc_guard_changed()) {

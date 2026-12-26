@@ -93,7 +93,7 @@ struct cannon_enc {
 	const struct cannon_codec_ops *backend;
 	struct cannon_workspace pool;
 	void *y, *uv, *bs;
-	u64 first_ns, last_ns, in_ns, hw_ns, out_ns;
+	u64 first_ns, first_done_ns, last_ns, in_ns, hw_ns, out_ns;
 	u32 jobs;
 };
 
@@ -101,7 +101,7 @@ struct enc_session {
 	struct v4l2_fh fh;
 	struct cannon_enc *enc;
 	struct work_struct work, convert;
-	struct vb2_v4l2_buffer *pending_src, *pending_dst;
+	struct vb2_v4l2_buffer *pending_dst;
 	struct vb2_v4l2_buffer *deferred;
 	struct cannon_picture pic;
 	struct mutex drain;
@@ -279,6 +279,8 @@ static void convert_worker(struct work_struct *work)
 	s->enc->backend->copy(s->pic.slot, vb2_plane_vaddr(&dst->vb2_buf, 0));
 	s->enc->out_ns += ktime_get_ns() - start;
 	s->enc->last_ns = ktime_get_ns();
+	if (!s->enc->first_done_ns)
+		s->enc->first_done_ns = s->enc->last_ns;
 	if (s->pic.delay) {
 		s->deferred = dst;
 	} else {
@@ -287,7 +289,6 @@ static void convert_worker(struct work_struct *work)
 		if (s->pic.release)
 			return_anchor(s, VB2_BUF_STATE_DONE);
 	}
-	v4l2_m2m_buf_done(s->pending_src, VB2_BUF_STATE_DONE);
 }
 
 /* A soft rate target for the 30 Hz presets. Track at most four frames
@@ -410,11 +411,16 @@ static void enc_worker(struct work_struct *work)
 		v4l2_m2m_mark_stopped(m);
 	}
 	if (s->enc->decode && len > 0) {
-		s->pending_src = v4l2_m2m_src_buf_remove(m);
+		src = v4l2_m2m_src_buf_remove(m);
 		s->pending_dst = v4l2_m2m_dst_buf_remove(m);
 		s->pic = pic;
 		s->enc->jobs++;
 		queue_work(system_unbound_wq, &s->convert);
+		/* The decoder has consumed the compressed bytes and metadata.
+		 * Let single-input clients submit the next packet while MDP
+		 * owns CAPTURE. No worker may read src after this point.
+		 */
+		v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
 		/* Mixed multi-reference streams reuse one non-reference bank. */
 		if (pic.drain_bank)
 			flush_work(&s->convert);
@@ -732,9 +738,12 @@ static int enc_release(struct file *file)
 	flush_work(&s->convert);
 	if (enc->decode && enc->jobs) {
 		dev_info(enc->v4l2.dev,
-			 "decoded=%u span_us=%llu convert_us=%llu\n", enc->jobs,
+			 "decoded=%u span_us=%llu convert_us=%llu first_us=%llu\n",
+			 enc->jobs,
 			 (enc->last_ns - enc->first_ns) / 1000,
-			 enc->out_ns / 1000);
+			 enc->out_ns / 1000,
+			 (enc->first_done_ns - enc->first_ns) / 1000);
+		enc->first_done_ns = 0;
 		enc->jobs = 0;
 		enc->out_ns = 0;
 	} else if (enc->jobs) {

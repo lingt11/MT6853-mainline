@@ -4,7 +4,6 @@
  */
 /* The frontend may prepare the next picture while NV12 conversion runs.
  * Wait for the reader before reusing its slot or changing geometry. */
-#include "hevc_mdp.h"
 static DECLARE_WAIT_QUEUE_HEAD(hevc_readers);
 static unsigned long hevc_converting;
 static struct cannon_slice hevc_prev;
@@ -88,13 +87,13 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 		ret = -EAGAIN;
 		goto out;
 	}
-	if (hevc_started) {
-		ret = dec_rearm();
+	if (hevc_started || (hevc_fast && width * height > 1920U * 1080)) {
+		ret = dec_rearm_mode(true);
 		if (ret)
 			goto fault;
 	}
 	hevc_started = true;
-	ret = hevc_read_au(&au, &hevc_prev);
+	ret = hevc_read_au(&au, &hevc_prev, &slice);
 	if (ret)
 		goto fault;
 	if (hevc_guard_changed()) {
@@ -158,8 +157,11 @@ static void hevc_copy(unsigned int slot, u8 *dst)
 	u32 count = width >= 960 ? ARRAY_SIZE(strip) : 1;
 	u32 i;
 
+	if (WARN_ON_ONCE(slot >= 5 || hevc_pic_offset(slot) > HEVC_END - hevc_bank_size()))
+		goto done;
 	dma_rmb();
-	if (mdp_unpack(slot, dst) || READ_ONCE(mdp_wedged))
+	if (mdp_unpack(mv_dma + hevc_pic_offset(slot), hevc_bank_size(), width,
+		       width * ALIGN(height, 64), dst) || READ_ONCE(mdp_wedged))
 		goto done;
 	mdp_fallbacks++;
 	for (i = 0; i < count; i++) {
