@@ -16,6 +16,11 @@
 #include "venc_hevc.h"
 #include "vdec_queue.h"
 #include "image.h"
+#include "image_dma.h"
+
+static unsigned long venc_direct_frames, venc_staged_frames;
+module_param_named(venc_direct_frames, venc_direct_frames, ulong, 0444);
+module_param_named(venc_staged_frames, venc_staged_frames, ulong, 0444);
 
 /* Format discovery never allocates the shared hardware workspace. */
 static unsigned int desktop_uid;
@@ -198,7 +203,7 @@ static bool henc_valid(const u8 *bs, bool inter)
 }
 
 static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
-		       unsigned int frame, u32 qp)
+		       unsigned int frame, u32 qp, dma_addr_t input)
 {
 	void __iomem *base = enc->regs;
 	u32 irq, busy, bytes;
@@ -226,8 +231,10 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 			goto off;
 	if (readl(enc->smi) || readl(base + 0x5c))
 		goto off;
-	memcpy(enc->y, src, luma);
-	memcpy(enc->uv, src + luma, luma / 2);
+	if (!input) {
+		memcpy(enc->y, src, luma);
+		memcpy(enc->uv, src + luma, luma / 2);
+	}
 	memset(enc->bs, 0, sizeof(idr_prefix));
 	writel(0, base + 0xa8);
 	readl(base + 0xa8);
@@ -244,6 +251,12 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 
 			writel(picture_value(&enc->pool, i, frame, qp), base + r->reg);
 		}
+	}
+	/* Input registers use 16-byte units in both codecs. Never change
+	 * the firmware slot table or expose reference surfaces. */
+	if (input) {
+		writel(input >> 4, base + 0x6c);
+		writel((input + luma) >> 4, base + 0x70);
 	}
 	dma_wmb();
 	started = ktime_get_ns();
@@ -341,7 +354,59 @@ static void convert_worker(struct work_struct *work)
  * of debt. Spread the cost of the IDR over subsequent P pictures. Equal
  * bounds select a constant quantizer, independent of the bitrate.
  */
-static int encode_input(struct enc_session *s, const struct enc_input *in,
+static int encode_frame(struct cannon_enc *enc, struct vb2_buffer *vb,
+			u8 *src, u8 *dst, unsigned int index, u32 qp)
+{
+	struct dma_buf *buf = vb->planes[0].dbuf;
+	struct image_map rd = {};
+	struct device *dev;
+	u32 height = enc->pool.height;
+	u32 rows = ALIGN(height, enc->henc ? 32 : 16);
+	u32 size = enc->pool.width * (height + rows / 2);
+	bool direct = false;
+	int ret;
+
+	if (buf) {
+		long ready = dma_resv_wait_timeout(buf->resv, DMA_RESV_USAGE_WRITE,
+						  true, msecs_to_jiffies(500));
+		if (ready <= 0)
+			return ready ?: -ETIMEDOUT;
+	}
+	dev = cannon_venc_acquire();
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	/* The crop register masks incomplete CTUs. Keep UV at the visible
+	 * Y boundary, but require mapped storage through the final UV row.
+	 * The padded Y span is contained within the NV12 allocation too. */
+	if (buf && vb2_plane_size(vb, 0) >= size)
+		direct = image_map_plane(&rd, dev, vb, size, DMA_TO_DEVICE);
+	if (buf && !direct) {
+		image_unmap(&rd);
+		ret = dma_buf_begin_cpu_access(buf, DMA_FROM_DEVICE);
+		if (ret)
+			goto unlock;
+	}
+	ret = run_picture(enc, src, dst, index, qp, direct ? rd.addr : 0);
+	if (direct) {
+		if (!enc->retain)
+			image_unmap(&rd);
+		if (ret > 0)
+			venc_direct_frames++;
+	} else if (buf) {
+		int err = dma_buf_end_cpu_access(buf, DMA_FROM_DEVICE);
+
+		if (ret > 0) {
+			venc_staged_frames++;
+			if (err)
+				ret = err;
+		}
+	}
+unlock:
+	cannon_venc_release(enc->retain);
+	return ret;
+}
+
+static int encode_input(struct enc_session *s, struct enc_input *in,
 			unsigned int index, u8 *src, u8 *dst)
 {
 	int budget = DIV_ROUND_CLOSEST(in->rate, 8 * 30);
@@ -353,7 +418,7 @@ static int encode_input(struct enc_session *s, const struct enc_input *in,
 		s->last_rate = in->rate;
 	}
 	s->qp = clamp(s->qp, in->min_qp, in->max_qp);
-	bytes = run_picture(s->enc, src, dst, index, s->qp);
+	bytes = encode_frame(s->enc, &in->m2m.vb.vb2_buf, src, dst, index, s->qp);
 	if (bytes < 0)
 		return bytes;
 
@@ -649,6 +714,8 @@ static int queues_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
 		q->type = i ? V4L2_BUF_TYPE_VIDEO_CAPTURE :
 			      V4L2_BUF_TYPE_VIDEO_OUTPUT;
 		q->io_modes = VB2_MMAP;
+		if (!s->enc->decode && q == src)
+			q->io_modes |= VB2_DMABUF;
 		q->drv_priv = s;
 		q->buf_struct_size = !s->enc->decode && q == src ?
 					     sizeof(struct enc_input) :
@@ -1308,6 +1375,33 @@ static int dec_expbuf(struct file *file, void *priv, struct v4l2_exportbuffer *e
 	return v4l2_m2m_ioctl_expbuf(file, priv, eb);
 }
 
+/* A client can keep its fd open after discarding both queues. Return
+ * VENC and any borrowed MDP power references without losing S_FMT. */
+static int codec_reqbufs(struct file *file, void *priv, struct v4l2_requestbuffers *req)
+{
+	struct cannon_enc *enc = video_drvdata(file);
+	struct v4l2_fh *fh = file_to_v4l2_fh(file);
+	struct v4l2_m2m_ctx *m = fh->m2m_ctx;
+	struct enc_session *s = container_of(fh, struct enc_session, fh);
+	int ret = v4l2_m2m_ioctl_reqbufs(file, priv, req);
+
+	if (!enc->decode && enc->backend && !enc->retain &&
+	    (ret || !req->count) &&
+	    !vb2_is_busy(v4l2_m2m_get_src_vq(m)) &&
+	    !vb2_is_busy(v4l2_m2m_get_dst_vq(m))) {
+		u32 w = enc->pool.width, h = enc->pool.height;
+
+		flush_work(&s->work);
+		flush_work(&s->convert);
+		detach_backend(enc);
+		enc->pool.width = w;
+		enc->pool.height = h;
+		enc->pool.bs_size = enc_bs_size(h);
+		s->restart = true;
+	}
+	return ret;
+}
+
 static struct v4l2_ioctl_ops dec_ioctls;
 static const struct v4l2_ioctl_ops ioctls = {
 	.vidioc_querycap = querycap,
@@ -1322,7 +1416,7 @@ static const struct v4l2_ioctl_ops ioctls = {
 	.vidioc_try_fmt_vid_out = try_fmt,
 	.vidioc_s_fmt_vid_cap = set_fmt,
 	.vidioc_s_fmt_vid_out = set_fmt,
-	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
+	.vidioc_reqbufs = codec_reqbufs,
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,

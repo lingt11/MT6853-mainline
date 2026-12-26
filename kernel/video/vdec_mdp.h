@@ -15,6 +15,10 @@
 #define MDP_MUTEX 0x1080 /* MDPSYS mutex 3, single-shot */
 #define MDP_RPORT 0x2380
 #define MDP_WPORT 0x2388
+/* Lock order: session_lock before mdp_engine. Conversion workers take
+ * only mdp_engine and must never wait on session teardown. */
+static DEFINE_MUTEX(mdp_engine);
+static struct platform_device *encoder_larb;
 static void __iomem *mdp_base;
 static struct clk *mdp_clk, *mdp_old, *mdp_slow;
 static u32 mdp_gated, mdp_rport, mdp_wport;
@@ -104,14 +108,14 @@ static int mdp_clock(void)
 	return 0;
 }
 
-static int mdp_open(void)
+static int mdp_start(struct platform_device *larb)
 {
 	struct of_phandle_args spec = { .args_count = 1 };
 	struct iommu_domain *dom = iommu_get_domain_for_dev(pool_dev);
 	int ret = -ENODEV;
 
 	if (!dom || !iommu_is_dma_domain(dom) || !of_machine_is_compatible("xiaomi,cannon") ||
-	    !pm_runtime_active(&dec_larb->dev) || read_core_uv() < DEC_OPP1_MIN_UV)
+	    !pm_runtime_active(&larb->dev) || read_core_uv() < DEC_OPP1_MIN_UV)
 		return -ENODEV;
 	if (!request_mem_region(MDP_PHYS, SZ_64K, "cannon-mdp"))
 		return -EBUSY;
@@ -120,7 +124,7 @@ static int mdp_open(void)
 		release_mem_region(MDP_PHYS, SZ_64K);
 		return -ENOMEM;
 	}
-	spec.np = of_parse_phandle(dec_larb->dev.of_node, "mediatek,smi", 0);
+	spec.np = of_parse_phandle(larb->dev.of_node, "mediatek,smi", 0);
 	mdp_common = of_find_device_by_node(spec.np);
 	of_node_put(spec.np);
 	if (!mdp_common)
@@ -180,6 +184,46 @@ fail:
 static void mmask(u32 reg, u32 mask, u32 val)
 {
 	mw(reg, (mr(reg) & ~mask) | (val & mask));
+}
+
+static int mdp_open(void)
+{
+	guard(mutex)(&mdp_engine);
+	return mdp_start(dec_larb);
+}
+
+/* VENC has a DMA domain but no decoder workspace. Take just the runtime
+ * power reference required by MDP, without modifying VDEC clock state. */
+static int mdp_for_encoder(void)
+{
+	struct device_node *np;
+	struct platform_device *p;
+	int ret;
+
+	if (!mdp || mdp_wedged)
+		return -ENODEV;
+	if (mdp_guard)
+		return 0;
+	np = of_parse_phandle(pool_dev->of_node, "mediatek,larb", 0);
+	p = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!p)
+		return -ENODEV;
+	ret = -ENODEV;
+	if (!p->dev.driver || !p->dev.pm_domain)
+		goto put;
+	ret = pm_runtime_resume_and_get(&p->dev);
+	if (ret < 0)
+		goto put;
+	ret = mdp_start(p);
+	if (!ret) {
+		encoder_larb = p;
+		return 0;
+	}
+	pm_runtime_put_sync(&p->dev);
+put:
+	platform_device_put(p);
+	return ret;
 }
 
 static int mdp_reset(void)
@@ -443,6 +487,7 @@ static bool mdp_unpack(dma_addr_t base, size_t capacity, u32 stride, u32 plane, 
 	u64 start, before;
 	int ret;
 
+	guard(mutex)(&mdp_engine);
 	/* QCIF and other legacy pictures may be smaller than the AVC floor.
 	 * Keep the tiled pitch, allocation and WROT checks for all formats. */
 	if (!mdp_guard || mdp_wedged ||
@@ -474,4 +519,9 @@ static void mdp_report(void)
 		pr_info("cannon-mdp: %u frames at %lu Hz, blit %llu us, map %llu us, cpu %u\n",
 			mdp_frames, mdp_hz, mdp_us, mdp_map_us, mdp_fallbacks);
 	mdp_close();
+	if (encoder_larb) {
+		pm_runtime_put_sync(&encoder_larb->dev);
+		platform_device_put(encoder_larb);
+		encoder_larb = NULL;
+	}
 }

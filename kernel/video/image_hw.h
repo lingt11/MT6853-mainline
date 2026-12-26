@@ -270,6 +270,26 @@ static int image_mdp(const struct transform *t, u32 src, u32 dst)
 }
 
 #include "image_dma.h"
+MODULE_IMPORT_NS("DMA_BUF");
+static unsigned long image_direct_frames;
+module_param_named(image_direct_frames, image_direct_frames, ulong, 0444);
+
+struct device *cannon_venc_acquire(void)
+{
+	mutex_lock(&session_lock);
+	if (quarantined || !owner || !configure || !pool_dev) {
+		mutex_unlock(&session_lock);
+		return ERR_PTR(-EIO);
+	}
+	return pool_dev;
+}
+
+void cannon_venc_release(bool stuck)
+{
+	if (stuck)
+		quarantined = true;
+	mutex_unlock(&session_lock);
+}
 
 int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 		     struct vb2_buffer *output)
@@ -285,7 +305,7 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	dma_addr_t bus;
 	size_t total;
 	struct transform first = *t;
-	bool split = false;
+	bool split = false, borrowed;
 	u8 *mem;
 	int ret;
 
@@ -316,19 +336,27 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	guard(mutex)(&session_lock);
 	if (quarantined)
 		return -EIO;
-	if (owner)
+	borrowed = !!owner;
+	if (borrowed && jpeg)
 		return -EBUSY;
-	reset_stream();
-	decode = m2m_decode = live = inter = hevc_stream = vp8_stream =
-		vp9_stream = false;
-	mpeg_stream = 0;
-	if (jpeg)
-		ret = pool_open();
-	else
-		ret = vld_open(SZ_64K);
-	if (ret)
-		goto close;
-	if (!jpeg && !mdp_guard) {
+	if (!borrowed) {
+		reset_stream();
+		decode = m2m_decode = live = inter = hevc_stream = vp8_stream =
+			vp9_stream = false;
+		mpeg_stream = 0;
+		ret = jpeg ? pool_open() : vld_open(SZ_64K);
+		if (ret) {
+			release_session();
+			return ret;
+		}
+	}
+	guard(mutex)(&mdp_engine);
+	if (borrowed && configure) {
+		ret = mdp_for_encoder();
+		if (ret)
+			return ret;
+	}
+	if (!jpeg && (!mdp_guard || mdp_wedged)) {
 		ret = -ENODEV;
 		goto close;
 	}
@@ -337,8 +365,8 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	 */
 	if (!split && (!jpeg || IS_ALIGNED(h, 16))) {
 		memset(dst + t->dst.sizeimage, 0xa5, SZ_64K);
-		if (image_map_plane(&rd, input, t->src.sizeimage, DMA_TO_DEVICE) &&
-		    image_map_plane(&wr, output, t->dst.sizeimage + SZ_64K,
+		if (image_map_plane(&rd, pool_dev, input, t->src.sizeimage, DMA_TO_DEVICE) &&
+		    image_map_plane(&wr, pool_dev, output, t->dst.sizeimage + SZ_64K,
 				    DMA_BIDIRECTIONAL)) {
 			ret = jpeg ? image_jpeg(t, rd.addr, wr.addr, t->dst.sizeimage) :
 				     image_mdp(t, rd.addr, wr.addr);
@@ -403,6 +431,7 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	dma_rmb();
 	if (quarantined) {
 retain:
+		mdp_wedged = !jpeg;
 		__module_get(THIS_MODULE);
 		pr_err("cannon-image: DMA not idle, retaining buffers and power\n");
 		return -EIO;
@@ -426,6 +455,7 @@ validate:
 free:
 	dma_free_coherent(pool_dev, total, mem, bus);
 close:
-	release_session();
+	if (!borrowed)
+		release_session();
 	return ret;
 }

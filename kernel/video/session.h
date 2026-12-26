@@ -295,6 +295,8 @@ out:
 void cannon_session_end(const struct cannon_codec_ops *ops)
 {
 	guard(mutex)(&session_lock);
+	if (quarantined)
+		return;
 	if (WARN_ON(!owner || ops != owner))
 		return;
 	if (!configure && ops->finish)

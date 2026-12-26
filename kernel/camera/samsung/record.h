@@ -187,6 +187,10 @@ static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
 		return *np == 1 && sizes[0] >= n->pix.sizeimage ? 0 : -EINVAL;
 	*np = 1;
 	sizes[0] = n->pix.sizeimage;
+	/* Keep visible NV12 layout and bytesused. Export enough backing
+	 * storage for VENC to fetch the last chroma CTU safely. */
+	if (n->pix.pixelformat == V4L2_PIX_FMT_NV12)
+		sizes[0] += n->pix.width * (ALIGN(n->pix.height, 32) - n->pix.height) / 2;
 	return 0;
 }
 

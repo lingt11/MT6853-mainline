@@ -2,7 +2,8 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <media/videobuf2-core.h>
-MODULE_IMPORT_NS("DMA_BUF");
+struct device *cannon_venc_acquire(void);
+void cannon_venc_release(bool stuck);
 
 struct image_map {
 	struct dma_buf *buf;
@@ -23,7 +24,7 @@ static void image_unmap(struct image_map *m)
 }
 
 /* The engine consumes one contiguous IOVA, not necessarily contiguous RAM. */
-static bool image_map_plane(struct image_map *m, struct vb2_buffer *vb,
+static bool image_map_plane(struct image_map *m, struct device *dev, struct vb2_buffer *vb,
 			    size_t bytes, enum dma_data_direction dir)
 {
 	struct scatterlist *sg;
@@ -40,7 +41,7 @@ static bool image_map_plane(struct image_map *m, struct vb2_buffer *vb,
 	}
 	if (IS_ERR_OR_NULL(m->buf) || m->buf->size < bytes)
 		return false;
-	m->attach = dma_buf_attach(m->buf, pool_dev);
+	m->attach = dma_buf_attach(m->buf, dev);
 	if (IS_ERR(m->attach))
 		return false;
 	m->sg = dma_buf_map_attachment_unlocked(m->attach, dir);
@@ -59,6 +60,3 @@ static bool image_map_plane(struct image_map *m, struct vb2_buffer *vb,
 	}
 	return false;
 }
-
-static unsigned long image_direct_frames;
-module_param_named(image_direct_frames, image_direct_frames, ulong, 0444);

@@ -20,3 +20,5 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera" \
 ## DMA-BUF 导出
 
 四路相机的 MMAP 采集队列支持 `VIDIOC_EXPBUF`。选择 NV12 可以将转换后的帧交给 [MDP 或 JPEG](../video/README.md)。等待采集完成再提交给消费者，所有消费者用完后才能重新入队。导出的是 V4L2 成品帧，传感器 RAW 转换仍由相机驱动处理。
+
+NV12 队列为 HEVC 末尾色度行预留空间。有效尺寸和 bytesused 保持不变，映射和导入按 QUERYBUF 返回的实际缓冲区长度执行。详见[编码共享输入](../video/README.md)。
