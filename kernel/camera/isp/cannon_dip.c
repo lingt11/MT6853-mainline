@@ -35,6 +35,31 @@ static const struct {
 	{ 0x918, 0x80000040 }, { 0x91c, 0x00400040 }, { 0x920, 0x002b0023 },
 };
 
+/* Untuned P2 defaults from the MT6853 DM_D1 and CCM_D1 setup paths.
+ * Keep the pipeline and both DMA enable banks untouched.
+ */
+static const u32 dm_d1[] = {
+	0x0002f004, 0x1430053f, 0x00500500, 0x052a30dc,
+	0x02a9124f, 0x0039b4a0, 0x0a529400, 0x81028000,
+	0x00000050, 0x84210000, 0x46ff1eff, 0x001eff55,
+	0x00942064, 0, 0x0000000f, 0x000000ff,
+	0x00000008, 0x00000019, 0x00000035, 0,
+	0, 0x00000035, 0x00000010,
+};
+
+static const u32 ccm_d1[] = {
+	0x00000200, 0, 0x02000000, 0, 0, 0x00000200,
+	0x00000009, 0x0fdf0020, 0x1ce729ce,
+};
+
+struct dip_reg {
+	u32 offset;
+	u32 saved;
+	u32 value;
+};
+
+static const u8 dip_fields[] = { DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
+
 struct cannon_dip {
 	struct device *dev;
 	struct dip_queue queue;
@@ -42,7 +67,8 @@ struct cannon_dip {
 	void __iomem *larb;
 	struct clk *clk;
 	struct dip_layout layout;
-	u32 geometry[3][3];
+	struct dip_reg regs[ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
+			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
 	u32 saved[ARRAY_SIZE(dip_setup)];
 };
 
@@ -55,23 +81,18 @@ static void dip_done(struct mbox_client *cl, void *data)
 	complete(&dip->queue.done);
 }
 
-static const u8 dip_fields[] = { DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
-
-static void dip_restore_layout(struct cannon_dip *dip)
+static int dip_restore_layout(struct cannon_dip *dip)
 {
-	for (int i = ARRAY_SIZE(dip->layout.plane) - 1; i >= 0; i--) {
-		void __iomem *base = dip->base + dip->layout.plane[i].reg;
-
-		for (int j = ARRAY_SIZE(dip_fields) - 1; j >= 0; j--)
-			writel(dip->geometry[i][j], base + dip_fields[j]);
-	}
-	readl(dip->base + DIP_IMGI + DIP_XSIZE);
+	for (int i = ARRAY_SIZE(dip->regs) - 1; i >= 0; i--)
+		writel(dip->regs[i].saved, dip->base + dip->regs[i].offset);
+	for (int i = 0; i < ARRAY_SIZE(dip->regs); i++)
+		if (readl(dip->base + dip->regs[i].offset) != dip->regs[i].saved)
+			return -EIO;
+	return 0;
 }
 
-/* Runtime PM serializes submissions. This packet configures the three
- * planes only. EOC acknowledges register writes, not an image transfer.
- */
-static int dip_submit(struct cannon_dip *dip, u32 value[3][3])
+/* Runtime PM serializes submissions. EOC acknowledges register writes only. */
+static int dip_submit(struct cannon_dip *dip)
 {
 	struct dip_queue *q = &dip->queue;
 	struct cmdq_client *cl;
@@ -92,15 +113,13 @@ static int dip_submit(struct cannon_dip *dip, u32 value[3][3])
 	if (ret)
 		goto put;
 	dma_sync_single_for_cpu(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
-	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
-		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
-			u32 pa = 0x15021000 + dip->layout.plane[i].reg + dip_fields[j];
+	for (int i = 0; i < ARRAY_SIZE(dip->regs); i++) {
+		u32 pa = 0x15021000 + dip->regs[i].offset;
 
-			ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID,
-						pa, lower_16_bits(pa), value[i][j]);
-			if (ret)
-				goto destroy;
-		}
+		ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID, pa,
+					lower_16_bits(pa), dip->regs[i].value);
+		if (ret)
+			goto destroy;
 	}
 	ret = cmdq_pkt_eoc(&pkt);
 	if (!ret)
@@ -130,7 +149,8 @@ release:
 
 static int dip_apply_layout(struct cannon_dip *dip)
 {
-	u32 expected[3][3];
+	struct dip_reg *reg = dip->regs;
+	u32 fmt3 = readl(dip->base + 0x1058);
 	int ret;
 
 	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
@@ -138,29 +158,50 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		const u16 value[] = { plane->row_bytes - 1, plane->rows - 1,
 				      plane->pitch };
 
-		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
-			void __iomem *reg = dip->base + plane->reg + dip_fields[j];
-
-			dip->geometry[i][j] = readl(reg);
-			expected[i][j] = (dip->geometry[i][j] & ~DIP_FIELD) | value[j];
+		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++, reg++) {
+			reg->offset = plane->reg + dip_fields[j];
+			reg->saved = readl(dip->base + reg->offset);
+			reg->value = (reg->saved & ~DIP_FIELD) | value[j];
 		}
 	}
-	ret = dip_submit(dip, expected);
+	for (int i = 0; i < ARRAY_SIZE(dm_d1); i++, reg++) {
+		reg->offset = 0x25c0 + i * 4;
+		reg->saved = readl(dip->base + reg->offset);
+		reg->value = dm_d1[i];
+		/* The generic 0x418/0x410 presets read back as 8/16 on
+		 * Cannon. Keep unrelated bits from the powered-up block.
+		 */
+		if (reg->offset == 0x2600)
+			reg->value |= reg->saved & ~GENMASK(3, 0);
+		if (reg->offset == 0x2618)
+			reg->value |= reg->saved & ~GENMASK(9, 0);
+		if (reg->offset == 0x25f4)
+			reg->value = (fmt3 & BIT(2)) << 8;
+	}
+	for (int i = 0; i < ARRAY_SIZE(ccm_d1); i++, reg++) {
+		reg->offset = 0x3040 + i * 4;
+		reg->saved = readl(dip->base + reg->offset);
+		reg->value = ccm_d1[i];
+	}
+	ret = dip_submit(dip);
 	if (ret)
 		goto restore;
-	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
-		void __iomem *base = dip->base + dip->layout.plane[i].reg;
+	for (int i = 0; i < ARRAY_SIZE(dip->regs); i++) {
+		u32 val;
 
-		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
-			if (readl(base + dip_fields[j]) != expected[i][j]) {
-				ret = -EIO;
-				goto restore;
-			}
+		reg = &dip->regs[i];
+		val = readl(dip->base + reg->offset);
+		if (val != reg->value) {
+			dev_err(dip->dev, "DIP %#x read %#x expected %#x saved %#x\n",
+				reg->offset, val, reg->value, reg->saved);
+			ret = -EIO;
 		}
 	}
-	return 0;
+	if (!ret)
+		return 0;
 restore:
-	dip_restore_layout(dip);
+	if (dip_restore_layout(dip))
+		dev_err(dip->dev, "DIP register restore failed\n");
 	return ret;
 }
 
@@ -199,7 +240,8 @@ static int dip_resume(struct device *dev)
 	ret = clk_prepare_enable(dip->clk);
 	if (ret)
 		return ret;
-	if (!dip_idle(dip) || readl(dip->base + DIP_CQ0_BASE)) {
+	if (!dip_idle(dip) || readl(dip->base + DIP_CQ0_BASE) ||
+	    readl(dip->base + 0x1024) || readl(dip->base + 0x1028)) {
 		ret = -EBUSY;
 		goto off;
 	}
@@ -230,7 +272,8 @@ static int dip_suspend(struct device *dev)
 
 	if (!dip_idle(dip))
 		return -EBUSY;
-	dip_restore_layout(dip);
+	if (dip_restore_layout(dip))
+		return -EIO;
 	dip_restore(dip);
 	clk_disable_unprepare(dip->clk);
 	return 0;
@@ -300,7 +343,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry and CQ0 ready\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM and CQ0 ready\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);
