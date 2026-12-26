@@ -115,6 +115,18 @@ static int dip_check_output(struct cannon_dip *dip)
 		}
 	memset(out, 0x5a, dip->layout.output_size);
 	ret = dip_process(dip);
+	if (ret == -ETIMEDOUT && dip->quarantined && !dip->stalled) {
+		size_t y = dip->layout.uv_offset;
+
+		/* Snapshot only the synthetic coherent buffers. A timeout
+		 * never authorizes reuse, even if the guard is intact.
+		 */
+		dma_rmb();
+		dev_err(dip->dev, "synthetic writes Y=%d UV=%d guard=%d\n",
+			!!memchr_inv(out, 0x5a, y),
+			!!memchr_inv(out + y, 0x5a, dip->layout.output_size - y),
+			!!memchr_inv(out + dip->layout.output_size, 0xad, SZ_64K));
+	}
 	if (ret)
 		return ret;
 	for (int x = 0; x < 1280; x += 640) {
@@ -159,6 +171,7 @@ static int dip_begin(bool rear)
 	/* GRBG rear, GBRG front. */
 	dip->phase = rear ? 2 : 1;
 	dip_session_setup(dip);
+	dip_signals(dip, true);
 	ret = dip_pack_tiles(dip->tiles, &dip->layout, dip->phase);
 	if (!ret)
 		ret = dip_check_output(dip);

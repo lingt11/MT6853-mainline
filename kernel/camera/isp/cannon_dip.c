@@ -144,7 +144,12 @@ static const struct {
 	{ 0x1054, GENMASK(16, 12) | GENMASK(4, 0), (3 << 12) | 9 }, /* IMG3O */
 };
 
+struct dip_handshake {
+	u32 req, ready;
+};
+
 struct cannon_dip {
+	struct dip_handshake idle_signals[7];
 	struct device *dev;
 	struct dip_queue queue;
 	struct cmdq_pkt packet;
@@ -247,6 +252,26 @@ static int dip_restore_layout(struct cannon_dip *dip)
 
 static void dip_quarantine(struct cannon_dip *dip, int err);
 
+/* Seven pairs of live status words. Skip the reserved 0x116c and
+ * leave all debug selectors untouched, even after a stalled START.
+ */
+static void dip_signals(struct cannon_dip *dip, bool baseline)
+{
+	for (int i = 0; i < ARRAY_SIZE(dip->idle_signals); i++) {
+		struct dip_handshake *idle = &dip->idle_signals[i];
+		u32 req = readl(dip->base + 0x1150 + i * 4);
+		u32 ready = readl(dip->base + 0x1170 + i * 4);
+
+		if (baseline) {
+			idle->req = req;
+			idle->ready = ready;
+		} else {
+			dev_err(dip->dev, "bank%d req=%x->%x ready=%x->%x blocked=%x\n",
+				i, idle->req, req, idle->ready, ready, req & ~ready);
+		}
+	}
+}
+
 /* Phase -1 stages configuration only. Image jobs also wait for DIP events. */
 static int dip_submit(struct cannon_dip *dip, int phase)
 {
@@ -339,6 +364,7 @@ static int dip_submit(struct cannon_dip *dip, int phase)
 				readl(base + DIP_IMGI + DIP_XSIZE),
 				readl(base + DIP_IMG3O + DIP_XSIZE),
 				readl(base + DIP_IMG3BO + DIP_XSIZE));
+			dip_signals(dip, false);
 		}
 		ret = -ETIMEDOUT;
 	}
