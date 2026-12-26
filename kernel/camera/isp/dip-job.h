@@ -28,10 +28,10 @@ static int dip_append_job(struct cmdq_pkt *pkt, u32 tdri, u32 phase)
 
 	ret = dip_mask(pkt, 0x15021000 + DIP_MISC_SEL, phase | BIT(4), 0x33);
 	if (!ret)
-		ret = dip_write(pkt, DIP_DMA_EN1, BIT(0));
+		ret = dip_write(pkt, DIP_DMA_EN1, crzo_only ? BIT(0) | BIT(5) : BIT(0));
 	if (!ret)
-		ret = dip_write(pkt, DIP_DMA_EN2, BIT(3) | BIT(4));
-	for (int i = 0; !ret && i < 2; i++) {
+		ret = dip_write(pkt, DIP_DMA_EN2, crzo_only ? 0 : BIT(3) | BIT(4));
+	for (int i = 0; !ret && i < (crzo_only ? 1 : 2); i++) {
 		ret = dip_write(pkt, DIP_TDRI_BASE, tdri + i * sizeof(struct dip_tile));
 		for (int j = 0; !ret && j < ARRAY_SIZE(ack); j++)
 			ret = dip_write(pkt, 0x10a8 + 16 * j, ack[j]);

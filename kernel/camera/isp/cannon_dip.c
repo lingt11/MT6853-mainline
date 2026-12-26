@@ -27,6 +27,7 @@
 #define LARB_BANK	GENMASK(15, 8)
 #define LARB_MMU	BIT(0)
 
+#include "dip-crzo.h"
 #include "dip-job.h"
 
 /* The DIP1 master only owns these LARB9 clients. */
@@ -44,6 +45,16 @@ static const struct {
 	{ 0x8a8, 0x80000080 }, { 0x8ac, 0x00800080 }, { 0x8b0, 0x00550045 },
 	{ 0x918, 0x80000040 }, { 0x91c, 0x00400040 }, { 0x920, 0x002b0023 },
 };
+
+static u16 dip_setup_offset(int i)
+{
+	u16 offset = dip_setup[i].offset;
+
+	/* CRZO uses the same FIFO depth and thresholds as IMG3O. */
+	if (crzo_only && offset >= DIP_IMG3O + 0x18 && offset <= DIP_IMG3O + 0x20)
+		return DIP_CRZO + (offset - DIP_IMG3O);
+	return offset;
+}
 
 /* Untuned P2 defaults from the MT6853 DM_D1 and CCM_D1 setup paths.
  * Keep the pipeline and both DMA enable banks untouched.
@@ -216,6 +227,15 @@ static bool dip_tiles_fit(struct cannon_dip *dip)
 {
 	const struct dip_layout *l = &dip->layout;
 
+	if (crzo_only) {
+		const struct dip_crzo_tile *t = (void *)dip->tiles;
+
+		return CRZO_BYTES == l->uv_offset && l->uv_offset < l->output_size &&
+		       dip_span_ok(le32_to_cpu(t->raw_offset), le32_to_cpu(t->raw_size),
+				   l->plane[0].pitch, l->input_size) &&
+		       dip_span_ok(le32_to_cpu(t->out_offset), le32_to_cpu(t->out_size),
+				   l->plane[1].pitch, l->uv_offset);
+	}
 	if (l->uv_offset >= l->output_size || !IS_ALIGNED(l->uv_offset, 16))
 		return false;
 	for (int i = 0; i < 2; i++) {
@@ -320,7 +340,8 @@ static int dip_submit(struct cannon_dip *dip, int phase)
 		ret = dip_write(pkt, DIP_CQ0_BASE, lower_32_bits(dip->cq_dma));
 	if (!ret && phase >= 0) {
 		ret = dip_append_job(pkt, addr, phase);
-		addr += sizeof(*dip->tiles);
+		if (!crzo_only)
+			addr += sizeof(*dip->tiles);
 	}
 	if (!ret)
 		ret = cmdq_pkt_eoc(pkt);
@@ -363,7 +384,7 @@ static int dip_submit(struct cannon_dip *dip, int phase)
 				readl(base + 0x10e8), readl(base + 0x10f8),
 				readl(base + 0x1060), readl(base + 0x1064),
 				readl(base + DIP_IMGI + DIP_XSIZE),
-				readl(base + DIP_IMG3O + DIP_XSIZE),
+				readl(base + dip->layout.plane[1].reg + DIP_XSIZE),
 				readl(base + DIP_IMG3BO + DIP_XSIZE));
 			dip_signals(dip, false);
 		}
@@ -448,7 +469,12 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	int ret;
 
 	/* Both tiles must be complete before the base register is programmed. */
-	ret = dip_pack_tiles(dip->tiles, &dip->layout, misc & GENMASK(1, 0));
+	if (crzo_only) {
+		crzo_pack((void *)dip->tiles, 2);
+		ret = 0;
+	} else {
+		ret = dip_pack_tiles(dip->tiles, &dip->layout, misc & GENMASK(1, 0));
+	}
 	if (ret)
 		return ret;
 
@@ -486,8 +512,23 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		dip->cq->tdr[i] = cpu_to_le32(readl(dip->base + 0x1060 + i * 4));
 	for (int i = 0; i < ARRAY_SIZE(dip_path); i++, reg++) {
 		reg->offset = dip_path[i].offset;
+		if (crzo_only && reg->offset == DIP_IMG3O + 0x24)
+			reg->offset = DIP_CRZO + 0x24;
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = (reg->saved & ~dip_path[i].mask) | dip_path[i].value;
+		if (crzo_only) {
+			switch (reg->offset) {
+			case 0x1018:
+				reg->value = BIT(14) | BIT(15);
+				break;
+			case 0x101c:
+				reg->value = BIT(9);
+				break;
+			case 0x1054:
+				reg->value = 9;
+				break;
+			}
+		}
 	}
 	dip->cq->imgi_ext = cpu_to_le32(readl(dip->base + 0x10));
 	dip->cq->dma_ext2 = cpu_to_le32(readl(dip->base + 0x1c));
@@ -590,7 +631,7 @@ restore:
 static void dip_restore(struct cannon_dip *dip)
 {
 	for (int i = ARRAY_SIZE(dip_setup) - 1; i >= 0; i--)
-		writel(dip->saved[i], dip->base + dip_setup[i].offset);
+		writel(dip->saved[i], dip->base + dip_setup_offset(i));
 	readl(dip->base + dip_setup[0].offset);
 }
 
@@ -618,9 +659,9 @@ static int dip_resume(struct device *dev)
 		goto off;
 	}
 	for (int i = 0; i < ARRAY_SIZE(dip_setup); i++)
-		dip->saved[i] = readl(dip->base + dip_setup[i].offset);
+		dip->saved[i] = readl(dip->base + dip_setup_offset(i));
 	for (int i = 0; i < ARRAY_SIZE(dip_setup); i++) {
-		void __iomem *reg = dip->base + dip_setup[i].offset;
+		void __iomem *reg = dip->base + dip_setup_offset(i);
 
 		writel(dip_setup[i].value, reg);
 		if (readl(reg) != dip_setup[i].value) {
@@ -746,6 +787,12 @@ put:
 	    dip->cq_dma > U32_MAX - (sizeof(*dip->cq) - 1))
 		return -ERANGE;
 	dip_cq_init(dip->cq, lower_32_bits(dip->cq_dma));
+	if (crzo_only) {
+		static_assert(sizeof(struct dip_crzo_tile) <= sizeof(struct dip_tile));
+		dip->layout.plane[0].row_bytes = CRZO_WIDTH * 5 / 4;
+		dip->layout.plane[1].reg = DIP_CRZO;
+		crzo_cq(dip->cq, lower_32_bits(dip->cq_dma));
+	}
 	dip->dev = dev;
 	init_completion(&dip->queue.done);
 	platform_set_drvdata(pdev, dip);
@@ -757,6 +804,19 @@ put:
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
 	if (dip->quarantined) {
 		pm_runtime_put_noidle(dev);
+		return 0;
+	}
+	if (crzo_only) {
+		if (!dip_has_imgsys(dip) || readl(dip->base + 0x1060)) {
+			pm_runtime_put_sync_suspend(dev);
+			return -EBUSY;
+		}
+		dip->phase = 2;
+		dip_session_setup(dip);
+		dip_signals(dip, true);
+		ret = dip_check_output(dip);
+		dev_info(dev, "CRZO synthetic frame rc=%d\n", ret);
+		dip_session_release(dip);
 		return 0;
 	}
 	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE planes, P2, TDRI and CQ0 staged\n",

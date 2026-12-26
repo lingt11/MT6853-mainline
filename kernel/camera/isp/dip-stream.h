@@ -37,6 +37,12 @@ static void dip_session_setup(struct cannon_dip *dip)
 		dip->tdr_saved[i] = readl(dip->base + 0x1060 + 4 * i);
 		dip->cq->tdr[i] = cpu_to_le32(dip_tdr_control[i]);
 	}
+	if (crzo_only) {
+		dip->cq->tdr[4] = cpu_to_le32(BIT(14) | BIT(15));
+		dip->cq->tdr[5] = cpu_to_le32(BIT(9));
+		dip->cq->tdr[6] = cpu_to_le32(BIT(0) | BIT(5));
+		dip->cq->tdr[7] = 0;
+	}
 	for (int i = 0; i < ARRAY_SIZE(dip_pipe_groups); i++) {
 		void __iomem *reg = dip->base + dip_pipe_groups[i].reg;
 
@@ -118,7 +124,7 @@ static int dip_process(struct cannon_dip *dip)
  */
 static int monitor_port = -1;
 module_param(monitor_port, int, 0400);
-MODULE_PARM_DESC(monitor_port, "Synthetic frame LARB9 counters (-1 off, 0 IMGI, 9 IMG3O)");
+MODULE_PARM_DESC(monitor_port, "Synthetic frame LARB9 counters (-1 off, 0 IMGI, 8 CRZO, 9 IMG3O)");
 
 #define DIP_MON_EN	0x400
 #define DIP_MON_PORT	0x408
@@ -133,7 +139,7 @@ static int dip_qualify_dma(struct cannon_dip *dip)
 	u32 req, beat, bytes;
 	int ret;
 
-	if (monitor_port != 0 && monitor_port != 9)
+	if (monitor_port != 0 && monitor_port != (crzo_only ? 8 : 9))
 		return dip_process(dip);
 	if (readl(larb + DIP_MON_EN) || readl(larb + DIP_MON_PORT) ||
 	    readl(larb + DIP_MON_CON)) {
@@ -197,6 +203,25 @@ static int dip_check_output(struct cannon_dip *dip)
 	}
 	if (ret)
 		return ret;
+	if (crzo_only) {
+		u8 low = 255, high = 0;
+		bool valid = true;
+
+		if (memchr_inv(out + CRZO_BYTES, 0x5a, dip->layout.output_size - CRZO_BYTES)) {
+			dip_quarantine(dip, -EOVERFLOW);
+			return -EOVERFLOW;
+		}
+		for (int y = 0; y < CRZO_HEIGHT; y++) {
+			u8 *row = out + y * CRZO_PITCH;
+
+			low = min(low, row[320]);
+			high = max(high, row[960]);
+			if (row[960] < row[320] + 48)
+				valid = false;
+		}
+		dev_info(dip->dev, "CRZO dark min=%u bright max=%u\n", low, high);
+		return valid ? 0 : -ENODATA;
+	}
 	for (int x = 0; x < 1280; x += 640) {
 		for (int y = 0; y < 720; y++) {
 			u8 *row = out + 1280 * y + x;
