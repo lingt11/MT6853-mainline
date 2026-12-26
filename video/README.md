@@ -15,11 +15,23 @@ ffmpeg -i input.mp4 -vf 'fps=30,scale=1280:720:out_color_matrix=bt709:out_range=
   -c:v h264_v4l2m2m -b:v 6M -g 30 -bf 0 -c:a aac output-avc.mp4
 ```
 
+GStreamer 可用 `v4l2h265enc` 或 `v4l2h264enc`。编码器由插件自动关联设备，无需设置 `device`。以下示例用合成画面输出 HEVC 裸流。
+
+```sh
+gst-launch-1.0 -q videotestsrc num-buffers=6 pattern=ball ! \
+  video/x-raw,format=NV12,width=1920,height=1080,framerate=30/1,colorimetry=bt709 ! \
+  v4l2h265enc output-io-mode=mmap capture-io-mode=mmap ! filesink location=demo.hevc
+```
+
+驱动按预设报告固定的 H.264 Baseline、HEVC Main 及对应 Level，HEVC 在 4K 使用 High Tier。更换分辨率时，驱动同步更新 V4L2 控件以匹配码流头。应用不能任意改变这些字段。
+
 应用需要支持 V4L2 M2M 单平面 MMAP，并选择对应硬件编码器。节点沿用 `Cannon H264 Encoder` 名称，编号可能变化。设置 OUTPUT 为 NV12、CAPTURE 为 HEVC 或 H264，两个队列须使用相同尺寸。可选 320×240、1280×720、1920×1080、3840×2160。高清预设使用 BT.709 有限范围，240p 使用 BT.601 矩阵。只支持 8 位、30 Hz、IDR 与 P 帧，GOP 为 1–30，码率为近似目标。
 
 格式查询和协商不启动硬件。首次申请缓冲区时按需准备独占工作区，每个队列最多 8 个缓冲区，通过 QBUF 和 DQBUF 循环使用，无需预报总帧数。结束时排空并关闭设备，关闭后释放后端。更换尺寸或编码格式需重新打开设备。与其他硬件编解码任务互斥，忙时应用可等待或选择软编。旧版管理员批处理的 60 帧限制仅适用于文件入口。共享 DMA 的限制见下节。
 
-真机简测使用 qq 账号下的发行版 FFmpeg，以 720p30、6 Mbit/s、GOP 30 将合成动画直接写成 MP4。HEVC 和 H.264 均回读 65 帧，按相同色彩矩阵比较，最低逐帧 PSNR 分别为 44.84 和 47.06 dB。随后 H.264 硬解回读 65 帧，解码错误为零。未进行长时间负载测试。
+真机简测使用 qq 账号下的发行版 FFmpeg，以 720p30、6 Mbit/s、GOP 30 将合成动画直接写成 MP4。HEVC 和 H.264 均回读 65 帧，按相同色彩矩阵比较，最低逐帧 PSNR 分别为 44.84 和 47.06 dB。随后 H.264 硬解回读 65 帧，解码错误为零。
+
+补齐档次控件后，GStreamer 直接编码 1080p，H.264 和 HEVC 各回读 6 帧。FFmpeg 另用 4K HEVC Main Level 5.1 编码 65 帧，MP4 包数为 65，软件解码通过。该次短片的内核首末帧处理跨度为 1.61 秒，包含启动及生成输入的 FFmpeg 总用时为 2.66 秒。输出文件标记为 30 fps，整次运行约 24 帧/秒，持续实时 4K30 尚未验证。
 
 ## 桌面播放器直连
 

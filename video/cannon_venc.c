@@ -94,6 +94,7 @@ struct cannon_enc {
 	struct v4l2_device v4l2;
 	struct v4l2_ctrl_handler controls;
 	struct v4l2_ctrl *gop, *rate, *min_qp, *max_qp;
+	struct v4l2_ctrl *avc_level, *hevc_level, *hevc_tier;
 	bool force;
 	struct video_device node;
 	struct v4l2_m2m_dev *m2m;
@@ -772,9 +773,26 @@ static void detach_backend(struct cannon_enc *enc)
 	}
 }
 
-static void qp_controls(struct cannon_enc *enc, bool avc)
+/* Clients such as GStreamer read both controls during negotiation.
+ * These fields are fixed in the SPS. Allow setting only matching values.
+ */
+static void format_controls(struct cannon_enc *enc, bool avc)
 {
+	unsigned int h = enc->pool.height;
+	int al = h == 2160 ? V4L2_MPEG_VIDEO_H264_LEVEL_5_1 :
+		 h == 1080 ? V4L2_MPEG_VIDEO_H264_LEVEL_4_0 :
+			     V4L2_MPEG_VIDEO_H264_LEVEL_3_1;
+	int hl = h == 2160 ? V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1 :
+		 h == 1080 ? V4L2_MPEG_VIDEO_HEVC_LEVEL_4 :
+		 h == 720 ? V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1 :
+			    V4L2_MPEG_VIDEO_HEVC_LEVEL_2;
+	int tier = h == 2160 ? V4L2_MPEG_VIDEO_HEVC_TIER_HIGH :
+			       V4L2_MPEG_VIDEO_HEVC_TIER_MAIN;
+
 	mutex_lock(enc->controls.lock);
+	__v4l2_ctrl_modify_range(enc->avc_level, al, al, 0, al);
+	__v4l2_ctrl_modify_range(enc->hevc_level, hl, hl, 0, hl);
+	__v4l2_ctrl_modify_range(enc->hevc_tier, tier, tier, 0, tier);
 	v4l2_ctrl_activate(enc->min_qp, avc);
 	v4l2_ctrl_activate(enc->max_qp, avc);
 	mutex_unlock(enc->controls.lock);
@@ -782,7 +800,7 @@ static void qp_controls(struct cannon_enc *enc, bool avc)
 
 static void reset_controls(struct cannon_enc *enc)
 {
-	qp_controls(enc, !enc->henc);
+	format_controls(enc, !enc->henc);
 	v4l2_ctrl_s_ctrl(enc->rate, enc->pool.target_rate ?: 1000000);
 	v4l2_ctrl_s_ctrl(enc->gop, enc->direct ? CANNON_GOP_MAX : 1);
 	v4l2_ctrl_s_ctrl(enc->min_qp, 2);
@@ -1108,8 +1126,8 @@ static int direct_fmt(struct cannon_enc *enc, struct v4l2_format *f, bool commit
 		} else {
 			enc->coded_set = true;
 			enc->want_hevc = h265;
-			qp_controls(enc, !h265);
 		}
+		format_controls(enc, !enc->want_hevc);
 	}
 	*pix = (struct v4l2_pix_format){
 		.width = w, .height = h, .field = V4L2_FIELD_NONE,
@@ -1387,7 +1405,22 @@ static int enc_controls(struct cannon_enc *enc)
 	unsigned int rate = 1000000;
 	unsigned int joined = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME;
 
-	v4l2_ctrl_handler_init(hdl, 9);
+	v4l2_ctrl_handler_init(hdl, 14);
+	v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+			       V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE, 0,
+			       V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
+	v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN, 0,
+			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	enc->avc_level = v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+						V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 0,
+						V4L2_MPEG_VIDEO_H264_LEVEL_3_1);
+	enc->hevc_level = v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+						 V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
+						 V4L2_MPEG_VIDEO_HEVC_LEVEL_2);
+	enc->hevc_tier = v4l2_ctrl_new_std_menu(hdl, NULL, V4L2_CID_MPEG_VIDEO_HEVC_TIER,
+						V4L2_MPEG_VIDEO_HEVC_TIER_HIGH, 0,
+						V4L2_MPEG_VIDEO_HEVC_TIER_MAIN);
 	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0, 0, 1, 0);
 	enc->gop = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_MPEG_VIDEO_GOP_SIZE,
 				     1, CANNON_GOP_MAX, 1, 1);
