@@ -291,6 +291,47 @@ void cannon_venc_release(bool stuck)
 	mutex_unlock(&session_lock);
 }
 
+/* The second pass reads only the first pass's private output. Never
+ * rotate directly over a producer's shared buffer. */
+static int image_rotate_scaled(const struct transform *t,
+			       const struct transform *first,
+			       void *cpu, dma_addr_t tmp, dma_addr_t dst)
+{
+	struct transform last = *t;
+
+	dma_rmb();
+	if (memchr_inv(cpu + t->dst.sizeimage, 0xa5, SZ_64K))
+		return -EOVERFLOW;
+	last.src = first->dst;
+	last.crop = (struct v4l2_rect){ 0, 0, last.src.width, last.src.height };
+	return image_mdp(&last, tmp, dst);
+}
+
+static int image_direct_split(const struct transform *t,
+			      const struct transform *first,
+			      dma_addr_t src, dma_addr_t dst)
+{
+	size_t size = PAGE_ALIGN(t->dst.sizeimage) + SZ_64K;
+	dma_addr_t tmp;
+	void *cpu;
+	int ret = -ERANGE;
+
+	cpu = dma_alloc_coherent(pool_dev, size, &tmp, GFP_KERNEL);
+	if (!cpu)
+		return -ENOMEM;
+	if (tmp && !upper_32_bits(tmp + size - 1)) {
+		memset(cpu + t->dst.sizeimage, 0xa5, SZ_64K);
+		ret = image_mdp(first, src, tmp);
+		if (ret == t->dst.sizeimage)
+			ret = image_rotate_scaled(t, first, cpu, tmp, dst);
+		else if (ret >= 0)
+			ret = -EOVERFLOW;
+	}
+	if (!quarantined)
+		dma_free_coherent(pool_dev, size, cpu, tmp);
+	return ret;
+}
+
 int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 		     struct vb2_buffer *output)
 {
@@ -337,8 +378,11 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	if (quarantined)
 		return -EIO;
 	borrowed = !!owner;
-	if (borrowed && jpeg)
-		return -EBUSY;
+	/* session_lock also covers VENC submission and power transitions.
+	 * JPEG may borrow its domain between pictures without touching
+	 * reference slots or changing the owner's stream state. */
+	if (borrowed && !pool_dev)
+		return -ENODEV;
 	if (!borrowed) {
 		reset_stream();
 		decode = m2m_decode = live = inter = hevc_stream = vp8_stream =
@@ -351,7 +395,7 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 		}
 	}
 	guard(mutex)(&mdp_engine);
-	if (borrowed && configure) {
+	if (borrowed && !jpeg && configure) {
 		ret = mdp_for_encoder();
 		if (ret)
 			return ret;
@@ -363,21 +407,23 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	/* Capture is always driver-owned. Keep both attachments alive if
 	 * a failed reset leaves DMA running, even after userspace closes.
 	 */
-	if (!split && (!jpeg || IS_ALIGNED(h, 16))) {
+	if (!jpeg || IS_ALIGNED(h, 16)) {
 		memset(dst + t->dst.sizeimage, 0xa5, SZ_64K);
 		if (image_map_plane(&rd, pool_dev, input, t->src.sizeimage, DMA_TO_DEVICE) &&
 		    image_map_plane(&wr, pool_dev, output, t->dst.sizeimage + SZ_64K,
 				    DMA_BIDIRECTIONAL)) {
-			ret = jpeg ? image_jpeg(t, rd.addr, wr.addr, t->dst.sizeimage) :
-				     image_mdp(t, rd.addr, wr.addr);
+			if (jpeg)
+				ret = image_jpeg(t, rd.addr, wr.addr, t->dst.sizeimage);
+			else if (split)
+				ret = image_direct_split(t, &first, rd.addr, wr.addr);
+			else
+				ret = image_mdp(t, rd.addr, wr.addr);
 			if (quarantined)
 				goto retain;
 			image_unmap(&wr);
 			image_unmap(&rd);
 			mem = dst;
 			in = 0;
-			if (ret > 0)
-				image_direct_frames++;
 			goto validate;
 		}
 		image_unmap(&wr);
@@ -411,27 +457,21 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 	ret = jpeg ? image_jpeg(t, bus, bus + in, t->dst.sizeimage) :
 		     image_mdp(split ? &first : t, bus, bus + in);
 	if (split && ret > 0) {
-		struct transform last = *t;
-
-		dma_rmb();
-		if (ret != t->dst.sizeimage ||
-		    memchr_inv(mem + in + t->dst.sizeimage, 0xa5, SZ_64K)) {
+		if (ret != t->dst.sizeimage) {
 			ret = -EOVERFLOW;
 			goto free;
 		}
-		/* The first pass is idle. Reuse its input as final output. */
-		last.src = first.dst;
-		last.crop = (struct v4l2_rect){ 0, 0, last.src.width,
-						last.src.height };
+		/* The first pass is idle. Reuse its private input as output. */
 		memset(mem, 0, t->dst.sizeimage);
 		memset(mem + t->dst.sizeimage, 0xa5, SZ_64K);
-		ret = image_mdp(&last, bus + in, bus);
+		ret = image_rotate_scaled(t, &first, mem + in, bus + in, bus);
 		in = 0;
 	}
 	dma_rmb();
 	if (quarantined) {
 retain:
-		mdp_wedged = !jpeg;
+		if (!jpeg)
+			mdp_wedged = true;
 		__module_get(THIS_MODULE);
 		pr_err("cannon-image: DMA not idle, retaining buffers and power\n");
 		return -EIO;
@@ -448,8 +488,11 @@ validate:
 		    mem[in + ret - 2] != 0xff || mem[in + ret - 1] != 0xd9)
 			ret = -EBADMSG;
 	}
-	if (mem == dst)
+	if (mem == dst) {
+		if (ret > 0)
+			image_direct_frames++;
 		goto close;
+	}
 	if (ret > 0)
 		memcpy(dst, mem + in, ret);
 free:

@@ -35,7 +35,7 @@ HEVC、VP8、VP9、MPEG-2、MPEG-4 和 H.263 解码在驱动内完成。H.264 �
 `Cannon MDP` 和 `Cannon JPEG Encoder` 使用 V4L2 M2M 单平面 MMAP 队列，沿用模块的访问权限，共用视频硬件资源。无需原厂运行库桥接。先设置 OUTPUT 的 NV12 或 NV21 输入，再设置 CAPTURE。输入宽度按 16 像素对齐，高度为偶数。
 
 - JPEG 输出与输入等大，使用 `V4L2_PIX_FMT_JPEG` 和 `V4L2_CID_JPEG_COMPRESSION_QUALITY`，质量映射到四档。读取时使用 `bytesused`。不提供 JPEG 解码。
-- MDP 可输出 NV12 或 NV21。通过 OUTPUT 的 `VIDIOC_S_SELECTION` 设置裁剪，左边界和宽度按 16 对齐，上边界和高度为偶数。通过 `V4L2_CID_ROTATE` 设置 0、90、180 或 270 度，转 90 或 270 度时交换输出宽高。裁剪、缩放、色度转换和旋转可以一次提交。驱动先缩放再旋转，两个硬件步骤共用一对 DMA 缓冲区。
+- MDP 可输出 NV12 或 NV21。通过 OUTPUT 的 `VIDIOC_S_SELECTION` 设置裁剪，左边界和宽度按 16 对齐，上边界和高度为偶数。通过 `V4L2_CID_ROTATE` 设置 0、90、180 或 270 度，转 90 或 270 度时交换输出宽高。裁剪、缩放、色度转换和旋转可以一次提交。驱动先缩放再旋转，中间帧保留在内核专用 DMA 缓冲区。
 - 缩放按裁剪后的输入尺寸和旋转前的输出尺寸优先匹配下表。其余尺寸由驱动动态计算步长、相位和分条重叠区。输入与输出宽度均不超过 3840，宽高需同时缩小或同时放大，每轴输出与输入之比为 1/4 至 2。输出宽高应为偶数。单轴缩放和一轴放大、另一轴缩小暂不支持。
 
 | 输入 | 输出 |
@@ -54,7 +54,7 @@ MDP 和 JPEG 的 OUTPUT 可使用单平面 `V4L2_MEMORY_DMABUF` 导入可 vmap �
 
 例如将 MDP 的 NV12 输出交给 JPEG 时，等待 MDP 出队，用导出的 fd 在 JPEG 的 OUTPUT 入队。等 JPEG 完成并归还输入后才能复用 MDP 缓冲区。应用负责跨设备同步，提交期间不能并发读写。不支持同一缓冲区原地处理。
 
-两端 IOVA 连续、地址对齐且可在 32 位寻址范围内访问时，单步 MDP 和高度为 16 倍数的 JPEG 可以直接访问队列。组合缩放旋转、JPEG 补行或映射不合适时，使用内部缓冲区。可通过 `/sys/module/cannon_video/parameters/image_direct_frames` 查看硬件直连完成次数。JPEG 与视频会话仍互斥。
+两端 IOVA 连续、地址对齐且可在 32 位寻址范围内访问时，MDP（包括缩放加旋转）和高度为 16 倍数的 JPEG 可以直接访问队列。组合缩放旋转只需一帧额外的中间存储。JPEG 补行或映射不合适时，使用内部缓冲区。可通过 `/sys/module/cannon_video/parameters/image_direct_frames` 查看硬件直连完成次数。JPEG 可在视频会话内借用 DMA 映射域，与 VENC 按帧串行使用 LARB7，无需关闭视频队列。
 
 ### H.264 和 HEVC 共享输入
 
