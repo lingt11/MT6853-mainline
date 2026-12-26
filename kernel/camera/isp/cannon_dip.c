@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* MT6853 DIP1 power and DMA FIFO controller. No command queue submission. */
+#include <linux/clk.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/module.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+
+#define DIP_START	0x1000
+#define LARB_PORT(n)	(0x380 + (n) * 4)
+#define LARB_BANK	GENMASK(15, 8)
+#define LARB_MMU	BIT(0)
+
+/* The DIP1 master only owns these LARB9 clients. */
+static const u8 dip_ports[] = { 0, 1, 2, 3, 8, 9 };
+
+/* MT6853 IMGI and IMG3O Y/CbCr FIFO controls. Never write buffer
+ * addresses, CQ descriptors, interrupt status or the trigger here. */
+static const struct {
+	u16 offset;
+	u32 value;
+} dip_fifo[] = {
+	{ 0x218, 0x80000100 }, { 0x21c, 0x01000100 }, { 0x220, 0x00ab008b },
+	{ 0x8a8, 0x80000080 }, { 0x8ac, 0x00800080 }, { 0x8b0, 0x00550045 },
+	{ 0x918, 0x80000040 }, { 0x91c, 0x00400040 }, { 0x920, 0x002b0023 },
+};
+
+struct cannon_dip {
+	void __iomem *base;
+	void __iomem *larb;
+	struct clk *clk;
+	u32 saved[ARRAY_SIZE(dip_fifo)];
+};
+
+static void dip_restore(struct cannon_dip *dip)
+{
+	for (int i = ARRAY_SIZE(dip_fifo) - 1; i >= 0; i--)
+		writel(dip->saved[i], dip->base + dip_fifo[i].offset);
+	readl(dip->base + dip_fifo[0].offset);
+}
+
+/* mtk_iommu creates a runtime PM supplier link to LARB9. */
+static int dip_resume(struct device *dev)
+{
+	struct cannon_dip *dip = dev_get_drvdata(dev);
+	int ret;
+
+	for (int i = 0; i < ARRAY_SIZE(dip_ports); i++) {
+		u32 port = readl(dip->larb + LARB_PORT(dip_ports[i]));
+
+		if ((port & (LARB_BANK | LARB_MMU)) != LARB_MMU)
+			return -EIO;
+	}
+	ret = clk_prepare_enable(dip->clk);
+	if (ret)
+		return ret;
+	if (readl(dip->base + DIP_START) || readl(dip->larb)) {
+		ret = -EBUSY;
+		goto off;
+	}
+	for (int i = 0; i < ARRAY_SIZE(dip_fifo); i++)
+		dip->saved[i] = readl(dip->base + dip_fifo[i].offset);
+	for (int i = 0; i < ARRAY_SIZE(dip_fifo); i++) {
+		void __iomem *reg = dip->base + dip_fifo[i].offset;
+
+		writel(dip_fifo[i].value, reg);
+		if (readl(reg) != dip_fifo[i].value) {
+			dip_restore(dip);
+			ret = -EIO;
+			goto off;
+		}
+	}
+	return 0;
+off:
+	clk_disable_unprepare(dip->clk);
+	return ret;
+}
+
+static int dip_suspend(struct device *dev)
+{
+	struct cannon_dip *dip = dev_get_drvdata(dev);
+
+	if (readl(dip->base + DIP_START))
+		return -EBUSY;
+	dip_restore(dip);
+	clk_disable_unprepare(dip->clk);
+	return 0;
+}
+
+static int dip_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct iommu_fwspec *spec = dev_iommu_fwspec_get(dev);
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct platform_device *larb;
+	struct device_node *np;
+	struct resource *res;
+	struct cannon_dip *dip;
+	int ret;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!of_machine_is_compatible("xiaomi,cannon") || !dev->pm_domain ||
+	    !res || res->start != 0x15021000 || resource_size(res) != 0xc000 ||
+	    !domain || !iommu_is_dma_domain(domain) || !spec ||
+	    spec->num_ids != ARRAY_SIZE(dip_ports))
+		return -ENODEV;
+	for (int i = 0; i < ARRAY_SIZE(dip_ports); i++)
+		if (spec->ids[i] != (9 << 5 | dip_ports[i]))
+			return -EINVAL;
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	dip = devm_kzalloc(dev, sizeof(*dip), GFP_KERNEL);
+	if (!dip)
+		return -ENOMEM;
+	dip->base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(dip->base))
+		return PTR_ERR(dip->base);
+	dip->clk = devm_clk_get(dev, "dip");
+	if (IS_ERR(dip->clk))
+		return dev_err_probe(dev, PTR_ERR(dip->clk), "DIP clock\n");
+	np = of_parse_phandle(dev->of_node, "mediatek,larb", 0);
+	if (!np)
+		return -EINVAL;
+	larb = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!larb)
+		return -EPROBE_DEFER;
+	res = platform_get_resource(larb, IORESOURCE_MEM, 0);
+	ret = -EINVAL;
+	if (!res || res->start != 0x1502e000 || resource_size(res) < SZ_4K)
+		goto put;
+	ret = -EPROBE_DEFER;
+	if (!larb->dev.driver || !larb->dev.pm_domain)
+		goto put;
+	dip->larb = devm_ioremap(dev, res->start, SZ_4K);
+	ret = dip->larb ? 0 : -ENOMEM;
+put:
+	platform_device_put(larb);
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, dip);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
+	ret = pm_runtime_put_sync_suspend(dev);
+	return ret < 0 ? ret : 0;
+}
+
+static const struct dev_pm_ops dip_pm = {
+	RUNTIME_PM_OPS(dip_suspend, dip_resume, NULL)
+};
+
+static const struct of_device_id dip_match[] = {
+	{ .compatible = "mediatek,mt6853-dip" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, dip_match);
+
+static struct platform_driver dip_driver = {
+	.probe = dip_probe,
+	.driver = {
+		.name = "cannon-dip",
+		.of_match_table = dip_match,
+		.pm = &dip_pm,
+	},
+};
+module_platform_driver(dip_driver);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("MT6853 DIP1 runtime power and DMA FIFO control");

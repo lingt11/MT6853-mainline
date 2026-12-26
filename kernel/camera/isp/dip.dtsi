@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Include after mt6853-video.dtsi and isp-pm.dtsi. */
+/ {
+	img_larb9: larb@1502e000 {
+		compatible = "mediatek,mt6853-smi-larb";
+		reg = <0 0x1502e000 0 0x1000>;
+		mediatek,larb-id = <9>;
+		mediatek,smi = <&smi_common>;
+		clocks = <&topckgen 6>, <&img1_cg 0>;
+		clock-names = "apb", "smi";
+		power-domains = <&disp_pm 4>;
+	};
+
+	img_larb11: larb@1582e000 {
+		compatible = "mediatek,mt6853-smi-larb";
+		reg = <0 0x1582e000 0 0x1000>;
+		mediatek,larb-id = <11>;
+		mediatek,smi = <&smi_common>;
+		clocks = <&topckgen 7>, <&img2_cg 0>;
+		clock-names = "apb", "smi";
+		power-domains = <&disp_pm 5>;
+	};
+
+	dip: image-processor@15021000 {
+		compatible = "mediatek,mt6853-dip";
+		reg = <0 0x15021000 0 0xc000>;
+		interrupts = <0 346 4>;
+		power-domains = <&disp_pm 4>;
+		clocks = <&img1_cg 2>;
+		clock-names = "dip";
+		mediatek,larb = <&img_larb9>;
+		/* L9: IMGI, IMGBI, DMGI, DEPI, CRZO and IMG3O. */
+		iommus = <&iommu0 288>, <&iommu0 289>, <&iommu0 290>,
+			 <&iommu0 291>, <&iommu0 296>, <&iommu0 297>;
+	};
+};
+
+&iommu0 {
+	mediatek,larbs = <&larb0>, <&larb1>, <&cam_larb13>, <&vlarb4>,
+			 <&vlarb7>, <&img_larb9>, <&img_larb11>;
+};

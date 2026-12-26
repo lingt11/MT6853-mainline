@@ -27,4 +27,10 @@ NV12 队列为 HEVC 末尾色度行预留空间。有效尺寸和 bytesused 保�
 
 在 cam-pm.patch 和 [mt6853-video.patch](../video/mt6853-video.patch) 之后应用 [isp-pm.patch](isp-pm.patch)，将 [isp-pm.dtsi](isp-pm.dtsi) 合入同一设备树。ISP 和 ISP2 对应显示域的子域 4 和 5。两组门控都使用 img1_sel 作为父时钟，ISP2 的电源时钟使用 img2_sel。ISP 使用 MM_2 两步总线保护，ISP2 只操作 SRAM 隔离。电源域默认关闭。
 
-这部分只提供电源和时钟。DIP 的 DMA 端口、RAW10 输入、去马赛克及 NV12 输出尚未接入，当前采集仍使用 CAMSV 和内核软件转换。
+在相机和视频 SMI 补丁之后应用 [dip-smi.patch](isp/dip-smi.patch)，最后合入 [dip.dtsi](isp/dip.dtsi)，保留已有的显示、相机和视频 LARB 列表。使用下列命令单独构建 DIP 模块。
+
+```sh
+make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
+```
+
+MT6853 仅启用一个 DIP。LARB9 对应 IMGI、IMGBI、DMGI、DEPI、CRZO 和 IMG3O，LARB11 仅配置总线。模块检查 32 位 DMA 地址域、端口翻译和空闲状态，上电设置 IMGI 与 IMG3O 的 FIFO，挂起时恢复寄存器。未提交图像任务。当前 RAW10 到 NV12 或 YUYV 仍由 CAMSV 和内核软件转换完成。
