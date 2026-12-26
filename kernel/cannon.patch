@@ -505,8 +505,8 @@
  	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
  
  	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
-+	/* The phone uses the PMIC for cable detection. This diagnostic image
-+	 * runs only while cabled, in peripheral mode, with no VBUS sourcing. */
++	/* The PMIC owns cable detection and VBUS control.
++	 * Set the USB2 PHY up for peripheral mode. */
 +	if (of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy")) {
 +		dev_info(tphy->dev, "cannon before dtm0=%x dtm1=%x phy1=%x\n",
 +			 readl(com + 0x68), readl(com + 0x6c),
@@ -568,76 +568,6 @@
  	reset_node = of_find_compatible_node(NULL, NULL,
  					     "ti,syscon-reset");
  	if (!reset_node) {
---- a/drivers/soc/mediatek/Makefile
-+++ b/drivers/soc/mediatek/Makefile
-@@ -9,3 +9,5 @@
- obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
- obj-$(CONFIG_MTK_SVS) += mtk-svs.o
- obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
-+
-+obj-$(CONFIG_ARCH_MEDIATEK) += cannon-check.o
---- /dev/null
-+++ b/drivers/soc/mediatek/cannon-check.c
-@@ -0,0 +1,59 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/* Read-only MT6853 boot state for the cannon diagnostic kernel. */
-+#include <linux/init.h>
-+#include <linux/io.h>
-+#include <linux/iopoll.h>
-+#include <linux/of.h>
-+
-+static int __init cannon_check_gpu(void)
-+{
-+	static const u16 regs[] = {0x8, 0xa, 0x1708, 0x1726, 0x1728, 0x172e,
-+				   0x1f2e, 0x1f32, 0x1f36, 0x1b4a};
-+	void __iomem *p;
-+	unsigned int i;
-+	u32 v, data;
-+
-+	if (!of_machine_is_compatible("xiaomi,cannon"))
-+		return 0;
-+	p = ioremap(0x10006000, 0x1000);
-+	if (!p)
-+		return -ENOMEM;
-+	pr_info("cannon-gpu: SPM %08x %08x MFG0/1/2/3/5 %x %x %x %x %x\n",
-+		readl(p+0x16c), readl(p+0x170), readl(p+0x308), readl(p+0x30c),
-+		readl(p+0x310), readl(p+0x314), readl(p+0x31c));
-+	iounmap(p);
-+	p = ioremap(0x1000c000, 0x1000);
-+	if (!p)
-+		return -ENOMEM;
-+	pr_info("cannon-gpu: PLL %x %x %x\n", readl(p+0x268), readl(p+0x26c), readl(p+0x274));
-+	iounmap(p);
-+	p = ioremap(0x10000000, 0x1000);
-+	if (!p)
-+		return -ENOMEM;
-+	pr_info("cannon-gpu: CLK_CFG_4 %x\n", readl(p+0x50));
-+	iounmap(p);
-+	/* This test tree has no other PWRAP client. Never issue a PMIC write. */
-+	p = ioremap(0x10026000, 0x1000);
-+	if (!p)
-+		return -ENOMEM;
-+	v = readl(p+0xca8);
-+	pr_info("cannon-gpu: PMIF status %x\n", v);
-+	if (!(v & BIT(15)))
-+		goto done;
-+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
-+		if (readl_poll_timeout(p+0xca8, v, !(v & 14), 10, 1000))
-+			break;
-+		writel(regs[i], p+0xc80);
-+		if (readl_poll_timeout(p+0xca8, v, (v & 14) == 12, 10, 1000))
-+			break;
-+		data = readl(p+0xc94) & 0xffff;
-+		writel(1, p+0xca4);
-+		pr_info("cannon-gpu: pmic %04x=%04x\n", regs[i], data);
-+		if (!i && data != 0x5930)
-+			break;
-+	}
-+done:
-+	iounmap(p);
-+	return 0;
-+}
-+late_initcall_sync(cannon_check_gpu);
 --- a/sound/soc/codecs/mt6359.c
 +++ b/sound/soc/codecs/mt6359.c
 @@ -1037,6 +1037,244 @@
@@ -8017,7 +7947,7 @@
 +				/* The first rail may have been enabled. */
 +				if (bias_enable(0, 3))
 +					dev_warn(&ctx->dsi->dev,
-+						 "panel bias rollback failed\n");
++						 "panel bias could not be restored\n");
 +			}
 +		}
  	}

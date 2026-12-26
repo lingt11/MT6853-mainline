@@ -1,34 +1,24 @@
-# Redmi Note 9 5G · MT6853 mainline
+# Redmi Note 9 5G · MT6853 Linux
 
-为 Redmi Note 9 5G（代号 `cannon`）提供 Linux 主线内核补丁、设备驱动和 Arch Linux ARM 启动支持。
+本仓库维护 Redmi Note 9 5G（代号 `cannon`）的主线内核移植和 Arch Linux ARM 系统支持。硬件配置以本机板型和模组为准。
 
-## 仓库内容
+| 目录 | 内容 |
+| --- | --- |
+| [kernel](kernel/) | 内核补丁、配置、设备树、设备驱动和构建工具 |
+| [userspace](userspace/) | initramfs、Arch 启动脚本、systemd 单元、设备服务和应用工具 |
 
-- [kernel](kernel/) 提供内核补丁、配置和设备树。外置驱动按硬件类别存放在仓库根目录。
-- [ramdisk](ramdisk/) 和 [arch](arch/) 提供早期启动脚本、根文件系统挂载和模块加载工具。
-- [cannon-support](cannon-support/) 提供 Wi-Fi、音频、USB 桥接和 zram 等用户态支持。
-- kbase分支兼容steam
+## 硬件支持
 
-## 已适配功能
+- **显示与输入**　内屏、背光、触控、侧键、[Mali-G57 / Panfrost](kernel/gpu/)、[红外发射](kernel/ir/)
+- **电源和存储**　调频、温控、RTC、[电量计](kernel/gauge/)、[充电](kernel/charge/)、[通知灯](kernel/charge/WHITE.md)、UFS 和 [microSD 控制器](kernel/sd/)
+- **连接**　Wi-Fi、蓝牙、USB 音频与网络、[OTG](kernel/charge/OTG.md)、[GNSS](kernel/gnss/) 和 [FM](kernel/fm/)
+- **音频和传感器**　[扬声器、听筒、麦克风与耳机](kernel/audio/machine/)，[光线、接近、地磁、加速度和陀螺仪](kernel/sensors/)
+- **影像**　[主摄、前摄、超广角和微距](kernel/camera/)分时采集，[后置灯](kernel/charge/FLASH.md)和 [V4L2 视频编解码](kernel/video/)
 
-- **显示与输入**　背光、内屏、触控、侧键已适配
-- **通知灯**　[白色指示灯](charge/WHITE.md)支持三档亮度，已验证寄存器回读
-- **红外**　支持 LIRC 红外发送和常用遥控协议，见 [红外说明](ir/README.md)
-- **存储**　[MicroSD 控制器](sd/README.md)已注册，插卡读写待验证
-- **网络与 USB**　Wi-Fi、蓝牙、USB 设备模式和 [USB OTG 主机控制](charge/OTG.md)
-- **卫星定位**　[GNSS 实验驱动](gnss/)已验证供电和天线控制，支持标准 NMEA 串口输出，实地定位待验证
-- **音频**　内置扬声器、麦克风和听筒路由已接入，[3.5 mm 耳机](audio/machine/README.md)已接入插拔检测与输出路由，待实物验证
-- **FM 收音机**　[MT6631](fm/) 支持 V4L2 接收调谐和独立 ALSA 数字音频输入
-- **电源管理**　调频、充电已适配
-- **gpu**已适配
-- **传感器**通过硬件 SPI 和 I²C 接入，支持环境光、接近检测、地磁、加速度和陀螺仪的 [IIO 原始读数](sensors/README.md)
-- **视频**　[V4L2 M2M](video/) 支持 H.264、HEVC 连续硬编码和 H.264、HEVC、VP8、VP9、MPEG-2、MPEG-4 Visual、H.263 硬解码，另支持 [AV1 软件编解码](video/#av1-软件编解码)
-- **摄像头**主摄、前摄、OV8856 超广角与 HI259 微距支持 V4L2 720p YUYV / NV12 分时采集，闪光灯已适配
-- **因为手里的机器电池、wifi等元件老化，有部分特殊处理**
+[基带](kernel/modem/)仅解析启动交接信息，尚未提供蜂窝网络。独立的 [kbase 分支](https://github.com/lingt11/MT6853-mainline/tree/experiment/cannon-kbase) 包含另一套 GPU 支持。
 
-## 构建与部署
+## 构建顺序
 
-1. 自备主线内核源码、厂商 Wi-Fi 源码及固件和 Arch Linux ARM 根文件系统。
-2. 应用 `kernel/cannon.patch`，使用 `kernel/cannon.config` 和 LLVM 构建 ARM64 内核及设备树。用同一内核构建目录编译所有外置模块。
-3. 当前启动只支持 userdata 中的 Arch 根文件系统；按 [Arch 部署说明](arch/README.md) 生成启动脚本并安装模块，再安装[用户态支持包](cannon-support/README.md)。
-4. 同步 initramfs 和根文件系统中的模块，打包 boot 镜像。压缩后的 initramfs 长度须与镜像头及设备树中的地址范围一致。
+1. 准备对应的 Linux 源码、LLVM 和 Rust 工具链、厂商连接驱动源码、本机固件及 Arch Linux ARM 根文件系统。
+2. 按[内核说明](kernel/README.md)组合补丁和设备树，用同一构建目录生成内核与外置模块。
+3. 按[用户态说明](userspace/README.md)准备启动文件、模块目录和所需服务。同步 initramfs 和根文件系统中的同名模块，按最终压缩长度设置内嵌设备树的 initrd 地址和 boot 镜像头。

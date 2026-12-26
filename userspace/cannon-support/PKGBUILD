@@ -1,0 +1,30 @@
+# Maintainer: local Cannon device support
+pkgname=cannon-support
+pkgver=0.2.0
+pkgrel=4
+pkgdesc="Cannon MT6853 userland support: Wi-Fi bring-up, audio, USB bridge, zram, helpers and UCM2"
+arch=('any')
+license=('custom')
+depends=('alsa-lib' 'alsa-ucm-conf' 'bash' 'coreutils' 'gawk' 'iproute2' 'kmod' 'pipewire' 'python' 'systemd' 'util-linux' 'wireplumber')
+optdepends=('networkmanager: Wi-Fi association and DHCP' 'bluez: Bluetooth' 'upower: battery reporting')
+install=cannon-support.install
+backup=('etc/cannon/usb-audio-bridge.conf' 'etc/wireplumber/wireplumber.conf.d/50-cannon-ucm.conf' 'etc/systemd/system/usb-audio-bridge.service.d/20-uac2.conf' 'etc/systemd/system/cannon-bluetooth.service.d/10-wifi.conf')
+source=("${pkgname}-${pkgver}-src.tar.gz")
+sha256sums=('87e737d219d23122989c29c207cd9e5f4d1ee07d4ad9034d11ae299e4985c7d3')
+options=('!strip')
+
+package() {
+  local f src="$srcdir/cannon-support-$pkgver/files"
+  for f in wifi-bringup cannon-audio usb-audio-bridge zram mac clock usb-irq cannon-preflight; do
+    install -Dm755 "$src/usr/lib/cannon/$f" "$pkgdir/usr/lib/cannon/$f"
+  done
+  for f in cannon-wifi.service cannon-audio.service cannon-zram.service usb-audio-bridge.service cannon-usb-irq.service; do
+    install -Dm644 "$src/usr/lib/systemd/system/$f" "$pkgdir/usr/lib/systemd/system/$f"
+  done
+  install -Dm644 "$src/etc/cannon/usb-audio-bridge.conf" "$pkgdir/etc/cannon/usb-audio-bridge.conf"
+  install -Dm644 "$src/etc/systemd/system/usb-audio-bridge.service.d/20-uac2.conf" "$pkgdir/etc/systemd/system/usb-audio-bridge.service.d/20-uac2.conf"
+  install -Dm644 "$src/etc/systemd/system/cannon-bluetooth.service.d/10-wifi.conf" "$pkgdir/etc/systemd/system/cannon-bluetooth.service.d/10-wifi.conf"
+  install -Dm644 "$src/etc/wireplumber/wireplumber.conf.d/50-cannon-ucm.conf" "$pkgdir/etc/wireplumber/wireplumber.conf.d/50-cannon-ucm.conf"
+  install -Dm644 "$src/usr/share/alsa/ucm2/conf.d/cannon-mt6359/cannon-mt6359.conf" "$pkgdir/usr/share/alsa/ucm2/conf.d/cannon-mt6359/cannon-mt6359.conf"
+  install -Dm644 "$src/usr/share/alsa/ucm2/conf.d/cannon-mt6359/HiFi.conf" "$pkgdir/usr/share/alsa/ucm2/conf.d/cannon-mt6359/HiFi.conf"
+}

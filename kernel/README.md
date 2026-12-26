@@ -1,0 +1,30 @@
+# 内核与设备驱动
+
+本目录包含 Linux 7.4 移植所需的差异文件和外置模块。构建时所需的寄存器表生成器、固件提取工具与驱动放在一起。手机上运行的服务和脚本见 [userspace](../userspace/)。
+
+## 内核构建
+
+在 Linux 源码目录应用 [cannon.patch](cannon.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+
+从仓库根目录构建外置模块。令 `KDIR` 指向已完整构建的内核目录，`VENDOR_SRC` 指向含 `drivers/misc/mediatek` 的厂商源码根目录。两者都用绝对路径。
+
+```sh
+export ARCH=arm64 LLVM=1
+make -C "$KDIR" M="$PWD/kernel/wifi/pmic" VENDOR_SRC="$VENDOR_SRC" modules
+make -C "$KDIR" M="$PWD/kernel/gauge" \
+  KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules
+```
+
+触控固件和 GPU 覆盖层需要先生成 C 头文件。从仓库根目录调用各自的构建脚本即可。
+
+```sh
+bash kernel/input/build-modules.sh "$KDIR"
+bash kernel/gpu/build-modules.sh "$KDIR"
+```
+
+## 依赖顺序
+
+- PMIC 导出电量计与相机供电使用的符号。[充电驱动](charge/)还负责 MT6360 上的灯、OTG 和卡槽供电。
+- [Wi-Fi](wifi/) 和 [蓝牙](bt/) 依赖厂商连接栈。[GNSS](gnss/) 与 [FM](fm/) 需要在同一次 WMT 构建中启用对应功能。
+- [传感器](sensors/)的硬件总线也为[音频功放](audio/amp/)提供 I²C6，先注册总线，再加载功放。
+- [相机接收端](camera/rx/)与[视频编解码](video/)依赖整机设备树中的电源域、时钟及内存映射。设备树和模块需成套部署。

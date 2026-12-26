@@ -1,0 +1,349 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#define HD_BYTES (1600U * 720)
+struct hd_buffer {
+	struct vb2_v4l2_buffer vb;
+	struct list_head link;
+};
+
+#include "yuyv.h"
+static DEFINE_MUTEX(stream_lock);
+static struct cannon_node *source;
+static struct hd_buffer *pending;
+static u8 *scratch;
+static bool cancelled;
+#include "autofocus.h"
+
+static struct hd_buffer *next_buffer(struct cannon_node *n)
+{
+	struct hd_buffer *b;
+
+	spin_lock(&n->qlock);
+	b = list_first_entry_or_null(&n->queued, struct hd_buffer, link);
+	if (b)
+		list_del(&b->link);
+	spin_unlock(&n->qlock);
+	return b;
+}
+
+static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
+{
+	if (READ_ONCE(cancelled))
+		return -ECANCELED;
+	if (source->wide) {
+		if (pitch != 2048 || bytes != (source->macro ? 2000 : 2040) ||
+		    rows != (source->macro ? 1200 : 1224))
+			return -EINVAL;
+		for (unsigned int y = 0; y < 360; y++) {
+			unsigned int sy = source->macro ? 151 + 2 * ((y * 5 + 2) / 4) :
+				153 + 2 * ((y * 51 + 25) / 40);
+
+			memcpy(scratch + y * 4096, src + sy * 2048, 4096);
+		}
+		return 0;
+	}
+	if (pitch != 1600 || bytes != 1600 || rows != 720)
+		return -EINVAL;
+	/* No user-visible data until the capture path checks the next SOF. */
+	memcpy(scratch, src, HD_BYTES);
+	return 0;
+}
+
+static int publish_hd(u32 frame, u64 stamp)
+{
+	struct hd_buffer *b = next_buffer(source);
+	struct vb2_buffer *vb;
+	u8 *dst;
+
+	if (!b)
+		return standard ? 0 : -ENOBUFS;
+	pending = b;
+	vb = &b->vb.vb2_buf;
+	dst = vb2_plane_vaddr(vb, 0);
+	if (!dst)
+		return -EFAULT;
+	if (source->wide)
+		make_wide_yuv(dst, scratch, source->macro, source->pix.pixelformat == V4L2_PIX_FMT_NV12);
+	else if (standard)
+		make_yuv(dst, scratch, source->rear,
+			 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
+	else
+		cannon_pack10(dst, scratch, HD_BYTES / 5);
+	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
+	vb->timestamp = stamp;
+	b->vb.sequence = frame - 1;
+	b->vb.field = V4L2_FIELD_NONE;
+	if (frame == hd_frames) {
+		b->vb.flags |= V4L2_BUF_FLAG_LAST;
+	} else {
+		pending = NULL;
+		vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
+	}
+	return 0;
+}
+
+/* Sample green sites after the DMA copy. For both line times,
+ * prefer multiples of 10 ms under 50 Hz lighting, up to 30 ms.
+ */
+static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
+{
+	const u8 *p = scratch;
+	const u32 step = source->rear ? 1959 : 980;
+	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
+	u16 histogram[64] = {};
+	int ret = 0;
+
+	if (source->rear) {
+		ret = lens_meter(ad, frame);
+		if (ret)
+			return ret;
+	}
+	if (v4l2_ctrl_g_ctrl(source->ae) == V4L2_EXPOSURE_MANUAL) {
+		lines = v4l2_ctrl_g_ctrl(source->exposure);
+		gain = v4l2_ctrl_g_ctrl(source->gain);
+		goto apply;
+	}
+	if ((frame - 1) % 6)
+		return 0;
+	for (u32 y = 0; y < 720; y += 12)
+		for (u32 x = 0; x < 1600; x += 20) {
+			const u8 *q = p + y * 1600 + x;
+			u32 v = q[0] | ((q[1] & 3) << 8);
+
+			histogram[v >> 4]++;
+			sum += v;
+			clipped += v > 985;
+		}
+	mean = sum / 4800;
+	if (source->rear) {
+		/* Protect the brightest 2% without chasing isolated hot pixels. */
+		u32 total = 0, old = line_count * gain_code;
+		int bin = 63;
+
+		while (bin && (total += histogram[bin]) < 96)
+			bin--;
+		goal = min(old * 210 / max(8, (int)mean - 64),
+			   old * 700 / max(8, bin * 16 + 8 - 64));
+		if (clipped >= 96)
+			goal = min(goal, old * 2 / 3);
+		if (abs((int)goal - (int)old) < old / 10)
+			return 0;
+		goal = min(goal, old * 2);
+	} else {
+		if (mean >= 235 && mean <= 330 && clipped < 96)
+			return 0;
+		goal = line_count * gain_code * 210 / max(8, (int)mean - 64);
+		if (clipped >= 96)
+			goal = min(goal, line_count * gain_code * 3 / 4);
+	}
+	goal = clamp(goal, 4U * 32, (3U * step) * 512);
+	lines = min(goal / 32, (3U * step));
+	if (lines >= step)
+		lines = lines / step * step;
+	gain = clamp(DIV_ROUND_CLOSEST(goal, lines), 32U, 512U);
+apply:
+	if (lines == line_count && gain == gain_code)
+		return 0;
+	if (lines != line_count)
+		ret = send_reg(ad, addr, 0x0202, lines, false);
+	if (!ret && gain != gain_code)
+		ret = send_reg(ad, addr, 0x0204, gain, false);
+	if (ret || get_id(ad, addr, 0x0202) != lines || get_id(ad, addr, 0x0204) != gain)
+		return -EIO;
+	line_count = lines;
+	gain_code = gain;
+	return 0;
+}
+
+static void hd_worker(struct work_struct *work)
+{
+	struct cannon_node *n = source;
+	int ret;
+
+	mutex_lock(&camera_lock);
+	if (scene) {
+		line_count = v4l2_ctrl_g_ctrl(n->exposure);
+		gain_code = v4l2_ctrl_g_ctrl(n->gain);
+	}
+	ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
+	if (n->pdev)
+		dev_info(&n->pdev->dev, "HD end exposure=%u gain=%u\n", line_count, gain_code);
+	mutex_unlock(&camera_lock);
+	if (pending) {
+		vb2_buffer_done(&pending->vb.vb2_buf,
+				ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+		pending = NULL;
+	}
+	if (ret && !READ_ONCE(cancelled))
+		vb2_queue_error(&n->queue);
+}
+static DECLARE_WORK(record_work, hd_worker);
+
+static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
+		    unsigned int sizes[], struct device *alloc_devs[])
+{
+	struct cannon_node *n = vb2_get_drv_priv(q);
+
+	if (*np)
+		return *np == 1 && sizes[0] >= n->pix.sizeimage ? 0 : -EINVAL;
+	*np = 1;
+	sizes[0] = n->pix.sizeimage;
+	return 0;
+}
+
+static void hd_enqueue(struct vb2_buffer *vb)
+{
+	struct cannon_node *n = vb2_get_drv_priv(vb->vb2_queue);
+	struct hd_buffer *b = container_of(to_vb2_v4l2_buffer(vb), struct hd_buffer, vb);
+
+	b->vb.flags &= ~V4L2_BUF_FLAG_LAST;
+	spin_lock(&n->qlock);
+	list_add_tail(&b->link, &n->queued);
+	spin_unlock(&n->qlock);
+}
+
+static void hd_return(struct cannon_node *n, enum vb2_buffer_state state)
+{
+	struct hd_buffer *b;
+
+	while ((b = next_buffer(n)))
+		vb2_buffer_done(&b->vb.vb2_buf, state);
+}
+
+static int hd_start(struct vb2_queue *q, unsigned int count)
+{
+	struct cannon_node *n = vb2_get_drv_priv(q);
+
+	mutex_lock(&stream_lock);
+	if (source) {
+		mutex_unlock(&stream_lock);
+		hd_return(n, VB2_BUF_STATE_QUEUED);
+		return -EBUSY;
+	}
+	scratch = vzalloc(n->wide ? 720U * 2048 : HD_BYTES);
+	if (!scratch) {
+		mutex_unlock(&stream_lock);
+		hd_return(n, VB2_BUF_STATE_QUEUED);
+		return -ENOMEM;
+	}
+	source = n;
+	if (standard)
+		init_curve();
+	mutex_unlock(&stream_lock);
+	n->reads = 0;
+	cancelled = false;
+	if (n->wide && cpu_online(6))
+		queue_work_on(6, system_highpri_wq, &record_work);
+	else
+		queue_work(system_highpri_wq, &record_work);
+	return 0;
+}
+
+static void hd_stop(struct vb2_queue *q)
+{
+	struct cannon_node *n = vb2_get_drv_priv(q);
+
+	mutex_lock(&stream_lock);
+	if (source != n) {
+		mutex_unlock(&stream_lock);
+		hd_return(n, VB2_BUF_STATE_ERROR);
+		return;
+	}
+	WRITE_ONCE(cancelled, true);
+	flush_work(&record_work);
+	hd_return(n, VB2_BUF_STATE_ERROR);
+	vfree(scratch);
+	scratch = NULL;
+	source = NULL;
+	mutex_unlock(&stream_lock);
+}
+
+static const struct vb2_ops hd_ops = {
+	.queue_setup = hd_setup,
+	.buf_queue = hd_enqueue,
+	.start_streaming = hd_start,
+	.stop_streaming = hd_stop,
+};
+
+static ssize_t read_hd(struct file *file, char __user *data, size_t len, loff_t *pos)
+{
+	struct cannon_node *n = video_drvdata(file);
+	ssize_t ret;
+
+	if (!len)
+		return 0;
+	if (mutex_lock_interruptible(&n->read_lock))
+		return -ERESTARTSYS;
+	if (len < n->pix.sizeimage)
+		ret = -EMSGSIZE;
+	else if (n->queue.owner == file->private_data && n->reads == hd_frames)
+		ret = 0;
+	else
+		ret = vb2_fop_read(file, data, n->pix.sizeimage, pos);
+	if (ret == n->pix.sizeimage)
+		n->reads++;
+	mutex_unlock(&n->read_lock);
+	return ret;
+}
+
+static const struct v4l2_file_operations hd_fops = {
+	.owner = THIS_MODULE, .open = v4l2_fh_open, .release = vb2_fop_release,
+	.read = read_hd, .mmap = vb2_fop_mmap, .poll = vb2_fop_poll,
+	.unlocked_ioctl = video_ioctl2,
+};
+
+static int hd_interval(struct file *file, void *priv, struct v4l2_frmivalenum *v)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	if (v->index || v->width != 1280 || v->height != 720 ||
+	    !supported_pix(n, v->pixel_format))
+		return -EINVAL;
+	v->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	v->discrete = (struct v4l2_fract){1, 30};
+	return 0;
+}
+
+static int hd_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
+{
+	p->parm.capture = (struct v4l2_captureparm) {
+		.capability = V4L2_CAP_TIMEPERFRAME,
+		.timeperframe = {1, 30},
+	};
+	return 0;
+}
+
+static int hd_init(struct cannon_node *n)
+{
+	mutex_init(&n->queue_lock);
+	mutex_init(&n->read_lock);
+	spin_lock_init(&n->qlock);
+	INIT_LIST_HEAD(&n->queued);
+	n->queue = (struct vb2_queue) {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.io_modes = VB2_MMAP | VB2_READ,
+		.drv_priv = n, .buf_struct_size = sizeof(struct hd_buffer),
+		.ops = &hd_ops, .mem_ops = &vb2_vmalloc_memops,
+		.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE,
+		.lock = &n->queue_lock, .dev = &n->pdev->dev,
+		.max_num_buffers = 32, .min_queued_buffers = 1, .min_reqbufs_allocation = 8,
+	};
+	n->ioctl = cannon_ioctl;
+	n->ioctl.vidioc_enum_frameintervals = hd_interval;
+	n->ioctl.vidioc_g_parm = hd_parm;
+	n->ioctl.vidioc_s_parm = hd_parm;
+	n->ioctl.vidioc_reqbufs = vb2_ioctl_reqbufs;
+	n->ioctl.vidioc_create_bufs = vb2_ioctl_create_bufs;
+	n->ioctl.vidioc_prepare_buf = vb2_ioctl_prepare_buf;
+	n->ioctl.vidioc_remove_bufs = vb2_ioctl_remove_bufs;
+	n->ioctl.vidioc_querybuf = vb2_ioctl_querybuf;
+	n->ioctl.vidioc_qbuf = vb2_ioctl_qbuf;
+	n->ioctl.vidioc_dqbuf = vb2_ioctl_dqbuf;
+	n->ioctl.vidioc_streamon = vb2_ioctl_streamon;
+	n->ioctl.vidioc_streamoff = vb2_ioctl_streamoff;
+	n->vdev.ioctl_ops = &n->ioctl;
+	n->vdev.device_caps |= V4L2_CAP_STREAMING;
+	n->vdev.queue = &n->queue;
+	n->vdev.fops = &hd_fops;
+	n->vdev.lock = &n->queue_lock;
+	return vb2_queue_init(&n->queue);
+}
