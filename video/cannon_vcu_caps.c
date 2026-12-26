@@ -522,8 +522,12 @@ static int __init start(void)
 			return -EINVAL;
 		hevc_fetch = hevc_frame = true;
 	}
-	if (hevc_fetch)
-		return hevc_fetch_init();
+	if (hevc_fetch) {
+		ret = hevc_fetch_init();
+		if (!ret && hevc_stream && mdp && mdp_open())
+			pr_info("cannon-mdp: unavailable, using CPU conversion\n");
+		return ret;
+	}
 	if (hevc_frame)
 		return -EINVAL;
 	if (hevc_probe && (!decode || live || m2m_decode || frames || height != 240))
@@ -604,6 +608,7 @@ static int __init start(void)
 static void __exit stop(void)
 {
 	if (hevc_fetch) {
+		mdp_report();
 		if (dec_shutdown())
 			pool_close();
 		return;

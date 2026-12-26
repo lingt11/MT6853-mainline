@@ -468,7 +468,7 @@ make -C "$KDIR" M="$front" cannon_hevc.ko
 
 用 `python3 hevc_video.py --bframes-ts > test.ts` 生成带时间戳的 1920×1080 Main 8-bit 测试片，含 1 张 IDR、3 张 P 和 3 张 B。用上面的 FFmpeg 命令解码，去掉 `-c:v hevc_v4l2m2m` 可取得软解对照。真机实测 7 帧输出顺序及 NV12 校验值与软件解码一致。原有不带参数的生成命令仍输出编译用测试头文件。
 
-HEVC 帧模式采用独立的 81.75 MiB DMA 区，包含四组参考图、一个非参考 B 帧槽、运动矢量、取码区和保护区。1080p 参考图按 1920×1088 分配。宽度不小于 960 时，四个分块按 MM21 行边界并行转换，只交付可见区域。该优化只作用于运行时 HEVC 节点。持续帧率及长时间温控尚未验证。
+HEVC 帧模式采用独立的 81.75 MiB DMA 区，包含四组参考图、一个非参考 B 帧槽、运动矢量、取码区和保护区。1080p 参考图按 1920×1088 分配。CPU 回退时，宽度不小于 960 的图像按 MM21 行边界分为四块并行转换，只交付可见区域。该优化只作用于运行时 HEVC 节点。持续帧率及长时间温控尚未验证。
 
 ### 4K、双 B 帧和桌面接入
 
@@ -477,6 +477,16 @@ HEVC 帧模式采用独立的 81.75 MiB DMA 区，包含四组参考图、一个
 桌面接入依赖已有的 `cannon-v4l2.service` 和 `/opt/cannon-player/vdec` 目录锁。将上述两个模块及 `hevc-broker.py` 放入 root 所有、权限 0700 的 `/opt/cannon-player/hevc`。将 `cannon-hevc.service` 放入系统单元目录，重载 systemd 后启用该服务。将 `cannon-mpv.conf` 的三项合并到桌面账号的 mpv 配置。仅用与运行内核匹配的模块。不要与独立测试节点同时加载。
 
 服务常驻前端。桌面账号 qq 请求 HEVC 格式时，代理与 H.264 共用互斥锁，按需装载后端，关闭后确认空闲再卸载。硬件忙或不支持时交由 mpv 软件解码。真机已用无窗口 mpv 验证支持的双 B 帧片源和不支持的三 B 帧片源。该授权覆盖账号下所有进程，视频与显示共用 DMA 域，异常码流仍可能造成内存损坏或卡机。仅对可信内容启用。停用时先关闭播放器，执行 `systemctl disable --now cannon-hevc.service` 并将 mpv 的 `hwdec-codecs` 恢复为 `h264`。
+
+### HEVC 的 MDP 硬件转换
+
+`cannon_vcu_caps.ko hevc_stream=1` 默认使用 MT6853 MDP 将解码器输出的 MM21 分块图像转换为线性 NV12。原有 HEVC 节点、代理和播放器配置不变。只需更新 `/opt/cannon-player/hevc/cannon_vcu_caps.ko`，下一次按需加载时生效。单独加载时加 `mdp=0` 可强制使用 CPU 转换。
+
+- RDMA0 每条读取至多 512 列，裁掉底部填充。WROT0 直接写入驱动分配的 V4L2 CAPTURE 页，无需整帧中转。只处理原尺寸的 8 位 HEVC，未开放独立转换节点。
+- 此实现适用于 Cannon 当前设备树。要求 MDPSYS 空闲、LARB2 读写端口已启用地址翻译、与解码器共享同一 M4U 地址域。只映射当前输出缓冲区和保护页，逐段确认 IOVA 连续。保护页无法提供独立 DMA 域的隔离。
+- 电压、时钟、端口或映射不符合要求时回退到 CPU。转换超时后先复位并检查空闲。若无法确认停机，保留模块、映射和电源，停止后续提交，此时应重启，勿强制卸载。
+- 后端加载时可读取 `/sys/module/cannon_vcu_caps/parameters/` 下的 `mdp_frames`、`mdp_fallbacks`、`mdp_us` 和 `mdp_map_us`。卸载后用 `dmesg | grep cannon-mdp` 查看累计硬件转换帧数、转换耗时、映射及检查耗时和 CPU 转换帧数。
+- 上述 1080p 和 4K 两段合成片各 7 帧均通过真机 NV12 全帧校验，未回退 CPU。转换含映射平均约 4.8 和 18.8 毫秒每帧。短片结果不代表持续播放帧率。
 
 ### HEVC 离线样本和真机诊断
 

@@ -4,6 +4,7 @@
  */
 /* The frontend may prepare the next picture while NV12 conversion runs.
  * Wait for the reader before reusing its slot or changing geometry. */
+#include "hevc_mdp.h"
 static DECLARE_WAIT_QUEUE_HEAD(hevc_readers);
 static unsigned long hevc_converting;
 static struct cannon_slice hevc_prev;
@@ -66,6 +67,10 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 				slice.poc ? !test_bit(slice.slot, &hevc_converting) :
 					    !READ_ONCE(hevc_converting), HZ)) {
 		ret = -ETIMEDOUT;
+		goto fault;
+	}
+	if (READ_ONCE(mdp_wedged)) {
+		ret = -EIO;
 		goto fault;
 	}
 	if (slice.w != width || slice.h != height) {
@@ -154,6 +159,9 @@ static void hevc_copy(unsigned int slot, u8 *dst)
 	u32 i;
 
 	dma_rmb();
+	if (mdp_unpack(slot, dst) || READ_ONCE(mdp_wedged))
+		goto done;
+	mdp_fallbacks++;
 	for (i = 0; i < count; i++) {
 		strip[i].bank = mv_cpu + hevc_pic_offset(slot);
 		strip[i].dst = dst;
@@ -170,6 +178,7 @@ static void hevc_copy(unsigned int slot, u8 *dst)
 			flush_work(&strip[i].work);
 		destroy_work_on_stack(&strip[i].work);
 	}
+done:
 	clear_bit_unlock(slot, &hevc_converting);
 	wake_up_all(&hevc_readers);
 }
