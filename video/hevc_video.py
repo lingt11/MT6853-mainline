@@ -31,15 +31,20 @@ def sequence(w, h, count):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--bframes-ts', action='store_true',
+group = parser.add_mutually_exclusive_group()
+group.add_argument('--bframes-ts', action='store_true',
                     help='write a seven-frame 1080p I/P/B transport stream to stdout')
-if parser.parse_args().bframes_ts:
+group.add_argument('--uhd-ts', action='store_true',
+                   help='write a seven-frame 2160p I/P/B/B transport stream to stdout')
+args = parser.parse_args()
+if args.bframes_ts or args.uhd_ts:
+    size, crf, bframes = ('3840x2160', '38', 2) if args.uhd_ts else ('1920x1080', '30', 1)
     sys.stdout.buffer.write(run(
-        '-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=30',
+        '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=30',
         '-frames:v', '7', '-colorspace', 'bt470bg', '-pix_fmt', 'yuv420p',
-        '-c:v', 'libx265', '-crf', '30', '-x265-params',
+        '-c:v', 'libx265', '-crf', crf, '-x265-params',
         'pools=1:frame-threads=1:log-level=error:info=0:repeat-headers=1:'
-        'wpp=0:bframes=1:b-adapt=0:b-pyramid=0:weightb=0:ref=1:weightp=0:scenecut=0',
+        f'wpp=0:bframes={bframes}:b-adapt=0:b-pyramid=0:weightb=0:ref=1:weightp=0:scenecut=0',
         '-f', 'mpegts'))
     sys.exit(0)
 

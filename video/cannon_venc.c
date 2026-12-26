@@ -23,6 +23,7 @@ MODULE_PARM_DESC(persistent, "Register both directions without powering the VCU"
  * the node must not start the VCU. A generation binds each wakeup to S_FMT.
  */
 static unsigned int desktop_uid, request_id, request_seq, ready_id, request_width, request_height;
+static unsigned int failed_id;
 static DECLARE_WAIT_QUEUE_HEAD(broker_wait);
 module_param(desktop_uid, uint, 0600);
 module_param(request_id, uint, 0400);
@@ -43,12 +44,16 @@ static int set_ready(const char *v, const struct kernel_param *kp)
 	if (!capable(CAP_SYS_ADMIN) || kstrtouint(v, 10, &id) ||
 	    !id || id != READ_ONCE(request_id))
 		return -EINVAL;
-	WRITE_ONCE(ready_id, id);
+	if (kp->arg == &failed_id)
+		WRITE_ONCE(failed_id, id);
+	else
+		WRITE_ONCE(ready_id, id);
 	wake_up_all(&broker_wait);
 	return 0;
 }
 static const struct kernel_param_ops ready_ops = { .set = set_ready };
 module_param_cb(ready_id, &ready_ops, NULL, 0200);
+module_param_cb(failed_id, &ready_ops, &failed_id, 0200);
 
 static bool hevc;
 module_param(hevc, bool, 0400);
@@ -656,7 +661,8 @@ static int enc_open(struct file *file)
 	unsigned int i;
 	int ret;
 
-	if ((hevc || !enc->decode) && !capable(CAP_SYS_ADMIN))
+	if ((hevc || !enc->decode) && !capable(CAP_SYS_ADMIN) &&
+	    !(hevc && persistent && desktop_allowed()))
 		return -EPERM;
 	if (atomic_xchg(&enc->opened, 1))
 		return -EBUSY;
@@ -669,7 +675,17 @@ static int enc_open(struct file *file)
 		atomic_set_release(&enc->opened, 0);
 		return -ENOMEM;
 	}
-	ret = attach_backend(enc);
+	/* A persistent HEVC node always obtains the exclusive broker lease
+	 * through S_FMT, even if another VCU backend happens to be loaded. */
+	if (hevc && persistent) {
+		enc->pool.width = 320;
+		enc->pool.height = 240;
+		enc->pool.bs_size = SZ_1M;
+		enc->pending_size = true;
+		ret = 0;
+	} else {
+		ret = attach_backend(enc);
+	}
 	if (!ret && !enc->backend && !capable(CAP_SYS_ADMIN)) {
 		if (enc->decode && desktop_allowed())
 			enc->pending_size = true;
@@ -791,8 +807,8 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 		if (hevc) {
 			f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 			f->stepwise = (struct v4l2_frmsize_stepwise) {
-				.min_width = 320, .max_width = 1920, .step_width = 64,
-				.min_height = 240, .max_height = 1080, .step_height = 8,
+				.min_width = 320, .max_width = 3840, .step_width = 64,
+				.min_height = 240, .max_height = 2160, .step_height = 8,
 			};
 			return 0;
 		}
@@ -849,7 +865,7 @@ static int try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.colorspace = h == 240 ? V4L2_COLORSPACE_SMPTE170M :
 					  V4L2_COLORSPACE_REC709;
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-		f->fmt.pix.sizeimage = w == 320 && h == 240 ? SZ_64K : SZ_1M;
+		f->fmt.pix.sizeimage = !hevc && w == 320 && h == 240 ? SZ_64K : SZ_1M;
 	} else {
 		f->fmt.pix.bytesperline = w;
 		f->fmt.pix.sizeimage = w * h * 3 / 2;
@@ -865,14 +881,18 @@ static int request_decoder(struct cannon_enc *enc, unsigned int width, unsigned 
 
 	if (!id)
 		id = ++request_seq;
+	WRITE_ONCE(failed_id, 0);
 	WRITE_ONCE(ready_id, 0);
 	WRITE_ONCE(request_width, width);
 	WRITE_ONCE(request_height, height);
 	smp_store_release(&request_id, id);
 	sysfs_notify(&THIS_MODULE->mkobj.kobj, "parameters", "request_id");
-	done = wait_event_killable_timeout(broker_wait, READ_ONCE(ready_id) == id,
+	done = wait_event_killable_timeout(broker_wait, READ_ONCE(ready_id) == id ||
+					   READ_ONCE(failed_id) == id,
 					   msecs_to_jiffies(8000));
-	if (done > 0 && desktop_allowed()) {
+	if (done > 0 && READ_ONCE(failed_id) == id) {
+		ret = -EBUSY;
+	} else if (done > 0 && desktop_allowed()) {
 		ret = attach_backend(enc);
 		if (!ret && (!enc->backend || !enc->pending_size)) {
 			detach_backend(enc);
@@ -899,6 +919,8 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) ||
 		    pix->pixelformat != compressed_format() ||
 		    !cannon_size_ok(pix->width, pix->height))
+			return -EINVAL;
+		if (hevc && (pix->width % 64 || pix->height % 8))
 			return -EINVAL;
 		ret = request_decoder(enc, pix->width, pix->height);
 		if (ret)
@@ -1263,7 +1285,7 @@ static int __init codec_init(void)
 		return -EINVAL;
 	if (hevc)
 		dec_driver.driver.name = "cannon-hevc-m2m";
-	if (persistent && decoder)
+	if (persistent && decoder && !hevc)
 		return -EINVAL;
 	if (!decoder) {
 		ret = platform_driver_register(&cannon_driver);
@@ -1281,7 +1303,7 @@ static int __init codec_init(void)
 	/* v4l2_device_register expects a bound parent when deriving names. */
 	dec_pdev = platform_create_bundle(&dec_driver, dec_probe, NULL, 0, NULL,
 					  0);
-	if (IS_ERR(dec_pdev) && persistent)
+	if (IS_ERR(dec_pdev) && persistent && !decoder)
 		platform_driver_unregister(&cannon_driver);
 	return PTR_ERR_OR_ZERO(dec_pdev);
 }

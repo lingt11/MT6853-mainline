@@ -2,6 +2,10 @@
 /* Trusted HEVC Annex B, one complete picture per V4L2 output buffer.
  * An IDR size change requires CAPTURE renegotiation. No AVC broker.
  */
+/* The frontend may prepare the next picture while NV12 conversion runs.
+ * Wait for the reader before reusing its slot or changing geometry. */
+static DECLARE_WAIT_QUEUE_HEAD(hevc_readers);
+static unsigned long hevc_converting;
 static struct cannon_slice hevc_prev;
 static bool hevc_selected, hevc_fault, hevc_started;
 
@@ -17,14 +21,14 @@ static int hevc_format(unsigned int *w, unsigned int *h, unsigned int *limit)
 		return -ENODEV;
 	*w = hevc_selected ? width : 320;
 	*h = hevc_selected ? height : 240;
-	*limit = SZ_64K;
+	*limit = HEVC_FIFO;
 	return !hevc_selected;
 }
 
 static int hevc_select(unsigned int w, unsigned int h)
 {
-	if (!hevc_stream || hevc_selected || w < 320 || w > 1920 || w % 64 ||
-	    h < 240 || h > 1080 || h % 8)
+	if (!hevc_stream || hevc_selected || w < 320 || w > 3840 || w % 64 ||
+	    h < 240 || h > 2160 || h % 8)
 		return -EINVAL;
 	width = dec_stride = w;
 	height = h;
@@ -40,10 +44,10 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 	struct cannon_slice slice = {};
 	int ret;
 
-	if (!hevc_selected || hevc_fault || !len || len > SZ_64K - 640)
+	if (!hevc_selected || hevc_fault || !len || len > HEVC_FIFO - 640)
 		return -EINVAL;
 	/* Validate an immutable snapshot, including when the input is mmap'ed. */
-	snapshot = kmemdup(src, len, GFP_KERNEL);
+	snapshot = kvmemdup(src, len, GFP_KERNEL);
 	if (!snapshot)
 		return -ENOMEM;
 	au.data = snapshot;
@@ -58,6 +62,12 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 	ret = parse_hevc_au(&au, &slice, &hevc_prev);
 	if (ret)
 		goto out;
+	if (!wait_event_timeout(hevc_readers,
+				slice.poc ? !test_bit(slice.slot, &hevc_converting) :
+					    !READ_ONCE(hevc_converting), HZ)) {
+		ret = -ETIMEDOUT;
+		goto fault;
+	}
 	if (slice.w != width || slice.h != height) {
 		if (slice.poc || slice.w < 320 || slice.h < 240) {
 			ret = -EINVAL;
@@ -87,10 +97,11 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 		goto fault;
 	}
 	pic->kind = slice.is_b ? CANNON_B : slice.poc ? CANNON_P : CANNON_IDR;
-	pic->delay = slice.reorder && slice.poc && !slice.is_b;
-	pic->release = slice.is_b;
+	pic->delay = slice.is_b ? 0 : slice.pending;
+	pic->release = slice.is_b && !slice.pending;
 	pic->slot = slice.slot;
-	pic->drain_bank = true;
+	pic->drain_bank = false;
+	set_bit(slice.slot, &hevc_converting);
 	if (completed < INT_MAX)
 		WRITE_ONCE(completed, completed + 1);
 	ret = width * height * 3 / 2;
@@ -98,7 +109,7 @@ static int hevc_submit(const u8 *src, unsigned int len, bool restart,
 fault:
 	hevc_fault = true;
 out:
-	kfree(snapshot);
+	kvfree(snapshot);
 	return ret;
 }
 
@@ -159,6 +170,8 @@ static void hevc_copy(unsigned int slot, u8 *dst)
 			flush_work(&strip[i].work);
 		destroy_work_on_stack(&strip[i].work);
 	}
+	clear_bit_unlock(slot, &hevc_converting);
+	wake_up_all(&hevc_readers);
 }
 
 const struct cannon_codec_ops cannon_hevc_v1 = {

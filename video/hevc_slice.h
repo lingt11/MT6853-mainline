@@ -14,7 +14,8 @@ static const struct cannon_hevc_au hevc_set[] = {
 
 struct cannon_slice {
 	u32 start, qp;
-	bool wpp, video, filter, reorder, is_b;
+	bool wpp, video, filter, is_b;
+	u8 reorder, pending;
 	u32 w, h, nal, poc, refs, slot, anchor;
 };
 
@@ -65,6 +66,10 @@ static int hevc_sequence(const u8 *d, struct cannon_slice *s)
 		0x65, 0x91, 0x39, 0x24, 0xca, 0xf0, 0x16, 0xa0, 0x40, 0x40,
 		0xa0, 0x80, 0, 0, 0, 0x80, 0, 0, 0x0f, 4
 	};
+	static const u8 double_b[] = {
+		0x65, 0x91, 0x12, 0x49, 0x32, 0xbc, 0x05, 0xa8, 0x10, 0x10,
+		0x28, 0x20, 0, 0, 0, 0x20, 0, 0, 3, 0xc1
+	};
 	const u8 *syntax;
 	u32 syntax_bits;
 	static const u8 pps[] = {0,0,0,1,0x44,1,0xc1,0x72,0xb0,0x22,0x40,
@@ -73,9 +78,12 @@ static int hevc_sequence(const u8 *d, struct cannon_slice *s)
 	struct hevc_bits b = { .data = rbsp, .pos = 4 };
 	u32 i, n = 0;
 
-	s->reorder = !memcmp(d + 25, "\x91\x30\x24", 3);
-	syntax = s->reorder ? reordered : tail;
-	syntax_bits = s->reorder ? 158 : 154;
+	if (!memcmp(d + 25, "\x91\x10\x09", 3))
+		s->reorder = 2;
+	else if (!memcmp(d + 25, "\x91\x30\x24", 3))
+		s->reorder = 1;
+	syntax = s->reorder == 2 ? double_b : s->reorder ? reordered : tail;
+	syntax_bits = s->reorder == 2 ? 160 : s->reorder ? 158 : 154;
 	if (memcmp(d, hevc_idr, 24) || (!s->reorder && memcmp(d + 25, "\xba\x02\x40", 3)) ||
 	    memcmp(d + 28, hevc_idr + 28, 21) || d[49] != d[24] ||
 	    (d[50] & 0xf0) != 0xa0)
@@ -89,8 +97,8 @@ static int hevc_sequence(const u8 *d, struct cannon_slice *s)
 	b.end = n * 8;
 	s->w = hevc_ue(&b);
 	s->h = hevc_ue(&b);
-	if (s->w < 256 || s->w > 1920 || s->w % 64 ||
-	    s->h < 192 || s->h > 1080 || s->h % 8 ||
+	if (s->w < 256 || s->w > 3840 || s->w % 64 ||
+	    s->h < 192 || s->h > 2160 || s->h % 8 ||
 	    b.end - b.pos < syntax_bits || b.end - b.pos >= syntax_bits + 8)
 		return -EOPNOTSUPP;
 	for (i = 0; i < syntax_bits; i++)
@@ -109,11 +117,11 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 	u32 code, bits, bytes = 0, i;
 	int qp, ret;
 
-	if (au->size < 16 || au->size > SZ_64K - 640)
+	if (au->size < 16 || au->size > SZ_1M - 640)
 		return -EINVAL;
 	if (!memcmp(au->data, "\0\0\0\1", 4) &&
 	    (au->data[4] == 2 || !au->data[4]) && au->data[5] == 1) {
-		u32 step = prev->reorder ? 2 : 1;
+		u32 step = prev->reorder + 1;
 		u32 past, future;
 
 		if (!prev->video)
@@ -129,17 +137,17 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 			return -EOPNOTSUPP;
 		s->poc = hevc_bits_get(&b, 8);
 		if (s->is_b) {
-			if (!s->reorder || !prev->poc || prev->is_b ||
-			    s->poc + 1 != prev->poc)
+			if (!prev->pending || s->poc != prev->anchor * step - prev->pending)
 				return -EINVAL;
+			s->pending = prev->pending - 1;
 			s->anchor = prev->anchor;
 			s->slot = 4;
 		} else {
-			if ((s->reorder && prev->poc && !prev->is_b) ||
-			    s->poc != (prev->anchor + 1) * step)
+			if (prev->pending || s->poc != (prev->anchor + 1) * step)
 				return -EINVAL;
 			s->anchor = prev->anchor + 1;
 			s->slot = s->anchor % 4;
+			s->pending = s->reorder;
 		}
 		if (hevc_bits_get(&b, 1))
 			return -EOPNOTSUPP;
@@ -150,10 +158,10 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 			return -EOPNOTSUPP;
 		s->refs = past + future;
 		for (i = 0; i < past; i++)
-			if (hevc_ue(&b) != (s->is_b && !i ? 0 : step - 1) ||
+			if (hevc_ue(&b) != (s->is_b && !i ? s->poc % step - 1 : step - 1) ||
 			    !hevc_bits_get(&b, 1))
 				return -EOPNOTSUPP;
-		if (future && hevc_bits_get(&b, 2) != 3)
+		if (future && (hevc_ue(&b) != s->pending || !hevc_bits_get(&b, 1)))
 			return -EOPNOTSUPP;
 		/* Temporal MVP, SAO, default reference counts, future collocated B. */
 		if (hevc_bits_get(&b, 4) != 14 ||
@@ -161,7 +169,7 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 			return -EOPNOTSUPP;
 	} else {
 		/* Do not strand a delayed P buffer across a new sequence. */
-		if (prev->reorder && prev->poc && !prev->is_b)
+		if (prev->pending)
 			return -EINVAL;
 		if (au->size < 104)
 			return -EINVAL;
