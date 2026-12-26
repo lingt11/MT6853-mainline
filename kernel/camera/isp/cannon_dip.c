@@ -97,6 +97,17 @@ struct dip_reg {
 	u32 value;
 };
 
+/* configOutDmaPort (format 0x1000) supplies 10 to DIP_DMA::config
+ * for both IMG3O planes. Preserve unrelated implementation bits.
+ */
+static __le32 dip_img3_ctl(u32 value)
+{
+	u32 mask = GENMASK(20, 16) | BIT(12) | GENMASK(9, 8) |
+		   BIT(4) | GENMASK(1, 0);
+
+	return cpu_to_le32((value & ~mask) | (10U << 16));
+}
+
 /* IMGI, IMG3O and IMG3BO each have a base and a byte offset.
  * Tile offsets are relative to these plane bases.
  */
@@ -427,6 +438,8 @@ static int dip_apply_layout(struct cannon_dip *dip)
 			reg->value = value[j];
 			if (dip_fields[j] >= DIP_XSIZE)
 				reg->value |= reg->saved & ~DIP_FIELD;
+			if (dip_fields[j] == DIP_STRIDE)
+				reg->value &= ~GENMASK(27, 26);
 		}
 	}
 	static_assert(ARRAY_SIZE(dip_fields) == 5);
@@ -455,8 +468,8 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	dip->cq->origin = 0;
 	dip->cq->imgi_ctl[0] = 0;
 	dip->cq->imgi_ctl[1] = cpu_to_le32(readl(dip->base + 0x4004) & ~BIT(8));
-	dip->cq->y_ctl = cpu_to_le32(readl(dip->base + 0x7980) & ~BIT(4));
-	dip->cq->uv_ctl = cpu_to_le32(readl(dip->base + 0x79c0) & ~BIT(4));
+	dip->cq->y_ctl = dip_img3_ctl(readl(dip->base + 0x7980));
+	dip->cq->uv_ctl = dip_img3_ctl(readl(dip->base + 0x79c0));
 	for (int i = 0; i < ARRAY_SIZE(dm_d1); i++, reg++) {
 		reg->offset = 0x25c0 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
