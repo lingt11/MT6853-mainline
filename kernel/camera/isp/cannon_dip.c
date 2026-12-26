@@ -3,6 +3,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -12,6 +13,7 @@
 #include "dip-layout.h"
 
 #define DIP_START	0x1000
+#define DIP_CQ0_BASE	0x1208
 #define LARB_PORT(n)	(0x380 + (n) * 4)
 #define LARB_BANK	GENMASK(15, 8)
 #define LARB_MMU	BIT(0)
@@ -19,12 +21,14 @@
 /* The DIP1 master only owns these LARB9 clients. */
 static const u8 dip_ports[] = { 0, 1, 2, 3, 8, 9 };
 
-/* MT6853 IMGI and IMG3O Y/CbCr FIFO controls. Never write buffer
+/* MT6853 IMGI and IMG3O Y/CbCr FIFO controls and DIP_INIT_ARY
+ * thread 0 defaults. The first thread has a different register spacing. Never write buffer
  * addresses, CQ descriptors, interrupt status or the trigger here. */
 static const struct {
 	u16 offset;
 	u32 value;
-} dip_fifo[] = {
+} dip_setup[] = {
+	{ 0x1210, 0x4b8 }, { 0x1204, 0x11 },
 	{ 0x218, 0x80000100 }, { 0x21c, 0x01000100 }, { 0x220, 0x00ab008b },
 	{ 0x8a8, 0x80000080 }, { 0x8ac, 0x00800080 }, { 0x8b0, 0x00550045 },
 	{ 0x918, 0x80000040 }, { 0x91c, 0x00400040 }, { 0x920, 0x002b0023 },
@@ -36,7 +40,7 @@ struct cannon_dip {
 	struct clk *clk;
 	struct dip_layout layout;
 	u32 geometry[3][3];
-	u32 saved[ARRAY_SIZE(dip_fifo)];
+	u32 saved[ARRAY_SIZE(dip_setup)];
 };
 
 static const u8 dip_fields[] = { DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
@@ -83,9 +87,22 @@ static int dip_apply_layout(struct cannon_dip *dip)
 
 static void dip_restore(struct cannon_dip *dip)
 {
-	for (int i = ARRAY_SIZE(dip_fifo) - 1; i >= 0; i--)
-		writel(dip->saved[i], dip->base + dip_fifo[i].offset);
-	readl(dip->base + dip_fifo[0].offset);
+	for (int i = ARRAY_SIZE(dip_setup) - 1; i >= 0; i--)
+		writel(dip->saved[i], dip->base + dip_setup[i].offset);
+	readl(dip->base + dip_setup[0].offset);
+}
+
+/* START may clear before the final writes drain through LARB9.
+ * A busy return leaves runtime PM active and the register image intact.
+ * This checks quiescence only, not successful frame completion.
+ */
+static bool dip_idle(struct cannon_dip *dip)
+{
+	u32 busy;
+
+	return !readl(dip->base + DIP_START) &&
+	       !readl_poll_timeout(dip->larb, busy, !busy, 10, 20000) &&
+	       !readl(dip->base + DIP_START);
 }
 
 /* mtk_iommu creates a runtime PM supplier link to LARB9. */
@@ -103,17 +120,17 @@ static int dip_resume(struct device *dev)
 	ret = clk_prepare_enable(dip->clk);
 	if (ret)
 		return ret;
-	if (readl(dip->base + DIP_START) || readl(dip->larb)) {
+	if (!dip_idle(dip) || readl(dip->base + DIP_CQ0_BASE)) {
 		ret = -EBUSY;
 		goto off;
 	}
-	for (int i = 0; i < ARRAY_SIZE(dip_fifo); i++)
-		dip->saved[i] = readl(dip->base + dip_fifo[i].offset);
-	for (int i = 0; i < ARRAY_SIZE(dip_fifo); i++) {
-		void __iomem *reg = dip->base + dip_fifo[i].offset;
+	for (int i = 0; i < ARRAY_SIZE(dip_setup); i++)
+		dip->saved[i] = readl(dip->base + dip_setup[i].offset);
+	for (int i = 0; i < ARRAY_SIZE(dip_setup); i++) {
+		void __iomem *reg = dip->base + dip_setup[i].offset;
 
-		writel(dip_fifo[i].value, reg);
-		if (readl(reg) != dip_fifo[i].value) {
+		writel(dip_setup[i].value, reg);
+		if (readl(reg) != dip_setup[i].value) {
 			dip_restore(dip);
 			ret = -EIO;
 			goto off;
@@ -132,7 +149,7 @@ static int dip_suspend(struct device *dev)
 {
 	struct cannon_dip *dip = dev_get_drvdata(dev);
 
-	if (readl(dip->base + DIP_START))
+	if (!dip_idle(dip))
 		return -EBUSY;
 	dip_restore_layout(dip);
 	dip_restore(dip);
@@ -202,7 +219,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, geometry ready\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, geometry and CQ0 ready\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);
