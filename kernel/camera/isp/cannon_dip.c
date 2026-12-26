@@ -9,6 +9,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 
+#include "dip-layout.h"
+
 #define DIP_START	0x1000
 #define LARB_PORT(n)	(0x380 + (n) * 4)
 #define LARB_BANK	GENMASK(15, 8)
@@ -32,8 +34,52 @@ struct cannon_dip {
 	void __iomem *base;
 	void __iomem *larb;
 	struct clk *clk;
+	struct dip_layout layout;
+	u32 geometry[3][3];
 	u32 saved[ARRAY_SIZE(dip_fifo)];
 };
+
+static const u8 dip_fields[] = { DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
+
+static void dip_restore_layout(struct cannon_dip *dip)
+{
+	for (int i = ARRAY_SIZE(dip->layout.plane) - 1; i >= 0; i--) {
+		void __iomem *base = dip->base + dip->layout.plane[i].reg;
+
+		for (int j = ARRAY_SIZE(dip_fields) - 1; j >= 0; j--)
+			writel(dip->geometry[i][j], base + dip_fields[j]);
+	}
+	readl(dip->base + DIP_IMGI + DIP_XSIZE);
+}
+
+static int dip_apply_layout(struct cannon_dip *dip)
+{
+	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
+		void __iomem *base = dip->base + dip->layout.plane[i].reg;
+
+		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++)
+			dip->geometry[i][j] = readl(base + dip_fields[j]);
+	}
+	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
+		const struct dip_plane *plane = &dip->layout.plane[i];
+		const u16 value[] = { plane->row_bytes - 1, plane->rows - 1,
+				      plane->pitch };
+
+		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
+			void __iomem *reg = dip->base + plane->reg + dip_fields[j];
+			u32 expected = (dip->geometry[i][j] & ~DIP_FIELD) | value[j];
+
+			writel(expected, reg);
+			if (readl(reg) != expected) {
+				pr_err("cannon-dip: DIP geometry mismatch at %#x\n",
+					plane->reg + dip_fields[j]);
+				dip_restore_layout(dip);
+				return -EIO;
+			}
+		}
+	}
+	return 0;
+}
 
 static void dip_restore(struct cannon_dip *dip)
 {
@@ -73,7 +119,10 @@ static int dip_resume(struct device *dev)
 			goto off;
 		}
 	}
-	return 0;
+	ret = dip_apply_layout(dip);
+	if (!ret)
+		return 0;
+	dip_restore(dip);
 off:
 	clk_disable_unprepare(dip->clk);
 	return ret;
@@ -85,6 +134,7 @@ static int dip_suspend(struct device *dev)
 
 	if (readl(dip->base + DIP_START))
 		return -EBUSY;
+	dip_restore_layout(dip);
 	dip_restore(dip);
 	clk_disable_unprepare(dip->clk);
 	return 0;
@@ -142,6 +192,9 @@ put:
 	platform_device_put(larb);
 	if (ret)
 		return ret;
+	ret = dip_layout_init(&dip->layout, 1280, 720);
+	if (ret)
+		return ret;
 	platform_set_drvdata(pdev, dip);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
@@ -149,6 +202,9 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, geometry ready\n",
+		 dip->layout.input_size, dip->layout.uv_offset,
+		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);
 	return ret < 0 ? ret : 0;
 }

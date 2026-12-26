@@ -33,4 +33,4 @@ NV12 队列为 HEVC 末尾色度行预留空间。有效尺寸和 bytesused 保�
 make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
 ```
 
-MT6853 仅启用一个 DIP。LARB9 对应 IMGI、IMGBI、DMGI、DEPI、CRZO 和 IMG3O，LARB11 仅配置总线。模块检查 32 位 DMA 地址域、端口翻译和空闲状态，上电设置 IMGI 与 IMG3O 的 FIFO，挂起时恢复寄存器。未提交图像任务。当前 RAW10 到 NV12 或 YUYV 仍由 CAMSV 和内核软件转换完成。
+MT6853 仅启用一个 DIP。LARB9 对应 IMGI、IMGBI、DMGI、DEPI、CRZO 和 IMG3O，LARB11 仅配置总线。模块检查 32 位 DMA 地址域、端口翻译和空闲状态，上电设置 IMGI 与 IMG3O 的 FIFO，并回读主摄和前摄 1280×720 的平面尺寸及步长。IMGI 接收每行 1600 字节的紧密打包 RAW10，IMG3O 和 IMG3BO 分别按 720 行 Y 和 360 行 UV 配置，每行 1280 字节。挂起时恢复寄存器。此布局不适用于行距 2048 字节的相机。尚未启动 DIP 图像 DMA。当前 RAW10 到 NV12 或 YUYV 仍由 CAMSV 和内核软件转换完成。
