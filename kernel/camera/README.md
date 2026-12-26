@@ -27,7 +27,7 @@ NV12 队列为 HEVC 末尾色度行预留空间。有效尺寸和 bytesused 保�
 
 在 cam-pm.patch 和 [mt6853-video.patch](../video/mt6853-video.patch) 之后应用 [isp-pm.patch](isp-pm.patch)，将 [isp-pm.dtsi](isp-pm.dtsi) 合入同一设备树。ISP 和 ISP2 对应显示域的子域 4 和 5。两组门控都使用 img1_sel 作为父时钟，ISP2 的电源时钟使用 img2_sel。ISP 使用 MM_2 两步总线保护，ISP2 只操作 SRAM 隔离。电源域默认关闭。
 
-在相机和视频 SMI 补丁之后应用 [dip-smi.patch](isp/dip-smi.patch)，最后合入 [dip.dtsi](isp/dip.dtsi)，保留已有的显示、相机和视频 LARB 列表。使用下列命令单独构建 DIP 模块。
+在相机和视频 SMI 补丁之后应用 [dip-smi.patch](isp/dip-smi.patch)，应用 [GCE 补丁](isp/gce.patch)，启用 `CONFIG_MTK_CMDQ_MBOX=m` 和 `CONFIG_MTK_CMDQ=m` 并构建内核及模块。最后合入 [dip.dtsi](isp/dip.dtsi)，保留已有的显示、相机和视频 LARB 列表。使用下列命令单独构建 DIP 模块。
 
 ```sh
 make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
@@ -35,4 +35,6 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
 
 MT6853 仅启用一个 DIP。LARB9 对应 IMGI、IMGBI、DMGI、DEPI、CRZO 和 IMG3O，LARB11 仅配置总线。模块检查 32 位 DMA 地址域、端口翻译和空闲状态，上电设置 IMGI 与 IMG3O 的 FIFO，并回读主摄和前摄 1280×720 的平面尺寸及步长。IMGI 接收每行 1600 字节的紧密打包 RAW10，IMG3O 和 IMG3BO 分别按 720 行 Y 和 360 行 UV 配置，每行 1280 字节。挂起时恢复寄存器。此布局不适用于行距 2048 字节的相机。尚未启动 DIP 图像 DMA。当前 RAW10 到 NV12 或 YUYV 仍由 CAMSV 和内核软件转换完成。
 
-DIP1 上电时要求 CQ0 描述符基址为空，按原厂 DIP_INIT_ARY 设置线程 0 默认值。挂起前检查 START 并等待 LARB9 空闲，超时保留时钟和寄存器。空闲状态不能作为帧完成凭据。原厂设备树将 DIP CQ0 至 CQ18 帧完成分别映射到 GCE 事件 225 至 243。当前内核没有接入 MT6853 GCE，不能直接把 SPI 346 当作 CQ0 帧完成信号。
+DIP1 上电时要求 CQ0 描述符基址为空，按原厂 DIP_INIT_ARY 设置线程 0 默认值。挂起前检查 START 并等待 LARB9 空闲，超时保留时钟和寄存器。空闲状态不能作为帧完成凭据。原厂设备树将 DIP CQ0 至 CQ18 帧完成分别映射到 GCE 事件 225 至 243。DIP 使用 GCE 通道 7 批量写入三个平面的尺寸与步长。GCE 的 SPI 203 通知命令包结束，驱动等待回调后逐项回读。该回调与 DIP 的 SPI 346 都不能替代 CQ0 帧完成事件。
+
+发起图像任务还需要按传感器生成 P2 参数、分块描述符和对应的 DIP 指令表。原厂 `libdip_postproc` 和 `libdpframework` 在运行时计算这些内容，镜头调校文件不能作为指令表直接提交。

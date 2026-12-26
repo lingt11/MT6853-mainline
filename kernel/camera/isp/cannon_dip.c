@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* MT6853 DIP1 power and DMA FIFO controller. No command queue submission. */
+/* MT6853 DIP1 power and DMA FIFO controller. GCE plane configuration. */
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
@@ -11,6 +11,7 @@
 #include <linux/pm_runtime.h>
 
 #include "dip-layout.h"
+#include "dip-gce.h"
 
 #define DIP_START	0x1000
 #define DIP_CQ0_BASE	0x1208
@@ -35,6 +36,8 @@ static const struct {
 };
 
 struct cannon_dip {
+	struct device *dev;
+	struct dip_queue queue;
 	void __iomem *base;
 	void __iomem *larb;
 	struct clk *clk;
@@ -42,6 +45,15 @@ struct cannon_dip {
 	u32 geometry[3][3];
 	u32 saved[ARRAY_SIZE(dip_setup)];
 };
+
+static void dip_done(struct mbox_client *cl, void *data)
+{
+	struct cannon_dip *dip = dev_get_drvdata(cl->dev);
+	struct cmdq_cb_data *cb = data;
+
+	dip->queue.status = cb->sta;
+	complete(&dip->queue.done);
+}
 
 static const u8 dip_fields[] = { DIP_XSIZE, DIP_YSIZE, DIP_STRIDE };
 
@@ -56,14 +68,71 @@ static void dip_restore_layout(struct cannon_dip *dip)
 	readl(dip->base + DIP_IMGI + DIP_XSIZE);
 }
 
+/* Runtime PM serializes submissions. This packet configures the three
+ * planes only. EOC acknowledges register writes, not an image transfer.
+ */
+static int dip_submit(struct cannon_dip *dip, u32 value[3][3])
+{
+	struct dip_queue *q = &dip->queue;
+	struct cmdq_client *cl;
+	struct cmdq_pkt pkt = {};
+	struct device *gce;
+	int ret;
+
+	cl = cmdq_mbox_create(dip->dev, 0);
+	if (IS_ERR(cl))
+		return PTR_ERR(cl);
+	gce = cl->chan->mbox->dev;
+	ret = pm_runtime_resume_and_get(gce);
+	if (ret < 0)
+		goto release;
+	cl->client.rx_callback = dip_done;
+	reinit_completion(&q->done);
+	ret = cmdq_pkt_create(cl, &pkt, PAGE_SIZE);
+	if (ret)
+		goto put;
+	dma_sync_single_for_cpu(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
+	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
+		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
+			u32 pa = 0x15021000 + dip->layout.plane[i].reg + dip_fields[j];
+
+			ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID,
+						pa, lower_16_bits(pa), value[i][j]);
+			if (ret)
+				goto destroy;
+		}
+	}
+	ret = cmdq_pkt_eoc(&pkt);
+	if (!ret)
+		ret = cmdq_pkt_jump_rel(&pkt, CMDQ_INST_SIZE, pkt.priv.shift_pa);
+	if (ret)
+		goto destroy;
+	dma_sync_single_for_device(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
+	ret = mbox_send_message(cl->chan, &pkt);
+	if (ret >= 0) {
+		mbox_client_txdone(cl->chan, 0);
+		ret = wait_for_completion_timeout(&q->done, HZ) ?
+		      q->status : -ETIMEDOUT;
+	}
+destroy:
+	/* Stop the channel before releasing the instruction mapping. */
+	mbox_free_channel(cl->chan);
+	cmdq_pkt_destroy(cl, &pkt);
+	kfree(cl);
+	pm_runtime_put_sync_suspend(gce);
+	return ret;
+put:
+	pm_runtime_put_sync_suspend(gce);
+release:
+	cmdq_mbox_destroy(cl);
+	return ret;
+}
+
 static int dip_apply_layout(struct cannon_dip *dip)
 {
-	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
-		void __iomem *base = dip->base + dip->layout.plane[i].reg;
+	u32 expected[3][3];
+	int ret;
 
-		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++)
-			dip->geometry[i][j] = readl(base + dip_fields[j]);
-	}
 	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
 		const struct dip_plane *plane = &dip->layout.plane[i];
 		const u16 value[] = { plane->row_bytes - 1, plane->rows - 1,
@@ -71,18 +140,28 @@ static int dip_apply_layout(struct cannon_dip *dip)
 
 		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
 			void __iomem *reg = dip->base + plane->reg + dip_fields[j];
-			u32 expected = (dip->geometry[i][j] & ~DIP_FIELD) | value[j];
 
-			writel(expected, reg);
-			if (readl(reg) != expected) {
-				pr_err("cannon-dip: DIP geometry mismatch at %#x\n",
-					plane->reg + dip_fields[j]);
-				dip_restore_layout(dip);
-				return -EIO;
+			dip->geometry[i][j] = readl(reg);
+			expected[i][j] = (dip->geometry[i][j] & ~DIP_FIELD) | value[j];
+		}
+	}
+	ret = dip_submit(dip, expected);
+	if (ret)
+		goto restore;
+	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
+		void __iomem *base = dip->base + dip->layout.plane[i].reg;
+
+		for (int j = 0; j < ARRAY_SIZE(dip_fields); j++) {
+			if (readl(base + dip_fields[j]) != expected[i][j]) {
+				ret = -EIO;
+				goto restore;
 			}
 		}
 	}
 	return 0;
+restore:
+	dip_restore_layout(dip);
+	return ret;
 }
 
 static void dip_restore(struct cannon_dip *dip)
@@ -212,6 +291,8 @@ put:
 	ret = dip_layout_init(&dip->layout, 1280, 720);
 	if (ret)
 		return ret;
+	dip->dev = dev;
+	init_completion(&dip->queue.done);
 	platform_set_drvdata(pdev, dip);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
@@ -219,7 +300,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, geometry and CQ0 ready\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry and CQ0 ready\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);

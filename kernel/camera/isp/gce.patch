@@ -1,0 +1,92 @@
+--- a/drivers/mailbox/mtk-cmdq-mailbox.c
++++ b/drivers/mailbox/mtk-cmdq-mailbox.c
+@@ -93,6 +93,7 @@
+ };
+ 
+ struct gce_plat {
++	bool preserve_events;
+ 	u32 thread_nr;
+ 	u8 shift;
+ 	dma_addr_t mminfra_offset;
+@@ -218,8 +219,10 @@
+ 	cmdq_gctl_value_toggle(cmdq, true);
+ 
+ 	writel(CMDQ_THR_ACTIVE_SLOT_CYCLES, cmdq->base + CMDQ_THR_SLOT_CYCLES);
+-	for (i = 0; i <= CMDQ_MAX_EVENT; i++)
+-		writel(i, cmdq->base + CMDQ_SYNC_TOKEN_UPDATE);
++	if (!cmdq->pdata->preserve_events) {
++		for (i = 0; i <= CMDQ_MAX_EVENT; i++)
++			writel(i, cmdq->base + CMDQ_SYNC_TOKEN_UPDATE);
++	}
+ 	clk_bulk_disable(cmdq->pdata->gce_num, cmdq->clocks);
+ }
+ 
+@@ -369,6 +372,8 @@
+ 	for_each_clear_bit(bit, &irq_status, cmdq->pdata->thread_nr) {
+ 		struct cmdq_thread *thread = &cmdq->thread[bit];
+ 
++		if (!thread->chan)
++			continue;
+ 		spin_lock_irqsave(&thread->chan->lock, flags);
+ 		cmdq_thread_irq_handler(cmdq, thread);
+ 		spin_unlock_irqrestore(&thread->chan->lock, flags);
+@@ -434,14 +439,18 @@
+ 	return 0;
+ }
+ 
++static void cmdq_unprepare(void *data)
++{
++	struct cmdq *cmdq = data;
++
++	clk_bulk_unprepare(cmdq->pdata->gce_num, cmdq->clocks);
++}
++
+ static void cmdq_remove(struct platform_device *pdev)
+ {
+-	struct cmdq *cmdq = platform_get_drvdata(pdev);
+ 
+ 	if (!IS_ENABLED(CONFIG_PM))
+ 		cmdq_runtime_suspend(&pdev->dev);
+-
+-	clk_bulk_unprepare(cmdq->pdata->gce_num, cmdq->clocks);
+ }
+ 
+ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
+@@ -751,7 +760,12 @@
+ 
+ 	platform_set_drvdata(pdev, cmdq);
+ 
+-	WARN_ON(clk_bulk_prepare(cmdq->pdata->gce_num, cmdq->clocks));
++	err = clk_bulk_prepare(cmdq->pdata->gce_num, cmdq->clocks);
++	if (err)
++		return err;
++	err = devm_add_action_or_reset(dev, cmdq_unprepare, cmdq);
++	if (err)
++		return err;
+ 
+ 	cmdq_init(cmdq);
+ 
+@@ -797,6 +811,15 @@
+ 	.shift = 3,
+ 	.control_by_sw = false,
+ 	.gce_num = 1
++};
++
++static const struct gce_plat gce_plat_mt6853 = {
++	.thread_nr = 24,
++	.shift = 3,
++	.control_by_sw = true,
++	.sw_ddr_en = true,
++	.gce_num = 1,
++	.preserve_events = true,
+ };
+ 
+ static const struct gce_plat gce_plat_mt8173 = {
+@@ -854,6 +877,7 @@
+ 
+ static const struct of_device_id cmdq_of_ids[] = {
+ 	{.compatible = "mediatek,mt6779-gce", .data = (void *)&gce_plat_mt6779},
++	{.compatible = "mediatek,mt6853-gce", .data = &gce_plat_mt6853},
+ 	{.compatible = "mediatek,mt8173-gce", .data = (void *)&gce_plat_mt8173},
+ 	{.compatible = "mediatek,mt8183-gce", .data = (void *)&gce_plat_mt8183},
+ 	{.compatible = "mediatek,mt8186-gce", .data = (void *)&gce_plat_mt8186},
