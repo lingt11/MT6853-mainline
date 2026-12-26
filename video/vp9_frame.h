@@ -8,7 +8,8 @@ module_param(vp9_stream, bool, 0400);
 #define VP9_FIFO SZ_1M
 #define VP9_VECTOR (2 * SZ_1M)
 #define VP9_IMAGE (6 * SZ_1M)
-#define VP9_BANK SZ_4M
+/* Space for 3840x2176 MM21 including a separate guard per reference. */
+#define VP9_BANK ALIGN(VP9_MAX_W * ALIGN(VP9_MAX_H, 64) * 3 / 2 + SZ_64K, SZ_256K)
 #define VP9_POOL (VP9_IMAGE + VP9_BANKS * VP9_BANK)
 
 static struct vp9_ctx {
@@ -36,10 +37,34 @@ static int vp9_reset_counts(void __iomem *p)
 	return readl_poll_timeout(p + 0x1a8, status, !(status & 1), 2, 20000);
 }
 
-static int vp9_compressed(void __iomem *p, const struct vp9_header *f)
+/* LAST, GOLDEN and ALTREF are numbered 1..3. The reference whose
+ * sign bias differs from the other two is fixed in every compound pair. */
+static u32 vp9_ref_ctl(u32 bias, u32 mode)
+{
+	u32 fixed, var0, var1;
+
+	if (!mode)
+		return bias << 16;
+	if (!!(bias & BIT(1)) == !!(bias & BIT(2))) {
+		fixed = 3;
+		var0 = 1;
+		var1 = 2;
+	} else if (!!(bias & BIT(1)) == !!(bias & BIT(3))) {
+		fixed = 2;
+		var0 = 1;
+		var1 = 3;
+	} else {
+		fixed = 1;
+		var0 = 2;
+		var1 = 3;
+	}
+	return mode | (fixed << 8) | (bias << 16) | (var0 << 24) | (var1 << 26);
+}
+
+static int vp9_compressed(void __iomem *p, const struct vp9_header *f, u32 *ref_ctl)
 {
 	struct vp9_ctx *ctx = &vp9_probs[f->context];
-	u32 mode, status, mask;
+	u32 mode, status, mask, refs = 0;
 	int ret;
 
 	/* A key frame resets the VP9 entropy context. The two SRAM ports
@@ -64,8 +89,13 @@ static int vp9_compressed(void __iomem *p, const struct vp9_header *f)
 	writel(mode, p + 0xb4);
 	/* Transform, coefficient and macroblock skip probabilities. */
 	for (mask = mode == 4 ? 1 : 2; mask <= (f->inter ? BIT(13) : 4); mask <<= 1) {
-		/* This subset permits single-reference prediction only. */
-		if (mask == BIT(6) || mask == BIT(8) ||
+		/* Reference mode follows the intra/inter probabilities in
+		 * the boolean-coded partition. 0=single, 1=compound, 2=select. */
+		if (mask == BIT(6) && f->bias && f->bias != 0xe && readl(p + 0x84))
+			refs = readl(p + 0x84) ? 2 : 1;
+		if ((mask == BIT(6) && refs != 2) ||
+		    (mask == BIT(7) && refs == 1) ||
+		    (mask == BIT(8) && !refs) ||
 		    (mask == BIT(4) && f->filter != 4) ||
 		    (mask == BIT(13) && !f->hp))
 			continue;
@@ -75,6 +105,7 @@ static int vp9_compressed(void __iomem *p, const struct vp9_header *f)
 		if (ret)
 			return ret;
 	}
+	*ref_ctl = vp9_ref_ctl(f->bias, refs);
 	if (readl(p + 0x138) > f->partition * 8 + 32)
 		return -EBADMSG;
 	if (f->refresh && f->parallel) {
@@ -90,14 +121,14 @@ static int vp9_compressed(void __iomem *p, const struct vp9_header *f)
 	return 0;
 }
 
-static int vp9_decode(const u8 *data, u32 size, const struct vp9_header *f)
+static int vp9_decode(const u8 *data, u32 size, const struct vp9_header *f, u32 *refs)
 {
 	void __iomem *vld, *mc, *mv, *pp, *bs, *p, *region;
 	u32 base = lower_32_bits(mv_dma), end = base + VP9_FIFO;
 	u32 y = base + vp9_pic(f->slot), vec = (base + VP9_VECTOR) >> 4;
 	u32 w = f->w, h = f->h, plane = w * ALIGN(h, 64), uv = y + plane;
 	u32 cols = DIV_ROUND_UP(w, 64), rows = DIV_ROUND_UP(h, 64);
-	u32 status, i, dequant[2];
+	u32 status, i, dequant[2], ref_ctl;
 	u8 *bank = mv_cpu + vp9_pic(f->slot);
 	int ret = -ENOMEM;
 
@@ -182,12 +213,13 @@ static int vp9_decode(const u8 *data, u32 size, const struct vp9_header *f)
 	writel((f->level << 16) | (f->sharp << 8) | f->deltas, pp + 0xd8);
 	writel(get_unaligned_le32(f->lf), pp + 0xdc);
 	writel(get_unaligned_le16(f->lf + 4), pp + 0xe0);
-	ret = vp9_compressed(p, f);
+	ret = vp9_compressed(p, f, &ref_ctl);
 	if (ret)
 		goto reset;
 
-	writel(0, p + 0xb0);
-	writel(f->inter, mv + 0x3c4);
+	*refs = ref_ctl & 3;
+	writel(ref_ctl, p + 0xb0);
+	writel(f->use_mv, mv + 0x3c4);
 	writel(vec, mv + 0x3c0);
 	writel(vec, mv + 0x20c);
 	for (i = 0; i < 3; i++) {

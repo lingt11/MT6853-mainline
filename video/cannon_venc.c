@@ -390,6 +390,22 @@ static void enc_worker(struct work_struct *work)
 	/* No previous buffer may be overtaken, even on an error. */
 	if (s->enc->decode)
 		flush_work(&s->convert);
+	/* A packet containing only invisible VP9 frames consumes OUTPUT,
+	 * but the queued CAPTURE buffer belongs to the next display frame.
+	 * When draining, return a single empty LAST instead. */
+	if (vp9 && !len) {
+		src = v4l2_m2m_src_buf_remove(m);
+		src->sequence = s->src_seq++;
+		if (v4l2_m2m_is_last_draining_src_buf(m, src)) {
+			dst = v4l2_m2m_dst_buf_remove(m);
+			dst->sequence = s->dst_seq++;
+			vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+			v4l2_m2m_last_buffer_done(m, dst);
+		}
+		v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
+		v4l2_m2m_job_finish(s->enc->m2m, m);
+		return;
+	}
 	if (len < 0)
 		return_anchor(s, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_buf_copy_metadata(src, dst);
@@ -617,7 +633,7 @@ static void detach_backend(struct cannon_enc *enc)
 	if (enc->backend) {
 		enc->backend = NULL;
 		if (vp9)
-			symbol_put(cannon_vp9_v1);
+			symbol_put(cannon_vp9_v2);
 		else if (hevc)
 			symbol_put(cannon_hevc_v1);
 		else
@@ -630,7 +646,7 @@ static int attach_backend(struct cannon_enc *enc)
 	int ret = -ENODEV;
 
 	enc->pending_size = false;
-	enc->backend = vp9 ? symbol_get(cannon_vp9_v1) :
+	enc->backend = vp9 ? symbol_get(cannon_vp9_v2) :
 		       hevc ? symbol_get(cannon_hevc_v1) : symbol_get(cannon_codec_v6);
 	if (enc->backend) {
 		if (enc->decode)

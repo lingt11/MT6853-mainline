@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* VP9 Profile 0, one displayed frame per packet. Keep all decisions about
+/* VP9 Profile 0, at most one displayed frame per packet. Keep all decisions about
  * dimensions, reference slots and tile addresses outside the device. */
 #define VP9_TILES 8
 #define VP9_BANKS 9
 
 struct vp9_header {
-	bool inter, hp, refresh, parallel, deltas;
-	u8 update, ref[3], context, level, sharp, q, filter;
+	bool inter, hp, refresh, parallel, deltas, show, existing, use_mv;
+	u8 update, ref[3], bias, context, level, sharp, q, filter;
 	s8 lf[6], dq[3];
 	u32 w, h, raw, partition, nx, ny, slot;
 	struct {
@@ -49,11 +49,21 @@ static int vp9_parse(const u8 *data, u32 len, struct vp9_header *f,
 	u32 i, cols, rows, x, y, off, used = 0;
 	bool explicit_size = true, resilient;
 
-	if (len < 8 || vp9_get(&b, 5) != 0x10)
+	if (!len || vp9_get(&b, 4) != 8)
+		return -EINVAL;
+	if (vp9_get(&b, 1)) {
+		if (len != 1 || !prev->w)
+			return -EINVAL;
+		f->show = f->existing = true;
+		f->slot = map[vp9_get(&b, 3)];
+		f->w = prev->w;
+		f->h = prev->h;
+		return 0;
+	}
+	if (len < 8)
 		return -EINVAL;
 	f->inter = vp9_get(&b, 1);
-	if (!vp9_get(&b, 1))
-		return -EOPNOTSUPP;
+	f->show = vp9_get(&b, 1);
 	resilient = vp9_get(&b, 1);
 	if (!f->inter) {
 		if (vp9_get(&b, 24) != 0x498342 || vp9_get(&b, 3) == 7)
@@ -63,15 +73,17 @@ static int vp9_parse(const u8 *data, u32 len, struct vp9_header *f,
 		f->lf[0] = 1;
 		f->lf[2] = f->lf[3] = -1;
 	} else {
-		/* No backward adaptation, scaled or compound references yet. */
+		/* Hidden inter frames carry one extra intra_only bit. */
+		if (!f->show && vp9_get(&b, 1))
+			return -EOPNOTSUPP;
+		f->use_mv = prev->show;
 		if (!prev->w || (!prev->parallel && prev->refresh) || resilient ||
 		    vp9_get(&b, 2))
 			return -EOPNOTSUPP;
 		f->update = vp9_get(&b, 8);
 		for (i = 0; i < 3; i++) {
 			f->ref[i] = map[vp9_get(&b, 3)];
-			if (vp9_get(&b, 1))
-				return -EOPNOTSUPP;
+			f->bias |= vp9_get(&b, 1) << (i + 1);
 		}
 		for (i = 0; i < 3; i++)
 			if (vp9_get(&b, 1)) {
@@ -120,7 +132,7 @@ static int vp9_parse(const u8 *data, u32 len, struct vp9_header *f,
 		return -EOPNOTSUPP;
 	cols = DIV_ROUND_UP(f->w, 64);
 	rows = DIV_ROUND_UP(f->h, 64);
-	/* At most 30 superblocks across, so min_log2_tile_cols is zero. */
+	/* At most 60 superblocks across, so min_log2_tile_cols is zero. */
 	for (f->nx = 1; cols >= 8 * f->nx && vp9_get(&b, 1); f->nx *= 2)
 		;
 	f->ny = vp9_get(&b, 1) ? 2U << vp9_get(&b, 1) : 1;
@@ -152,6 +164,70 @@ static int vp9_parse(const u8 *data, u32 len, struct vp9_header *f,
 			f->tile[n].rows = (y + 1) * rows / f->ny - y * rows / f->ny;
 			off += size;
 		}
+	}
+	return 0;
+}
+
+struct vp9_packet {
+	u32 count, len[8];
+	struct vp9_header frame[8];
+	u8 map[8];
+};
+
+/* VP9 superframe sizes are little-endian. Check both markers, all byte
+ * ranges and the exact payload sum before touching the decoder. */
+static int vp9_split(const u8 *data, u32 len, struct vp9_packet *pkt)
+{
+	u8 marker = data[len - 1];
+	u32 count = (marker & 7) + 1, bytes = ((marker >> 3) & 3) + 1;
+	u32 index = 2 + count * bytes, left;
+	const u8 *ptr;
+
+	if ((marker & 0xe0) != 0xc0 || index > len || data[len - index] != marker) {
+		pkt->count = 1;
+		pkt->len[0] = len;
+		return 0;
+	}
+	pkt->count = count;
+	left = len - index;
+	ptr = data + left + 1;
+	for (u32 i = 0; i < count; i++) {
+		u32 size = 0;
+
+		for (u32 j = 0; j < bytes; j++)
+			size |= (u32)*ptr++ << (8 * j);
+		if (!size || size > left)
+			return -EBADMSG;
+		pkt->len[i] = size;
+		left -= size;
+	}
+	return left ? -EBADMSG : 0;
+}
+
+/* Simulate reference updates against a private map. A display packet
+ * can contain invisible predecessors and one final presentation. */
+static int vp9_plan(const u8 *data, u32 len, struct vp9_packet *pkt,
+		    const struct vp9_header *prev, const u8 *map)
+{
+	int ret = vp9_split(data, len, pkt);
+
+	if (ret)
+		return ret;
+	memcpy(pkt->map, map, sizeof(pkt->map));
+	for (u32 i = 0; i < pkt->count; i++) {
+		struct vp9_header *f = &pkt->frame[i];
+
+		ret = vp9_parse(data, pkt->len[i], f, prev, pkt->map);
+		if (ret)
+			return ret;
+		if ((f->show && i + 1 != pkt->count) || f->slot >= VP9_BANKS ||
+		    (i && (f->w != prev->w || f->h != prev->h)))
+			return -EOPNOTSUPP;
+		for (u32 j = 0; j < ARRAY_SIZE(pkt->map); j++)
+			if (f->update & BIT(j))
+				pkt->map[j] = f->slot;
+		prev = f;
+		data += pkt->len[i];
 	}
 	return 0;
 }
