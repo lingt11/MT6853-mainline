@@ -250,9 +250,13 @@ static struct {
 	bool ready;
 } venc_dma;
 
+#include "venc_cache.h"
+
 void cannon_venc_ready(void)
 {
 	guard(mutex)(&session_lock);
+	if (!venc_dma.dev)
+		save_venc_template();
 	venc_dma.ready = true;
 }
 
@@ -288,6 +292,11 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 		if (ret)
 			goto out;
 	}
+	if (encode && owner && !configure && !quarantined) {
+		ret = independent_open(format == V4L2_PIX_FMT_HEVC, w, h);
+		mutex_unlock(&session_lock);
+		return ret ? ERR_PTR(ret) : &independent_ops;
+	}
 	if (owner || quarantined || (encode && venc_dma.dev)) {
 		ret = quarantined ? -EIO : -EBUSY;
 		goto out;
@@ -295,6 +304,12 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 	if (encode && (!cannon_preset(w, h) ||
 	    (format != V4L2_PIX_FMT_H264 && format != V4L2_PIX_FMT_HEVC))) {
 		ret = -EINVAL;
+		goto out;
+	}
+	if (!encode)
+		prime_venc(w, h);
+	if (quarantined) {
+		ret = -EIO;
 		goto out;
 	}
 	reset_stream();
@@ -343,13 +358,7 @@ void cannon_session_end(const struct cannon_codec_ops *ops, bool encode)
 	if (encode) {
 		venc_dma.ready = false;
 		if (venc_dma.dev) {
-			while (venc_dma.count) {
-				struct slot *s = &venc_dma.bank[--venc_dma.count];
-
-				dma_free_coherent(venc_dma.dev, s->bytes, s->cpu, s->addr);
-			}
-			put_device(venc_dma.dev);
-			memset(&venc_dma, 0, sizeof(venc_dma));
+			free_venc_bank();
 			return;
 		}
 	}
