@@ -11,9 +11,11 @@
 #include <linux/pm_runtime.h>
 
 #include "dip-layout.h"
+#include "dip-tile.h"
 #include "dip-gce.h"
 
 #define DIP_START	0x1000
+#define DIP_MISC_SEL	0x1058
 #define DIP_CQ0_BASE	0x1208
 #define LARB_PORT(n)	(0x380 + (n) * 4)
 #define LARB_BANK	GENMASK(15, 8)
@@ -67,6 +69,7 @@ struct cannon_dip {
 	void __iomem *larb;
 	struct clk *clk;
 	struct dip_layout layout;
+	struct dip_tile tile;
 	struct dip_reg regs[ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
 	u32 saved[ARRAY_SIZE(dip_setup)];
@@ -150,8 +153,13 @@ release:
 static int dip_apply_layout(struct cannon_dip *dip)
 {
 	struct dip_reg *reg = dip->regs;
-	u32 fmt3 = readl(dip->base + 0x1058);
+	u32 misc = readl(dip->base + DIP_MISC_SEL);
 	int ret;
+
+	/* Keep the template in CPU memory until a complete P2 job exists. */
+	ret = dip_pack_tile(&dip->tile, &dip->layout, misc & GENMASK(1, 0));
+	if (ret)
+		return ret;
 
 	for (int i = 0; i < ARRAY_SIZE(dip->layout.plane); i++) {
 		const struct dip_plane *plane = &dip->layout.plane[i];
@@ -176,7 +184,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		if (reg->offset == 0x2618)
 			reg->value |= reg->saved & ~GENMASK(9, 0);
 		if (reg->offset == 0x25f4)
-			reg->value = (fmt3 & BIT(2)) << 8;
+			reg->value = (misc & BIT(2)) << 8;
 	}
 	for (int i = 0; i < ARRAY_SIZE(ccm_d1); i++, reg++) {
 		reg->offset = 0x3040 + i * 4;
