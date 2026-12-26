@@ -84,6 +84,9 @@ static const u32 g2c_d1[] = {
 	0x012d0099, 0x003a, 0x075607aa, 0x0100, 0x072a0100, 0x07d6,
 };
 
+/* setC42_D1, enabled path before the per-tile edge override. */
+static const u32 c42_d1[] = { 1, 15 };
+
 struct dip_reg {
 	u32 offset;
 	u32 saved;
@@ -101,9 +104,26 @@ struct dip_buffer {
 	size_t size;
 };
 
+/* Bit positions from the MT6853 DIPCTL register comparator. UNP has no
+ * separate payload in setUNP_D1. DMA gates stay closed.
+ */
+static const struct {
+	u16 offset;
+	u32 mask, value;
+} dip_path[] = {
+	{ 0x1010, BIT(12) | BIT(9) | BIT(0), BIT(12) | BIT(0) }, /* DM, UNP */
+	{ 0x1014, BIT(1) | BIT(2), BIT(1) | BIT(2) }, /* CCM, GGM */
+	{ 0x1018, BIT(14) | BIT(1), BIT(14) | BIT(1) }, /* G2C, C42 */
+	{ 0x1050, GENMASK(4, 0), 9 }, /* IMGI */
+	{ 0x1054, GENMASK(16, 12), 3 << 12 }, /* IMG3O */
+};
+
 struct cannon_dip {
 	struct device *dev;
 	struct dip_queue queue;
+	struct cmdq_pkt packet;
+	struct cmdq_client *stalled;
+	bool quarantined;
 	void __iomem *base;
 	void __iomem *larb;
 	struct clk *clk;
@@ -114,7 +134,8 @@ struct cannon_dip {
 	dma_addr_t tdri;
 	struct dip_cq *cq;
 	dma_addr_t cq_dma;
-	struct dip_reg regs[DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
+	struct dip_reg regs[ARRAY_SIZE(dip_path) + ARRAY_SIZE(c42_d1) +
+			    DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
 			    ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
 	u32 saved[ARRAY_SIZE(dip_setup)];
@@ -193,16 +214,20 @@ static int dip_restore_layout(struct cannon_dip *dip)
 	return 0;
 }
 
+static void dip_quarantine(struct cannon_dip *dip, int err);
+
 /* Runtime PM serializes submissions. EOC acknowledges register writes only. */
 static int dip_submit(struct cannon_dip *dip, unsigned int tile)
 {
 	struct dip_queue *q = &dip->queue;
 	struct cmdq_client *cl;
-	struct cmdq_pkt pkt = {};
+	struct cmdq_pkt *pkt = &dip->packet;
 	struct device *gce;
 	u32 addr;
 	int ret;
 
+	if (dip->quarantined)
+		return -EIO;
 	if (tile >= 2)
 		return -EINVAL;
 	/* onConfigTile converts the running TDR word count to bytes.
@@ -219,33 +244,34 @@ static int dip_submit(struct cannon_dip *dip, unsigned int tile)
 	cl->client.rx_callback = dip_done;
 	reinit_completion(&q->done);
 	/* Two instructions per physical write, then EOC and jump. */
-	ret = cmdq_pkt_create(cl, &pkt, PAGE_ALIGN((ARRAY_SIZE(dip->regs) + 3) *
+	memset(pkt, 0, sizeof(*pkt));
+	ret = cmdq_pkt_create(cl, pkt, PAGE_ALIGN((ARRAY_SIZE(dip->regs) + 3) *
 						   2 * CMDQ_INST_SIZE));
 	if (ret)
 		goto put;
-	dma_sync_single_for_cpu(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
+	dma_sync_single_for_cpu(gce, pkt->pa_base, pkt->buf_size, DMA_TO_DEVICE);
 	for (int i = 0; i < ARRAY_SIZE(dip->regs); i++) {
 		u32 pa = 0x15021000 + dip->regs[i].offset;
 
-		ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID, pa,
+		ret = cmdq_pkt_write_pa(pkt, CMDQ_SUBSYS_INVALID, pa,
 					lower_16_bits(pa), dip->regs[i].value);
 		if (ret)
 			goto destroy;
 	}
-	ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID, 0x15021000,
+	ret = cmdq_pkt_write_pa(pkt, CMDQ_SUBSYS_INVALID, 0x15021000,
 				0x1000 + DIP_TDRI_BASE, addr);
 	if (!ret)
-		ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID, 0x15021000,
+		ret = cmdq_pkt_write_pa(pkt, CMDQ_SUBSYS_INVALID, 0x15021000,
 					0x1000 + DIP_CQ0_BASE, lower_32_bits(dip->cq_dma));
 	if (!ret)
-		ret = cmdq_pkt_eoc(&pkt);
+		ret = cmdq_pkt_eoc(pkt);
 	if (!ret)
-		ret = cmdq_pkt_jump_rel(&pkt, CMDQ_INST_SIZE, pkt.priv.shift_pa);
+		ret = cmdq_pkt_jump_rel(pkt, CMDQ_INST_SIZE, pkt->priv.shift_pa);
 	if (ret)
 		goto destroy;
-	dma_sync_single_for_device(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
+	dma_sync_single_for_device(gce, pkt->pa_base, pkt->buf_size, DMA_TO_DEVICE);
 	dma_wmb();
-	ret = mbox_send_message(cl->chan, &pkt);
+	ret = mbox_send_message(cl->chan, pkt);
 	if (ret >= 0) {
 		mbox_client_txdone(cl->chan, 0);
 		if (wait_for_completion_timeout(&q->done, HZ)) {
@@ -256,8 +282,15 @@ static int dip_submit(struct cannon_dip *dip, unsigned int tile)
 			 */
 			ret = mbox_flush(cl->chan, 10000);
 			dev_err(dip->dev, "GCE timeout, flush returned %d\n", ret);
-			if (!ret)
-				ret = -ETIMEDOUT;
+			if (ret) {
+				/* A live thread may still fetch instructions and
+				 * issue a callback. Keep both devices powered.
+				 */
+				dip->stalled = cl;
+				dip_quarantine(dip, ret);
+				return ret;
+			}
+			ret = -ETIMEDOUT;
 		}
 	}
 	if (!ret && (readl(dip->base + DIP_TDRI_BASE) != addr ||
@@ -266,7 +299,7 @@ static int dip_submit(struct cannon_dip *dip, unsigned int tile)
 destroy:
 	/* Stop the channel before releasing the instruction mapping. */
 	mbox_free_channel(cl->chan);
-	cmdq_pkt_destroy(cl, &pkt);
+	cmdq_pkt_destroy(cl, pkt);
 	kfree(cl);
 	pm_runtime_put_sync_suspend(gce);
 	return ret;
@@ -277,16 +310,53 @@ release:
 	return ret;
 }
 
+/* START may clear before the final writes drain through LARB9.
+ * A busy return leaves runtime PM active and the register image intact.
+ * This checks quiescence only, not successful frame completion.
+ */
+static bool dip_idle(struct cannon_dip *dip)
+{
+	u32 busy;
+
+	return !readl(dip->base + DIP_START) &&
+	       !readl_poll_timeout(dip->larb, busy, !busy, 10, 20000) &&
+	       !readl(dip->base + DIP_START);
+}
+
+/* Runtime PM serializes this transition. Keep the binding alive: a
+ * failing probe would otherwise tear down all four devres DMA mappings.
+ * No path can clear this latch without a hardware reset.
+ */
+static void dip_quarantine(struct cannon_dip *dip, int err)
+{
+	if (dip->quarantined)
+		return;
+	dip->quarantined = true;
+	__module_get(THIS_MODULE);
+	pm_runtime_get_noresume(dip->dev);
+	dev_crit(dip->dev, "DIP unsafe to release (%d), retaining mappings until reboot\n",
+		 err);
+}
+
 static int dip_unstage(struct cannon_dip *dip)
 {
 	int ret;
 
+	if (dip->quarantined)
+		return -EIO;
+	if (!dip_idle(dip) || readl(dip->base + DIP_DMA_EN1) ||
+	    readl(dip->base + DIP_DMA_EN2)) {
+		dip_quarantine(dip, -EBUSY);
+		return -EBUSY;
+	}
 	writel(0, dip->base + DIP_CQ0_BASE);
 	writel(0, dip->base + DIP_TDRI_BASE);
 	/* Always restore plane addresses, even if a descriptor base sticks. */
 	ret = dip_restore_layout(dip);
 	if (readl(dip->base + DIP_CQ0_BASE) || readl(dip->base + DIP_TDRI_BASE))
-		return -EIO;
+		ret = -EIO;
+	if (ret)
+		dip_quarantine(dip, ret);
 	return ret;
 }
 
@@ -318,6 +388,11 @@ static int dip_apply_layout(struct cannon_dip *dip)
 			if (dip_fields[j] >= DIP_XSIZE)
 				reg->value |= reg->saved & ~DIP_FIELD;
 		}
+	}
+	for (int i = 0; i < ARRAY_SIZE(dip_path); i++, reg++) {
+		reg->offset = dip_path[i].offset;
+		reg->saved = readl(dip->base + reg->offset);
+		reg->value = (reg->saved & ~dip_path[i].mask) | dip_path[i].value;
 	}
 	for (int i = 0; i < ARRAY_SIZE(dm_d1); i++, reg++) {
 		reg->offset = 0x25c0 + i * 4;
@@ -358,6 +433,12 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->value = g2c_d1[i];
 		dip->cq->g2c[i] = cpu_to_le32(reg->value);
 	}
+	for (int i = 0; i < ARRAY_SIZE(c42_d1); i++, reg++) {
+		reg->offset = 0x41c0 + i * 4;
+		reg->saved = readl(dip->base + reg->offset);
+		reg->value = c42_d1[i];
+		dip->cq->c42[i] = cpu_to_le32(reg->value);
+	}
 	ret = dip_submit(dip, 0);
 	if (ret)
 		goto restore;
@@ -387,25 +468,14 @@ static void dip_restore(struct cannon_dip *dip)
 	readl(dip->base + dip_setup[0].offset);
 }
 
-/* START may clear before the final writes drain through LARB9.
- * A busy return leaves runtime PM active and the register image intact.
- * This checks quiescence only, not successful frame completion.
- */
-static bool dip_idle(struct cannon_dip *dip)
-{
-	u32 busy;
-
-	return !readl(dip->base + DIP_START) &&
-	       !readl_poll_timeout(dip->larb, busy, !busy, 10, 20000) &&
-	       !readl(dip->base + DIP_START);
-}
-
 /* mtk_iommu creates a runtime PM supplier link to LARB9. */
 static int dip_resume(struct device *dev)
 {
 	struct cannon_dip *dip = dev_get_drvdata(dev);
 	int ret;
 
+	if (dip->quarantined)
+		return -EIO;
 	for (int i = 0; i < ARRAY_SIZE(dip_ports); i++) {
 		u32 port = readl(dip->larb + LARB_PORT(dip_ports[i]));
 
@@ -440,7 +510,8 @@ static int dip_resume(struct device *dev)
 	if (ret)
 		goto free_raw;
 	ret = dip_apply_layout(dip);
-	if (!ret)
+	/* On a latched fault PM must reflect the still powered device. */
+	if (!ret || dip->quarantined)
 		return 0;
 	dip_free_buffer(dip, &dip->nv12);
 free_raw:
@@ -456,9 +527,6 @@ static int dip_suspend(struct device *dev)
 {
 	struct cannon_dip *dip = dev_get_drvdata(dev);
 
-	if (!dip_idle(dip) || readl(dip->base + DIP_DMA_EN1) ||
-	    readl(dip->base + DIP_DMA_EN2))
-		return -EBUSY;
 	if (dip_unstage(dip))
 		return -EIO;
 	dip_restore(dip);
@@ -551,11 +619,15 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
+	if (dip->quarantined) {
+		pm_runtime_put_noidle(dev);
+		return 0;
+	}
 	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE planes, P2, TDRI and CQ0 staged\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
-	ret = pm_runtime_put_sync_suspend(dev);
-	return ret < 0 ? ret : 0;
+	pm_runtime_put_sync_suspend(dev);
+	return 0;
 }
 
 static const struct dev_pm_ops dip_pm = {
@@ -572,6 +644,7 @@ static struct platform_driver dip_driver = {
 	.probe = dip_probe,
 	.driver = {
 		.name = "cannon-dip",
+		.suppress_bind_attrs = true,
 		.of_match_table = dip_match,
 		.pm = &dip_pm,
 	},

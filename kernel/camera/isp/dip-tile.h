@@ -62,7 +62,7 @@ static inline int dip_pack_tiles(struct dip_tile tiles[2], const struct dip_layo
 				/* IMGI, IMG3O, IMG3BO, GGM, G2C */
 				cpu_to_le32(BIT(13) | BIT(10) | BIT(8) | BIT(3) | BIT(0)),
 				0,
-				cpu_to_le32(BIT(25) | BIT(10)), /* WB, UNP */
+				cpu_to_le32(BIT(10)), /* UNP, bypass untuned WB */
 				0,
 			},
 			.c42_edge = cpu_to_le32(edges),
