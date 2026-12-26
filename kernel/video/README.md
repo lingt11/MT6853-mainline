@@ -35,8 +35,8 @@ HEVC、VP8、VP9、MPEG-2、MPEG-4 和 H.263 解码在驱动内完成。H.264 �
 `Cannon MDP` 和 `Cannon JPEG Encoder` 使用 V4L2 M2M 单平面 MMAP 队列，沿用模块的访问权限，共用视频硬件资源。无需原厂运行库桥接。先设置 OUTPUT 的 NV12 或 NV21 输入，再设置 CAPTURE。输入宽度按 16 像素对齐，高度为偶数。
 
 - JPEG 输出与输入等大，使用 `V4L2_PIX_FMT_JPEG` 和 `V4L2_CID_JPEG_COMPRESSION_QUALITY`，质量映射到四档。读取时使用 `bytesused`。不提供 JPEG 解码。
-- MDP 可输出 NV12 或 NV21。通过 OUTPUT 的 `VIDIOC_S_SELECTION` 设置裁剪，左边界和宽度按 16 对齐，上边界和高度为偶数。通过 `V4L2_CID_ROTATE` 设置 0、90、180 或 270 度，转 90 或 270 度时交换输出宽高。旋转与缩放需分两次提交。
-- 缩放按裁剪后的尺寸匹配下表，其他比例需由应用处理。
+- MDP 可输出 NV12 或 NV21。通过 OUTPUT 的 `VIDIOC_S_SELECTION` 设置裁剪，左边界和宽度按 16 对齐，上边界和高度为偶数。通过 `V4L2_CID_ROTATE` 设置 0、90、180 或 270 度，转 90 或 270 度时交换输出宽高。裁剪、缩放、色度转换和旋转可以一次提交。驱动先缩放再旋转，两个硬件步骤共用一对 DMA 缓冲区。
+- 缩放按裁剪后的输入尺寸和旋转前的输出尺寸匹配下表，其他比例需由应用处理。
 
 | 输入 | 输出 |
 | --- | --- |

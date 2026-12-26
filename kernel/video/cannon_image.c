@@ -237,21 +237,13 @@ static void worker(struct work_struct *work)
 			       *dst = v4l2_m2m_next_dst_buf(m);
 	struct transform t = c->t;
 	int ret = -EINVAL;
-	bool valid = true;
 	if (c->node->jpeg)
 		t.quality = v4l2_ctrl_g_ctrl(c->ctrl);
-	else {
+	else
 		t.rotate = v4l2_ctrl_g_ctrl(c->ctrl);
-		if (t.rotate % 180)
-			valid = t.crop.width == t.dst.height &&
-				t.crop.height == t.dst.width;
-		else if (t.crop.width != t.dst.width ||
-			 t.crop.height != t.dst.height)
-			valid = !t.rotate && find_scale(&t);
-	}
-	if (valid)
-		ret = cannon_image_run(&t, vb2_plane_vaddr(&src->vb2_buf, 0),
-				       vb2_plane_vaddr(&dst->vb2_buf, 0));
+
+	ret = cannon_image_run(&t, vb2_plane_vaddr(&src->vb2_buf, 0),
+			       vb2_plane_vaddr(&dst->vb2_buf, 0));
 	if (ret < 0)
 		pr_warn_ratelimited("%s: job error %d\n", c->node->video.name,
 				    ret);

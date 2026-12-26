@@ -166,7 +166,7 @@ static int image_strip(const struct strip *s, u32 y, u32 uv, u32 oh)
 
 static int image_mdp(const struct transform *t, u32 src, u32 dst)
 {
-	const struct scaling *scale = find_scale(t);
+	const struct scaling *scale = t->rotate ? NULL : find_scale(t);
 	u32 pitch = t->src.width, plane = pitch * t->src.height;
 	u32 w = t->crop.width, h = t->crop.height, ow = t->dst.width,
 	    oh = t->dst.height;
@@ -266,8 +266,28 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 	size_t in = PAGE_ALIGN(src_uv * 3 / 2) + SZ_64K,
 	       out = PAGE_ALIGN(t->dst.sizeimage) + SZ_64K;
 	dma_addr_t bus;
+	size_t total;
+	struct transform first = *t;
+	bool split = false;
 	u8 *mem;
 	int ret;
+
+	/* Match the scaler in sensor coordinates, before WROT. */
+	if (!jpeg) {
+		if (t->rotate % 180)
+			swap(first.dst.width, first.dst.height);
+		first.dst.bytesperline = first.dst.width;
+		if (first.crop.width != first.dst.width ||
+		    first.crop.height != first.dst.height) {
+			if (!find_scale(&first))
+				return -EINVAL;
+			split = t->rotate != 0;
+		}
+	}
+	if (split) {
+		first.rotate = 0;
+		in = max(in, out);
+	}
 	guard(mutex)(&session_lock);
 	if (quarantined)
 		return -EIO;
@@ -287,7 +307,8 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 		ret = -ENODEV;
 		goto close;
 	}
-	mem = dma_alloc_coherent(pool_dev, in + out, &bus, GFP_KERNEL);
+	total = in + out;
+	mem = dma_alloc_coherent(pool_dev, total, &bus, GFP_KERNEL);
 	if (!mem) {
 		ret = -ENOMEM;
 		goto close;
@@ -302,7 +323,25 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 		memcpy(mem, src, t->src.sizeimage);
 	memset(mem + in + t->dst.sizeimage, 0xa5, SZ_64K);
 	ret = jpeg ? image_jpeg(t, bus, bus + in, t->dst.sizeimage) :
-		     image_mdp(t, bus, bus + in);
+		     image_mdp(split ? &first : t, bus, bus + in);
+	if (split && ret > 0) {
+		struct transform last = *t;
+
+		dma_rmb();
+		if (ret != t->dst.sizeimage ||
+		    memchr_inv(mem + in + t->dst.sizeimage, 0xa5, SZ_64K)) {
+			ret = -EOVERFLOW;
+			goto free;
+		}
+		/* The first pass is idle. Reuse its input as final output. */
+		last.src = first.dst;
+		last.crop = (struct v4l2_rect){ 0, 0, last.src.width,
+						last.src.height };
+		memset(mem, 0, t->dst.sizeimage);
+		memset(mem + t->dst.sizeimage, 0xa5, SZ_64K);
+		ret = image_mdp(&last, bus + in, bus);
+		in = 0;
+	}
 	dma_rmb();
 	if (quarantined) {
 		__module_get(THIS_MODULE);
@@ -323,7 +362,7 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 	if (ret > 0)
 		memcpy(dst, mem + in, ret);
 free:
-	dma_free_coherent(pool_dev, in + out, mem, bus);
+	dma_free_coherent(pool_dev, total, mem, bus);
 close:
 	release_session();
 	return ret;
