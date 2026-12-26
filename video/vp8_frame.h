@@ -485,28 +485,3 @@ out:
 		iounmap(v);
 	return ret;
 }
-
-static int vp8_init(void)
-{
-	int ret;
-
-	if (vp9_stream || inter || live || hevc_probe || init_h264 || configure || encode || decode ||
-	    m2m_decode || frames || uhd_clock || stock_clock || hevc_stream || hevc_fetch ||
-	    hevc_frame || hevc_repeat != 1 || height != 240)
-		return -EINVAL;
-	vcore_uv = read_core_uv();
-	if (vcore_uv < DEC_OPP1_MIN_UV)
-		return -EAGAIN;
-	ret = pool_open();
-	if (ret)
-		return ret;
-	mv_size = VP8_POOL;
-	ret = dec_setup();
-	if (ret) {
-		pool_close();
-		return ret;
-	}
-	if (mdp && mdp_open())
-		pr_info("cannon-vcu: VP8 using CPU conversion\n");
-	return 0;
-}

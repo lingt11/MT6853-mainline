@@ -79,8 +79,11 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 {
 	void __iomem *mc, *pp, *mv, *top = vld + 0x800;
 	u32 w = slice->w, rows = slice->h, pixels = w * rows;
-	u32 cols = w / 64, lines = DIV_ROUND_UP(rows, 64);
-	u32 plane = cols * lines * 4096;
+	bool still = slice->venc_idr;
+	u32 ctu = still ? 32 : 64;
+	u32 cols = w / ctu, lines = DIV_ROUND_UP(rows, ctu);
+	/* Keep the same UV base for MDP/CPU conversion in either CTU mode. */
+	u32 plane = w * ALIGN(rows, 64);
 	u32 poc = slice->poc, slot = slice->slot;
 	u32 y = mv_dma + hevc_pic_offset(slot), uv = y + plane;
 	u32 vec = (mv_dma + hevc_vec_offset(slot)) >> 4;
@@ -93,6 +96,8 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	int ret = -ENOMEM;
 	u8 *linear = hevc_stream ? NULL : vzalloc(pixels * 3 / 2);
 
+	if (still)
+		rows = ALIGN(rows, 32);
 	if (!hevc_stream && !linear)
 		return -ENOMEM;
 	mc = ioremap(0x16021000, SZ_4K);
@@ -156,25 +161,25 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 	writel(3, mc + 0x238);
 	writel(1, mc + 0x250);
 	writel(w / 16 - 1, mc + 0x260);
-	writel(lines * 4 - 1, mc + 0x264);
+	writel(lines * (ctu / 16) - 1, mc + 0x264);
 	writel(0, pp + 0x630);
 	writel(header, h + 0xbc);
 	writel((slice->qp << 8) | 0x60, h + 0xc0);
 	writel((slice->filter ? BIT(29) : 0) | (slice->is_b ? 0x04003000 : poc ? 0x0c0030f0 : 0x080000ff), h + 0xc4);
-	writel((slice->anchor + slice->is_b) << 8, h + 0xc8);
+	writel((slice->anchor + slice->is_b + still) << 8, h + 0xc8);
 	writel(slice->refs ? ((slice->refs - 1) << 4) | slice->refs : 0, h + 0xcc);
-	writel(slice->is_b ? 0xffff0015 : poc ? 0xffff0115 : 0xffff1415, h + 0xf4);
+	writel(still ? 0xffff1315 : slice->is_b ? 0xffff0015 : poc ? 0xffff0115 : 0xffff1415, h + 0xf4);
 	writel(((lines - 1) << 16) | (cols - 1), top + 0x68);
 	writel((rows << 16) | w, top + 0x70);
 	writel((lines << 16) | cols, top + 0x94);
 	writel(0, top + 0x100);
-	writel(0x77a1, h + 0xa0);
+	writel(still ? 0x10077a1 : 0x77a1, h + 0xa0);
 	writel(0x11108, h + 0xa4);
-	writel(0x575263, h + 0xa8);
-	writel(slice->video ? 0x2000001 : (slice->wpp ? 0x2000211 : 0x2000011), h + 0xac);
-	writel(0x1a51, h + 0xb0);
+	writel(still ? 0x1574354 : 0x575263, h + 0xa8);
+	writel(still ? 0x5000001 : slice->video ? 0x2000001 : (slice->wpp ? 0x2000211 : 0x2000011), h + 0xac);
+	writel(still ? 0x1a50 : 0x1a51, h + 0xb0);
 	writel(0x1000000, h + 0xb4);
-	writel(1, h + 0xb8);
+	writel(still ? 7 : 1, h + 0xb8);
 	for (i = 0; i < 64; i += 4) {
 		writel(i == (cols - 1) / 32 * 4 ? BIT((cols - 1) % 32) : 0, h + 0x140 + i);
 		writel(i == (lines - 1) / 32 * 4 ? BIT((lines - 1) % 32) : 0, h + 0x180 + i);
@@ -204,8 +209,8 @@ static int hevc_one(void __iomem *vld, void __iomem *h,
 		ret = readl(h + 0xe4) ? -EILSEQ : 0;
 		goto out;
 	}
-	linearize_plane(linear, bank, rows, 32);
-	linearize_plane(linear + pixels, bank + plane, rows / 2, 16);
+	linearize_plane(linear, bank, slice->h, 32);
+	linearize_plane(linear + pixels, bank + plane, slice->h / 2, 16);
 	luma = crc32_le(~0, linear, pixels) ^ ~0;
 	chroma = crc32_le(~0, linear + pixels, pixels / 2) ^ ~0;
 	pr_info_ratelimited("cannon-vcu: HEVC NV12 Y=%08x UV=%08x\n", luma, chroma);

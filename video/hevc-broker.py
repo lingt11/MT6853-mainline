@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""On-demand HEVC, VP8 or VP9 backend. Share the AVC broker's hardware lock."""
+"""On-demand VLD backend. Share the AVC broker's hardware lock."""
 import fcntl
 import os
 from pathlib import Path
@@ -11,8 +11,9 @@ import subprocess
 import time
 import sys
 
-if sys.argv[1:] not in ([], ['vp8'], ['vp9']):
-    raise SystemExit('expected no arguments, vp8 or vp9')
+legacy = {'mpeg2': 2, 'mpeg4': 4, 'h263': 263}
+if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] not in ('vp8', 'vp9', *legacy)):
+    raise SystemExit('unknown video backend')
 codec = sys.argv[1] if sys.argv[1:] else 'hevc'
 params = Path(f'/sys/module/cannon_{codec}/parameters')
 caps = Path('/sys/module/cannon_vcu_caps')
@@ -46,7 +47,8 @@ def serve(request):
     if caps.exists():
         unavailable(request)
         return
-    if run('insmod', './cannon_vcu_caps.ko', f'{codec}_stream=1'):
+    mode = f'mpeg_stream={legacy[codec]}' if codec in legacy else f'{codec}_stream=1'
+    if run('insmod', './cannon_vcu_caps.ko', mode):
         unavailable(request)
         return
     try:

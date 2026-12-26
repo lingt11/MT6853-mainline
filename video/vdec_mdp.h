@@ -447,7 +447,11 @@ static bool mdp_unpack(dma_addr_t base, size_t capacity, u32 stride, u32 plane, 
 	u64 start, before;
 	int ret;
 
-	if (!mdp_guard || mdp_wedged || !cannon_size_ok(width, height) ||
+	/* QCIF and other legacy pictures may be smaller than the AVC floor.
+	 * Keep the tiled pitch, allocation and WROT checks for all formats. */
+	if (!mdp_guard || mdp_wedged ||
+	    (!cannon_size_ok(width, height) && !mpeg_size_ok(263, width, height) &&
+	     !mpeg_size_ok(2, width, height)) ||
 	    width % 16 || height % 8 || stride < width || stride > ALIGN(width, 64) ||
 	    stride % 16 || plane < stride * ALIGN(height, 32) ||
 	    plane > stride * ALIGN(height, 64) || !IS_ALIGNED(plane, 512) ||

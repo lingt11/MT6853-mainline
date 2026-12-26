@@ -14,7 +14,7 @@ static const struct cannon_hevc_au hevc_set[] = {
 
 struct cannon_slice {
 	u32 start, qp;
-	bool wpp, video, filter, is_b;
+	bool wpp, video, filter, is_b, venc_idr;
 	u8 reorder, pending;
 	u32 w, h, nal, poc, refs, slot, anchor;
 };
@@ -110,6 +110,33 @@ static int hevc_sequence(const u8 *d, struct cannon_slice *s)
 	return 0;
 }
 
+/* The on-chip encoder emits 32x32 CTUs, a cropped SPS and IDR_W_RADL.
+ * Accept the same single picture after a HEIF demuxer has restored
+ * the parameter sets. No P/B picture may reference this still mode.
+ */
+static bool hevc_venc_idr(const struct cannon_hevc_au *au, struct cannon_slice *s)
+{
+	for (unsigned int i = 0; i < ARRAY_SIZE(henc_modes); i++) {
+		const struct henc_preset *mode = &henc_modes[i];
+		unsigned int n = sizeof(mode->header);
+
+		while (n && !mode->header[n - 1])
+			n--;
+		if (!n || au->size < n + 8 || memcmp(au->data, mode->header, n))
+			continue;
+		if (!au->data[n + 2])
+			n++;
+		if (memcmp(au->data + n, "\0\0\1\x26\1\xaf", 6))
+			continue;
+		s->w = mode->height == 240 ? 320 : mode->height * 16 / 9;
+		s->h = mode->height;
+		s->nal = n;
+		s->venc_idr = true;
+		return true;
+	}
+	return false;
+}
+
 static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s,
 			 const struct cannon_slice *prev)
 {
@@ -177,16 +204,16 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 		/* Do not strand a delayed P buffer across a new sequence. */
 		if (prev->pending)
 			return -EINVAL;
-		if (au->size < 104)
-			return -EINVAL;
-		if (!memcmp(au->data, hevc_idr, 86) &&
+		if (au->size >= 104 && !memcmp(au->data, hevc_idr, 86) &&
 		    !((au->data[86] ^ hevc_idr[86]) & ~BIT(6)) &&
 		    !memcmp(au->data + 87, hevc_idr + 87, 7)) {
 			s->w = 320;
 			s->h = 240;
 			s->nal = 88;
 			s->wpp = au->data[86] & BIT(6);
-		} else {
+		} else if (!hevc_venc_idr(au, s)) {
+			if (au->size < 104)
+				return -EINVAL;
 			ret = hevc_sequence(au->data, s);
 			if (ret)
 				return ret;
@@ -195,6 +222,8 @@ static int parse_hevc_au(const struct cannon_hevc_au *au, struct cannon_slice *s
 	}
 	code = hevc_ue(&b);
 	qp = 26 + (code & 1 ? (int)(code + 1) / 2 : -(int)(code / 2));
+	if (s->venc_idr && hevc_bits_get(&b, 4) != 0xb)
+		return -EOPNOTSUPP;
 	s->filter = hevc_bits_get(&b, 1);
 	if (qp < 0 || qp > 51)
 		return -EINVAL;

@@ -1,6 +1,57 @@
 # Cannon 视频编解码
 
-MT6853 已在真机上通过 FFmpeg 和 V4L2 M2M 完成 H.264 与 HEVC 硬件编解码。编码支持 IDR、P 帧和目标码率调节，H.264 解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立的 HEVC、VP8 和 VP9 服务。尚未接入 Android MediaCodec。
+MT6853 已在真机上通过 FFmpeg 和 V4L2 M2M 完成 H.264 与 HEVC 硬件编解码。编码支持 IDR、P 帧和目标码率调节，H.264 解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立的 HEVC、VP8、VP9、MPEG-2、MPEG-4 Visual 和 H.263 硬解服务。尚未接入 Android MediaCodec。
+
+## MPEG-2、MPEG-4 Visual 和 H.263 硬解
+
+三个 V4L2 M2M 节点使用 MT6853 VLD 硬件，输出 NV12。每个 OUTPUT 缓冲区提交一张完整图像，最多 1047552 字节。码流和图像地址均由内核管理，应用不能传入寄存器指令。驱动检查头部、尺寸和缓冲区，等待中断及末宏块完成，复用参考帧前等待图像转换结束。各节点与其他编解码器共用设备锁，每次只运行一个任务，按需分配 23 MiB 的解码工作区。MDP 负责将 MM21 图像转换成 NV12，包含 QCIF。沿用已有的转换失败回退和停机保护。
+
+| 节点 | 当前可提交的格式 | 真机短样片 |
+| --- | --- | --- |
+| MPEG2 | 逐行 4:2:0 帧图像，默认量化矩阵，每行一个切片，宽 160–1920、高 128–1088，均为 16 的倍数 | 320×240，4 帧 |
+| MPEG4 | MPEG-4 Part 2 Simple 的矩形 VOL 子集，方形像素，首帧带 VOL，宽 160–1280、高 128–720，均为 16 的倍数 | 320×240，4 帧，另测 1280×720 单帧 |
+| H263 | 基础短头模式，128×96、176×144、352×288、704×576、1408×1152 | 176×144，4 帧，另测 704×576 单帧 |
+
+当前只接入 I/P 帧。切换尺寸要重新设置队列。未覆盖 B 帧、隔行视频、复杂 VOL、可选 H.263 工具和只有容器外带头部的输入。表中尺寸范围是驱动接受的范围，实测仅覆盖最后一列。短样片中每种格式的四帧均完整输出，FFmpeg 报告零解码错误。与参考像素的 PSNR 依次约为 68.9、49.1、49.7 dB。MDP 转换结果与相同硬解帧的线性拷贝结果一致。共享 DMA 域的限制仍然存在，仅用于可信码流。
+
+用已配置的目标内核构建，再在手机已有 Cannon V4L2 桌面服务的基础上安装。保留现有的设备锁和桌面账号限制。以下构建命令在 video 目录运行，安装命令在手机上包含对应文件的目录以 root 执行。
+
+```sh
+make -C "$KDIR" M="$PWD" cannon_vcu_caps.ko cannon_mpeg2.ko cannon_mpeg4.ko cannon_h263.ko
+```
+
+```sh
+install -d -m700 /opt/cannon-player/mpeg
+install -m600 cannon_vcu_caps.ko cannon_mpeg2.ko cannon_mpeg4.ko cannon_h263.ko \
+  hevc-broker.py /opt/cannon-player/mpeg/
+install -m644 cannon-mpeg@.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cannon-mpeg@mpeg2.service cannon-mpeg@mpeg4.service cannon-mpeg@h263.service
+```
+
+应用可根据 FourCC 选择设备，设备编号会随启动顺序变化。示例用直通时间戳保留裸流的每一帧。未修改 mpv 默认白名单。
+
+```sh
+ffmpeg -c:v mpeg2_v4l2m2m -f mpegvideo -i clip.m2v -fps_mode passthrough -f null -
+ffmpeg -c:v mpeg4_v4l2m2m -f m4v -i clip.m4v -fps_mode passthrough -f null -
+ffmpeg -c:v h263_v4l2m2m -f h263 -i clip.h263 -fps_mode passthrough -f null -
+```
+
+### HEIF 的 HEVC 单图载荷
+
+原有 HEVC 编码节点可输出单张 IDR。本轮让 HEVC 解码节点识别同一硬件编码器产生的 32×32 CTU、底部裁切、IDR_W_RADL 码流。沿用 320×240、1280×720、1920×1080、3840×2160 四档参数集，受单帧输入上限约束。320×240 和 1280×720 的各一张合成图已通过硬编和硬解，解码像素与参考逐字节一致。现有 HEVC 服务空闲时，将同版 `cannon_vcu_caps.ko` 安装到 `/opt/cannon-player/hevc/` 供下次请求使用。
+
+这里仅支持单图的硬件编解码。应用负责 HEIF 容器和 hvcC 转换，提交带匹配 VPS、SPS、PPS 的 Annex B 数据。未验证 HEIC 文件端到端读写，不支持任意相机 HEIC、网格拼图或多图序列。
+
+```sh
+ffmpeg -i input.png -vf 'scale=1280:720,format=nv12' -frames:v 1 \
+  -c:v hevc_v4l2m2m -g 30 -bf 0 -b:v 4M -f hevc still.hevc
+ffmpeg -c:v hevc_v4l2m2m -f hevc -i still.hevc -frames:v 1 -f null -
+```
+
+### 原厂接口范围
+
+VCU 返回的 FourCC 也包含原厂软件库。Cannon 的 MPEG-4 和 H.263 编码入口使用 `MP4SwEnc` 和 `libmp4enc_sa.ca7.so`。WVC1 解码入口加载 `libvc1dec_sa.ca7.so` 的 `GetVC1DecoderAPI`，该库提供 `VC1SwDecDecode`。这三项未找到可复用的硬件提交路径，没有注册对应的硬件节点。
 
 ## AV1 软件编解码
 

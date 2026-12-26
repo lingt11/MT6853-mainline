@@ -528,6 +528,34 @@ static struct miscdevice vcu = {
 #include "vp9_stream.h"
 #include "vp8_frame.h"
 #include "vp8_stream.h"
+#include "mpeg_frame.h"
+#include "mpeg_stream.h"
+
+static int legacy_init(unsigned int pool_size)
+{
+	int ret;
+
+	if (vp9_stream || inter || live || hevc_probe || init_h264 || configure || encode || decode ||
+	    m2m_decode || frames || uhd_clock || stock_clock || hevc_stream || hevc_fetch ||
+	    hevc_frame || hevc_repeat != 1 || height != 240)
+		return -EINVAL;
+	vcore_uv = read_core_uv();
+	if (vcore_uv < DEC_OPP1_MIN_UV)
+		return -EAGAIN;
+	ret = pool_open();
+	if (ret)
+		return ret;
+	mv_size = pool_size;
+	ret = dec_setup();
+	if (ret) {
+		pool_close();
+		return ret;
+	}
+	if (mdp && mdp_open())
+		pr_info("cannon-vcu: legacy decoder using CPU conversion\n");
+	return 0;
+}
+
 static int __init start(void)
 {
 	int ret;
@@ -536,8 +564,14 @@ static int __init start(void)
 			    decode || live || header || frames || vp8_stream || vp9_stream ||
 			    hevc_stream || hevc_fetch))
 		return -EINVAL;
+	if (mpeg_stream) {
+		if (vp8_stream || hevc_encode ||
+		    (mpeg_stream != 2 && mpeg_stream != 4 && mpeg_stream != 263))
+			return -EINVAL;
+		return legacy_init(MPG_POOL);
+	}
 	if (vp8_stream)
-		return vp8_init();
+		return legacy_init(VP8_POOL);
 	if (vp9_stream)
 		return vp9_init();
 	if (hevc_stream) {
@@ -632,7 +666,7 @@ static int __init start(void)
 }
 static void __exit stop(void)
 {
-	if (hevc_fetch || vp9_stream || vp8_stream) {
+	if (hevc_fetch || vp9_stream || vp8_stream || mpeg_stream) {
 		mdp_report();
 		if (dec_shutdown())
 			pool_close();

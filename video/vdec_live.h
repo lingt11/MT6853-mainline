@@ -173,7 +173,7 @@ static int dec_setup(void)
 		goto drop;
 	dec_smi = ioremap(0x1602e000, SZ_4K);
 	dec_misc = ioremap(0x16025000, SZ_4K);
-	mv_reg = ioremap(0x16023000, 0x2d8);
+	mv_reg = ioremap(0x16023000, SZ_4K);
 	if (inter)
 		mc_regs = ioremap(0x16021000, SZ_4K);
 	if (!dec_smi || !dec_misc || !mv_reg || (inter && !mc_regs))

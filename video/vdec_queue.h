@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef CANNON_VDEC_QUEUE_H
 #define CANNON_VDEC_QUEUE_H
+#include <linux/videodev2.h>
 enum cannon_kind { CANNON_IDR, CANNON_P, CANNON_B };
 struct cannon_picture {
 	unsigned int slot;
@@ -19,6 +20,28 @@ static inline bool cannon_preset(unsigned int w, unsigned int h)
 {
 	return (w == 320 && h == 240) || (w == 1280 && h == 720) ||
 	       (w == 1920 && h == 1080) || (w == 3840 && h == 2160);
+}
+
+/* Source format is the one-based H.263 PTYPE field. */
+static const struct v4l2_frmsize_discrete h263_sizes[] = {
+	{ 128, 96 }, { 176, 144 }, { 352, 288 }, { 704, 576 }, { 1408, 1152 },
+};
+
+static inline bool mpeg_size_ok(unsigned int id, unsigned int w, unsigned int h)
+{
+	switch (id) {
+	case 2:
+		return w >= 160 && w <= 1920 && h >= 128 && h <= 1088 && !((w | h) & 15);
+	case 4:
+		return w >= 160 && w <= 1280 && h >= 128 && h <= 720 && !((w | h) & 15);
+	case 263:
+		for (unsigned int i = 0; i < ARRAY_SIZE(h263_sizes); i++)
+			if (w == h263_sizes[i].width && h == h263_sizes[i].height)
+				return true;
+		return false;
+	default:
+		return false;
+	}
 }
 
 #define DEC_MIN_W 320U
@@ -53,4 +76,5 @@ extern const struct cannon_codec_ops cannon_henc_v1;
 extern const struct cannon_codec_ops cannon_hevc_v1;
 extern const struct cannon_codec_ops cannon_vp9_v2;
 extern const struct cannon_codec_ops cannon_vp8_v1;
+extern const struct cannon_codec_ops cannon_mpeg_v1;
 #endif
