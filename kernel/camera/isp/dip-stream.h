@@ -1,0 +1,195 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+static DEFINE_MUTEX(dip_lock);
+static struct cannon_dip *provider, *stream;
+static bool accelerate;
+module_param(accelerate, bool, 0400);
+MODULE_PARM_DESC(accelerate, "Allow exclusive Cannon IMGSYS1 jobs after a synthetic frame check");
+
+/* The GCE pulse targets a different block from the DIP register window. */
+static bool dip_has_imgsys(struct cannon_dip *dip)
+{
+	struct of_phandle_args clk;
+	struct resource res;
+	bool valid;
+
+	if (of_parse_phandle_with_args(dip->dev->of_node, "clocks",
+					"#clock-cells", 0, &clk))
+		return false;
+	valid = clk.args_count == 1 && clk.args[0] == 2 &&
+		of_device_is_compatible(clk.np, "mediatek,mt6853-imgsys1-gates") &&
+		!of_address_to_resource(clk.np, 0, &res) &&
+		res.start == 0x15020000 && resource_size(&res) == SZ_4K;
+	of_node_put(clk.np);
+	return valid;
+}
+
+/* DIP_INIT_ARY: clock controls and write-one-to-clear status mode.
+ * Save the implemented bits only, since reserved bits can read as zero.
+ */
+static void dip_session_setup(struct cannon_dip *dip)
+{
+	dip->misc = readl(dip->base + DIP_MISC_SEL);
+	dip->int_en = readl(dip->base + 0x10a0);
+	for (int i = 0; i < ARRAY_SIZE(dip->dcm); i++) {
+		void __iomem *reg = dip->base + 0x1110 + i * 4;
+
+		dip->dcm[i] = readl(reg);
+		writel(i == 7 ? 1 : U32_MAX, reg);
+	}
+	writel(BIT(31), dip->base + 0x10a0);
+}
+
+static void dip_session_release(struct cannon_dip *dip)
+{
+	if (!dip->quarantined && (!dip_idle(dip) ||
+	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2)))
+		dip_quarantine(dip, -EBUSY);
+	if (!dip->quarantined) {
+		writel(dip->misc, dip->base + DIP_MISC_SEL);
+		writel(dip->int_en, dip->base + 0x10a0);
+		for (int i = ARRAY_SIZE(dip->dcm) - 1; i >= 0; i--)
+			writel(dip->dcm[i], dip->base + 0x1110 + i * 4);
+	}
+	pm_runtime_put_sync_suspend(dip->dev);
+}
+
+static int dip_process(struct cannon_dip *dip)
+{
+	int ret;
+
+	if (dip->quarantined || !dip_idle(dip) || !dip_tiles_fit(dip) ||
+	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2))
+		return -EBUSY;
+	if (dip->raw.size != dip->layout.input_size + SZ_64K ||
+	    dip->nv12.size != dip->layout.output_size + SZ_64K)
+		return -EINVAL;
+	memset(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K);
+	ret = dip_submit(dip, dip->phase);
+	if (ret)
+		return ret;
+	if (!dip_idle(dip) || readl(dip->base + DIP_DMA_EN1) ||
+	    readl(dip->base + DIP_DMA_EN2)) {
+		dip_quarantine(dip, -EBUSY);
+		return -EBUSY;
+	}
+	dma_rmb();
+	if (memchr_inv(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K)) {
+		dip_quarantine(dip, -EOVERFLOW);
+		return -EOVERFLOW;
+	}
+	return 0;
+}
+
+/* Both halves must replace the sentinel, including their last chroma rows.
+ * A neutral step on each tile distinguishes an actual image from a stale
+ * completion event or a constant output from a disconnected pipeline.
+ */
+static int dip_check_output(struct cannon_dip *dip)
+{
+	u8 *raw = dip->raw.cpu, *out = dip->nv12.cpu;
+	int ret;
+
+	for (int y = 0; y < 720; y++)
+		for (int x = 0; x < 1600; x += 800) {
+			memset(raw + 1600 * y + x, 0, 400);
+			memset(raw + 1600 * y + x + 400, 255, 400);
+		}
+	memset(out, 0x5a, dip->layout.output_size);
+	ret = dip_process(dip);
+	if (ret)
+		return ret;
+	for (int x = 0; x < 1280; x += 640) {
+		for (int y = 0; y < 720; y++) {
+			u8 *row = out + 1280 * y + x;
+
+			if (row[480] < row[160] + 48)
+				return -ENODATA;
+		}
+		for (int y = 0; y < 360; y++) {
+			u8 *uv = out + dip->layout.uv_offset + 1280 * y + x;
+
+			if (uv[160] == 0x5a && uv[161] == 0x5a)
+				return -ENODATA;
+		}
+	}
+	return 0;
+}
+
+static int dip_begin(bool rear)
+{
+	struct cannon_dip *dip;
+	int ret = -ENODEV;
+
+	mutex_lock(&dip_lock);
+	dip = provider;
+	if (!dip || stream || dip->quarantined || dip->failed)
+		goto out;
+	ret = pm_runtime_resume_and_get(dip->dev);
+	if (ret < 0)
+		goto out;
+	if (dip->quarantined) {
+		pm_runtime_put_noidle(dip->dev);
+		ret = -EIO;
+		goto out;
+	}
+	if (readl(dip->base + 0x1060)) {
+		pm_runtime_put_sync_suspend(dip->dev);
+		ret = -EBUSY;
+		goto out;
+	}
+	/* GRBG rear, GBRG front. */
+	dip->phase = rear ? 2 : 1;
+	dip_session_setup(dip);
+	ret = dip_pack_tiles(dip->tiles, &dip->layout, dip->phase);
+	if (!ret)
+		ret = dip_check_output(dip);
+	if (ret) {
+		dev_err(dip->dev, "DIP frame qualification failed: %d\n", ret);
+		dip->failed = true;
+		dip_session_release(dip);
+	} else {
+		stream = dip;
+	}
+out:
+	mutex_unlock(&dip_lock);
+	return ret;
+}
+
+static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
+{
+	struct cannon_dip *dip;
+	int ret = -EINVAL;
+
+	mutex_lock(&dip_lock);
+	dip = stream;
+	if (!dip || dip->failed || dip->quarantined || !src || !dst ||
+	    bytes != dip->layout.input_size || capacity < dip->layout.output_size)
+		goto out;
+	memcpy(dip->raw.cpu, src, bytes);
+	memset(dip->nv12.cpu, 0, dip->layout.output_size);
+	ret = dip_process(dip);
+	if (!ret)
+		memcpy(dst, dip->nv12.cpu, dip->layout.output_size);
+	else
+		dip->failed = true;
+out:
+	mutex_unlock(&dip_lock);
+	return ret;
+}
+
+static void dip_end(void)
+{
+	mutex_lock(&dip_lock);
+	if (stream) {
+		dip_session_release(stream);
+		stream = NULL;
+	}
+	mutex_unlock(&dip_lock);
+}
+
+const struct cannon_dip_ops cannon_dip_camera = {
+	.begin = dip_begin,
+	.convert = dip_convert,
+	.end = dip_end,
+};
+EXPORT_SYMBOL_GPL(cannon_dip_camera);

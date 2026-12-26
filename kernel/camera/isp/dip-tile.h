@@ -55,10 +55,10 @@ static inline int dip_pack_tiles(struct dip_tile tiles[2], const struct dip_layo
 			return -EINVAL;
 		tiles[i] = (struct dip_tile) {
 			.ctrl = {
-				/* C42, load size minus one, Bayer phase, last IRQ, edges */
-				cpu_to_le32(BIT(31) | ((words - 1) << 12) |
+				/* load size minus one, Bayer phase, last IRQ, edges */
+				cpu_to_le32(((words - 1) << 12) |
 					    (pixel_id << 6) | last_irq | edges),
-				cpu_to_le32(BIT(26) | BIT(1)), /* DM, CCM */
+				cpu_to_le32(BIT(26) | BIT(1) | BIT(0)), /* DM, CCM, C42_D2 */
 				/* IMGI, IMG3O, IMG3BO, GGM, G2C */
 				cpu_to_le32(BIT(13) | BIT(10) | BIT(8) | BIT(3) | BIT(0)),
 				0,

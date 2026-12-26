@@ -14,6 +14,10 @@ struct dip_cq_entry {
 };
 
 /* No DMA addresses, triggers, or enables in the register payload. */
+struct dip_cq_plane {
+	__le32 offset, reserved, xsize, ysize, stride;
+} __aligned(16);
+
 struct dip_cq {
 	struct dip_cq_entry slot[DIP_CQ_SLOTS + 1];
 	__le32 ccm[9] __aligned(16);
@@ -21,6 +25,13 @@ struct dip_cq {
 	__le32 g2c[6] __aligned(16);
 	__le32 dm[26] __aligned(16);
 	__le32 c42[2] __aligned(16);
+	struct dip_cq_plane planes[3];
+	__le32 tdr[8] __aligned(16);
+	__le32 imgi_ctl[2] __aligned(16);
+	__le32 imgi_ext __aligned(16);
+	__le32 y_ctl __aligned(16);
+	__le32 uv_ctl __aligned(16);
+	__le32 origin __aligned(16);
 };
 
 static inline void dip_cq_load(struct dip_cq_entry *entry, u32 offset,
@@ -40,15 +51,29 @@ static inline void dip_cq_init(struct dip_cq *cq, u32 base)
 						  DIP_CQ_END : DIP_CQ_SKIP);
 		cq->slot[i].source = 0;
 	}
+	/* DIP_DMA::write2CQ loads the plane geometry after each base.
+	 * Do not replay a base or a trigger from the DMA table.
+	 */
+	dip_cq_load(&cq->slot[1], 0x10, 1, base + offsetof(struct dip_cq, imgi_ext));
+	dip_cq_load(&cq->slot[3], 0x204, 5, base + offsetof(struct dip_cq, planes[0]));
+	dip_cq_load(&cq->slot[34], 0x894, 5, base + offsetof(struct dip_cq, planes[1]));
+	dip_cq_load(&cq->slot[35], 0x8b4, 1, base + offsetof(struct dip_cq, origin));
+	dip_cq_load(&cq->slot[36], 0x904, 5, base + offsetof(struct dip_cq, planes[2]));
+	dip_cq_load(&cq->slot[37], 0x924, 1, base + offsetof(struct dip_cq, origin));
+	dip_cq_load(&cq->slot[49], 0x1060, ARRAY_SIZE(cq->tdr),
+		    base + offsetof(struct dip_cq, tdr));
 	dip_cq_load(&cq->slot[65], 0x25c0, ARRAY_SIZE(cq->dm),
 		    base + offsetof(struct dip_cq, dm));
 	dip_cq_load(&cq->slot[71], 0x3040, ARRAY_SIZE(cq->ccm),
 		    base + offsetof(struct dip_cq, ccm));
 	dip_cq_load(&cq->slot[73], 0x30c0, ARRAY_SIZE(cq->ggm),
 		    base + offsetof(struct dip_cq, ggm));
-	dip_cq_load(&cq->slot[83], 0x41c0, ARRAY_SIZE(cq->c42),
+	dip_cq_load(&cq->slot[113], 0x61c0, ARRAY_SIZE(cq->c42),
 		    base + offsetof(struct dip_cq, c42));
 	dip_cq_load(&cq->slot[112], 0x6180, ARRAY_SIZE(cq->g2c),
 		    base + offsetof(struct dip_cq, g2c));
+	dip_cq_load(&cq->slot[77], 0x4000, 2, base + offsetof(struct dip_cq, imgi_ctl));
+	dip_cq_load(&cq->slot[138], 0x7980, 1, base + offsetof(struct dip_cq, y_ctl));
+	dip_cq_load(&cq->slot[139], 0x79c0, 1, base + offsetof(struct dip_cq, uv_ctl));
 }
 #endif

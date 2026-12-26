@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef CANNON_DIP_CAMERA_H
+#define CANNON_DIP_CAMERA_H
+/* A successful begin holds runtime power until end. The caller holds the
+ * module reference and serializes the entire stream with camera_lock.
+ */
+struct cannon_dip_ops {
+	int (*begin)(bool rear);
+	int (*convert)(const u8 *src, size_t bytes, u8 *dst, size_t capacity);
+	void (*end)(void);
+};
+extern const struct cannon_dip_ops cannon_dip_camera;
+#endif

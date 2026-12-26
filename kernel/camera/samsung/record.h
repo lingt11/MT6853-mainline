@@ -6,6 +6,8 @@ struct hd_buffer {
 };
 
 #include "yuyv.h"
+#include "../isp/dip-camera.h"
+static const struct cannon_dip_ops *isp_ops;
 static DEFINE_MUTEX(stream_lock);
 static struct cannon_node *source;
 static struct hd_buffer *pending;
@@ -63,10 +65,12 @@ static int publish_hd(u32 frame, u64 stamp)
 		return -EFAULT;
 	if (source->wide)
 		make_wide_yuv(dst, scratch, source->macro, source->pix.pixelformat == V4L2_PIX_FMT_NV12);
-	else if (standard)
-		make_yuv(dst, scratch, source->rear,
-			 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
-	else
+	else if (standard) {
+		if (!isp_ops || isp_ops->convert(scratch, HD_BYTES, dst,
+						 vb2_plane_size(vb, 0)))
+			make_yuv(dst, scratch, source->rear,
+				 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
+	} else
 		cannon_pack10(dst, scratch, HD_BYTES / 5);
 	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
 	vb->timestamp = stamp;
@@ -164,7 +168,20 @@ static void hd_worker(struct work_struct *work)
 		line_count = v4l2_ctrl_g_ctrl(n->exposure);
 		gain_code = v4l2_ctrl_g_ctrl(n->gain);
 	}
+	if (n->pdev && !quarantined && standard && !n->wide &&
+	    n->pix.pixelformat == V4L2_PIX_FMT_NV12) {
+		isp_ops = symbol_get(cannon_dip_camera);
+		if (isp_ops && isp_ops->begin(n->rear)) {
+			symbol_put(cannon_dip_camera);
+			isp_ops = NULL;
+		}
+	}
 	ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
+	if (isp_ops) {
+		isp_ops->end();
+		symbol_put(cannon_dip_camera);
+		isp_ops = NULL;
+	}
 	if (n->pdev)
 		dev_info(&n->pdev->dev, "HD end exposure=%u gain=%u\n", line_count, gain_code);
 	mutex_unlock(&camera_lock);
