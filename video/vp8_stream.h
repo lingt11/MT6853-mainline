@@ -22,7 +22,8 @@ static int vp8_select(unsigned int w, unsigned int h)
 {
 	if (!vp8_stream || vp8_selected || !vp8_size_ok(w, h))
 		return -EINVAL;
-	width = dec_stride = w;
+	width = w;
+	dec_stride = ALIGN(w, 16);
 	height = h;
 	vp8_selected = true;
 	return 0;
@@ -79,7 +80,8 @@ static int vp8_submit(const u8 *src, unsigned int len, bool restart,
 		goto fault;
 	}
 	if (f.w != width || f.h != height) {
-		width = dec_stride = f.w;
+		width = f.w;
+		dec_stride = ALIGN(f.w, 16);
 		height = f.h;
 		vp8_valid = false;
 		ret = -EPIPE;
@@ -119,11 +121,11 @@ out:
 
 static void vp8_copy(unsigned int slot, u8 *dst)
 {
-	u32 plane = width * ALIGN(height, 32);
+	u32 plane = dec_stride * ALIGN(height, 32);
 	const u8 *bank = mv_cpu + VP8_PIC(slot);
 
 	dma_rmb();
-	if (!mdp_unpack(mv_dma + VP8_PIC(slot), VP8_BANK, width, plane, dst) &&
+	if (!mdp_unpack(mv_dma + VP8_PIC(slot), VP8_BANK, dec_stride, plane, dst) &&
 	    !READ_ONCE(mdp_wedged)) {
 		mdp_fallbacks++;
 		linearize_plane(dst, bank, height, 32);

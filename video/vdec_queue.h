@@ -32,7 +32,7 @@ static inline bool cannon_preset(unsigned int w, unsigned int h)
 static inline bool vp8_size_ok(unsigned int w, unsigned int h)
 {
 	return w >= DEC_MIN_W && w <= VP8_MAX_W && h >= DEC_MIN_H && h <= VP8_MAX_H &&
-	       !(w % 16) && !(h % 8);
+	       !((w | h) & 1);
 }
 static inline bool cannon_size_ok(unsigned int w, unsigned int h)
 {

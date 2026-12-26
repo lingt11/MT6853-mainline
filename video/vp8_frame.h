@@ -23,10 +23,19 @@ struct vp8_probs {
 static struct vp8_probs vp8_ctx;
 static s8 vp8_lf[8];
 
+/* Feature data and the per-macroblock map have independent update flags.
+ * A keyframe resets both, including when segmentation is disabled. */
+static struct {
+	bool absolute;
+	s8 quant[4], filter[4];
+	u32 map[0x440];
+} vp8_seg;
+
 struct vp8_pic {
 	u32 first, w, h, slot;
 	bool inter, show, simple, deltas, entropy, last, golden, alt;
-	u8 type, level, sharp, copy_gold, copy_alt, bias;
+	bool segmented, update_map;
+	u8 version, level, sharp, copy_gold, copy_alt, bias;
 	s8 lf[8];
 };
 
@@ -38,10 +47,10 @@ static int vp8_header(const u8 *data, u32 size, struct vp8_pic *f)
 		return -EINVAL;
 	tag = get_unaligned_le24(data);
 	f->inter = tag & 1;
-	f->type = (tag >> 1) & 7;
+	f->version = (tag >> 1) & 7;
 	f->show = tag & BIT(4);
 	f->first = (tag >> 5) + (f->inter ? 3 : 10);
-	if (f->type || (tag >> 5) < 2 || f->first >= size || f->first >= BIT(19))
+	if (f->version > 3 || (tag >> 5) < 2 || f->first >= size || f->first >= BIT(19))
 		return -EOPNOTSUPP;
 	if (f->inter) {
 		f->w = width;
@@ -139,26 +148,62 @@ static int vp8_delta(void __iomem *p, u32 n)
 	return vp8_lit(p, 1) ? -v : v;
 }
 
-static void vp8_quant(void __iomem *vld, void __iomem *p)
+static void vp8_segments(void __iomem *p, struct vp8_pic *f)
 {
-	int q = vp8_lit(p, 7), d[5] = {};
-	u32 y, y2, uv;
+	u32 probs = 0;
+
+	f->segmented = vp8_lit(p, 1);
+	if (!f->segmented)
+		return;
+	f->update_map = vp8_lit(p, 1);
+	if (vp8_lit(p, 1)) {
+		vp8_seg.absolute = vp8_lit(p, 1);
+		for (int i = 0; i < 4; i++)
+			vp8_seg.quant[i] = vp8_lit(p, 1) ? vp8_delta(p, 7) : 0;
+		for (int i = 0; i < 4; i++)
+			vp8_seg.filter[i] = vp8_lit(p, 1) ? vp8_delta(p, 6) : 0;
+	}
+	if (!f->update_map)
+		return;
+	for (int i = 0; i < 3; i++) {
+		u32 prob = vp8_lit(p, 1) ? vp8_lit(p, 8) : 255;
+
+		probs |= prob << (8 * i);
+	}
+	writel(0, p + 0x108);
+	writel(probs, p + 0x10c);
+}
+
+static int vp8_adjust(bool enabled, int base, int feature, int limit)
+{
+	if (!enabled)
+		return base;
+	return clamp((vp8_seg.absolute ? 0 : base) + feature, 0, limit);
+}
+
+static void vp8_quant(void __iomem *vld, void __iomem *p, const struct vp8_pic *f)
+{
+	int base = vp8_lit(p, 7), delta[5] = {};
 
 	for (int i = 0; i < 5; i++)
 		if (vp8_lit(p, 1))
-			d[i] = clamp(q + vp8_delta(p, 4), 0, 127);
-		else
-			d[i] = q;
-	y = (vp8_dc_qlookup[d[0]] << 16) | vp8_ac_qlookup[q];
-	y2 = (vp8_dc_qlookup[d[1]] << 17) |
-	     max(8, (vp8_ac_qlookup[d[2]] * 101581) >> 16);
-	uv = (min(132, (int)vp8_dc_qlookup[d[3]]) << 16) | vp8_ac_qlookup[d[4]];
-	for (int i = 0; i < 64; i += 16) {
-		writel(i, vld + 0x260);
+			delta[i] = vp8_delta(p, 4);
+	for (int i = 0; i < 4; i++) {
+		int q = vp8_adjust(f->segmented, base, vp8_seg.quant[i], 127);
+		int d[5];
+		u32 y, y2, uv;
+
+		for (int j = 0; j < 5; j++)
+			d[j] = clamp(q + delta[j], 0, 127);
+		y = (vp8_dc_qlookup[d[0]] << 16) | vp8_ac_qlookup[q];
+		y2 = (vp8_dc_qlookup[d[1]] << 17) |
+		     max(8, (vp8_ac_qlookup[d[2]] * 101581) >> 16);
+		uv = (min(132, (int)vp8_dc_qlookup[d[3]]) << 16) | vp8_ac_qlookup[d[4]];
+		writel(i * 16, vld + 0x260);
 		writel(y2, vld + 0x264);
-		writel(i + 4, vld + 0x260);
+		writel(i * 16 + 4, vld + 0x260);
 		writel(y, vld + 0x264);
-		writel(i + 8, vld + 0x260);
+		writel(i * 16 + 8, vld + 0x260);
 		writel(uv, vld + 0x264);
 	}
 }
@@ -209,8 +254,8 @@ static int vp8_parse(void __iomem *vld, void __iomem *p, void __iomem *bs,
 			return -EBADMSG;
 		readl(p + 0x20);
 	}
-	writel(((DIV_ROUND_UP(f->h, 16) - 1) << 16) | (f->w / 16 - 1), vld + 0x868);
-	writel((f->first << 8) | f->inter, p + 0xa8);
+	writel(((DIV_ROUND_UP(f->h, 16) - 1) << 16) | (DIV_ROUND_UP(f->w, 16) - 1), vld + 0x868);
+	writel((f->first << 8) | (f->version << 1) | f->inter, p + 0xa8);
 	if (!f->inter)
 		vp8_mv_probs(p, false);
 	readl(p + 0x110);
@@ -219,8 +264,7 @@ static int vp8_parse(void __iomem *vld, void __iomem *p, void __iomem *bs,
 			return -EOPNOTSUPP;
 		vp8_lit(p, 1);
 	}
-	if (vp8_lit(p, 1)) /* segmentation */
-		return -EOPNOTSUPP;
+	vp8_segments(p, f);
 	f->simple = vp8_lit(p, 1);
 	f->level = vp8_lit(p, 6);
 	f->sharp = vp8_lit(p, 3);
@@ -232,7 +276,7 @@ static int vp8_parse(void __iomem *vld, void __iomem *p, void __iomem *bs,
 	ret = vp8_parts(p, bs, lower_32_bits(mv_dma), data, size, f->first, &parts);
 	if (ret)
 		return ret;
-	vp8_quant(vld, p);
+	vp8_quant(vld, p, f);
 	if (f->inter) {
 		f->golden = vp8_lit(p, 1);
 		f->alt = vp8_lit(p, 1);
@@ -255,7 +299,8 @@ static int vp8_parse(void __iomem *vld, void __iomem *p, void __iomem *bs,
 	if (ret)
 		return ret;
 	skip = vp8_lit(p, 1);
-	writel((parts << 12) | (skip << 16), p + 0xac);
+	writel((f->segmented << 4) | (f->update_map << 8) |
+	       (parts << 12) | (skip << 16), p + 0xac);
 	if (skip)
 		probs = vp8_lit(p, 8);
 	if (f->inter)
@@ -290,7 +335,7 @@ static int vp8_decode(const u8 *data, u32 len, struct vp8_pic *f)
 {
 	void __iomem *v, *mc, *pp, *bs2, *vp, *p, *bs;
 	u32 base = lower_32_bits(mv_dma), y = base + VP8_PIC(f->slot);
-	u32 w = f->w, h = f->h, plane = w * ALIGN(h, 32), uv = y + plane;
+	u32 w = ALIGN(f->w, 16), h = f->h, plane = w * ALIGN(h, 32), uv = y + plane;
 	u32 state, rows = DIV_ROUND_UP(h, 16), cols = w / 16;
 	u8 *bank = mv_cpu + VP8_PIC(f->slot);
 	int ret = -ENOMEM;
@@ -310,6 +355,7 @@ static int vp8_decode(const u8 *data, u32 len, struct vp8_pic *f)
 	p = vp + 0x800;
 	if (!f->inter) {
 		vp8_defaults();
+		memset(&vp8_seg, 0, sizeof(vp8_seg));
 		memset(mv_cpu + VP8_SEG, 0, VP8_PICS - VP8_SEG);
 	}
 	memcpy(mv_cpu, data, len);
@@ -335,10 +381,11 @@ static int vp8_decode(const u8 *data, u32 len, struct vp8_pic *f)
 	writel(1, p + 0x144);
 	writel(0, p + 0x144);
 	writel(1, dec_misc + 4);
-	/* Clear the segment ID SRAM. Segmented streams are rejected. */
-	for (u32 i = 0; i < 272 * 4; i++) {
+	/* VDEC is power-cycled between frames. Restore the segment IDs in
+	 * descending word order within each 128-bit SRAM line. */
+	for (u32 i = 0; i < ARRAY_SIZE(vp8_seg.map); i++) {
 		writel(BIT(16) | (i ^ 3), mc + 0x93c);
-		writel(0, mc + 0x940);
+		writel(vp8_seg.map[i ^ 3], mc + 0x940);
 	}
 	ret = vp8_parse(v, p, bs, data, len, f);
 	if (ret)
@@ -352,7 +399,8 @@ static int vp8_decode(const u8 *data, u32 len, struct vp8_pic *f)
 	writel(w, mc + 0x208);
 	writel(ALIGN(h, 16), mc + 0x20c);
 	writel(cols, mc + 0x980);
-	writel(0x10, mc + 0x97c);
+	/* Version 0 uses six-tap interpolation, version 3 full-pixel MVs. */
+	writel(f->version == 0 ? BIT(4) : f->version == 3 ? BIT(8) : 0, mc + 0x97c);
 	writel(plane, mc + 0x934);
 	for (int i = 0; i < 3; i++)
 		writel(f->inter ? base + VP8_PIC(vp8_ref[i]) : y, mc + 0x3e0 + 4 * i);
@@ -369,10 +417,15 @@ static int vp8_decode(const u8 *data, u32 len, struct vp8_pic *f)
 	writel(base + VP8_AUX1, mc + 0xa24);
 	writel(readl(dec_misc + 0xf0) | 1, dec_misc + 0xf0);
 	if (f->level) {
+		u32 levels = 0;
+
+		for (int i = 0; i < 4; i++)
+			levels |= vp8_adjust(f->segmented, f->level, vp8_seg.filter[i], 63)
+				  << (8 * i);
 		writel(f->simple ? 2 : 3, mc + 0x238);
 		writel(1 | (f->simple << 4) | (f->deltas << 8) |
 		       (f->inter << 12) | (f->sharp << 16), pp + 0x20);
-		writel(f->level * 0x01010101, pp + 0x24);
+		writel(levels, pp + 0x24);
 		writel(get_unaligned_le32(f->lf), pp + 0x28);
 		writel(get_unaligned_le32(f->lf + 4), pp + 0x2c);
 	}
@@ -398,6 +451,12 @@ static int vp8_decode(const u8 *data, u32 len, struct vp8_pic *f)
 	if (readl(p + 0x15c)) {
 		ret = -EILSEQ;
 		goto reset;
+	}
+	if (f->update_map) {
+		for (u32 i = 0; i < ARRAY_SIZE(vp8_seg.map); i++) {
+			writel(i ^ 3, mc + 0x93c);
+			vp8_seg.map[i ^ 3] = readl(mc + 0x940);
+		}
 	}
 	if (hevc_dirty(bank + plane * 3 / 2, SZ_64K) ||
 	    hevc_dirty(mv_cpu + VP8_FIFO, SZ_64K) ||
