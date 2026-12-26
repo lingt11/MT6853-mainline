@@ -99,6 +99,60 @@ static int dip_process(struct cannon_dip *dip)
 	return 0;
 }
 
+/* LARB9 monitor is shared. Only borrow an idle, unconfigured counter
+ * for the synthetic frame, never for a sensor buffer. Do not clear it.
+ */
+static int monitor_port = -1;
+module_param(monitor_port, int, 0400);
+MODULE_PARM_DESC(monitor_port, "Synthetic frame LARB9 counters (-1 off, 0 IMGI, 9 IMG3O)");
+
+#define DIP_MON_EN	0x400
+#define DIP_MON_PORT	0x408
+#define DIP_MON_CON	0x40c
+#define DIP_MON_REQ	0x414
+#define DIP_MON_BEAT	0x418
+#define DIP_MON_BYTE	0x41c
+
+static int dip_qualify_dma(struct cannon_dip *dip)
+{
+	void __iomem *larb = dip->larb;
+	u32 req, beat, bytes;
+	int ret;
+
+	if (monitor_port != 0 && monitor_port != 9)
+		return dip_process(dip);
+	if (readl(larb + DIP_MON_EN) || readl(larb + DIP_MON_PORT) ||
+	    readl(larb + DIP_MON_CON)) {
+		dev_warn(dip->dev, "LARB9 counters already configured, skipping monitor\n");
+		return dip_process(dip);
+	}
+
+	writel(monitor_port, larb + DIP_MON_PORT);
+	req = readl(larb + DIP_MON_REQ);
+	beat = readl(larb + DIP_MON_BEAT);
+	bytes = readl(larb + DIP_MON_BYTE);
+	writel(1, larb + DIP_MON_EN);
+	if (readl(larb + DIP_MON_EN) != 1 ||
+	    readl(larb + DIP_MON_PORT) != monitor_port) {
+		writel(0, larb + DIP_MON_EN);
+		writel(0, larb + DIP_MON_PORT);
+		dev_warn(dip->dev, "LARB9 monitor unavailable\n");
+		return dip_process(dip);
+	}
+
+	ret = dip_process(dip);
+	writel(0, larb + DIP_MON_EN);
+	req = readl(larb + DIP_MON_REQ) - req;
+	beat = readl(larb + DIP_MON_BEAT) - beat;
+	bytes = readl(larb + DIP_MON_BYTE) - bytes;
+	writel(0, larb + DIP_MON_PORT);
+	if (readl(larb + DIP_MON_PORT) || readl(larb + DIP_MON_EN))
+		dev_warn(dip->dev, "LARB9 monitor restore failed\n");
+	dev_info(dip->dev, "LARB9 port %d requests=%u beats=%u bytes=%u\n",
+		 monitor_port, req, beat, bytes);
+	return ret;
+}
+
 /* Both halves must replace the sentinel, including their last chroma rows.
  * A neutral step on each tile distinguishes an actual image from a stale
  * completion event or a constant output from a disconnected pipeline.
@@ -114,7 +168,7 @@ static int dip_check_output(struct cannon_dip *dip)
 			memset(raw + 1600 * y + x + 400, 255, 400);
 		}
 	memset(out, 0x5a, dip->layout.output_size);
-	ret = dip_process(dip);
+	ret = dip_qualify_dma(dip);
 	if (ret == -ETIMEDOUT && dip->quarantined && !dip->stalled) {
 		size_t y = dip->layout.uv_offset;
 
