@@ -13,6 +13,7 @@
 #include "dip-layout.h"
 #include "dip-tile.h"
 #include "dip-gce.h"
+#include "dip-cq.h"
 
 #define DIP_TDRI_BASE	0x004
 #define DIP_START	0x1000
@@ -32,7 +33,7 @@ static const struct {
 	u16 offset;
 	u32 value;
 } dip_setup[] = {
-	{ 0x1210, 0x4b8 }, { 0x1204, 0x11 },
+	{ 0x1210, DIP_CQ_BYTES }, { 0x1204, 0x11 },
 	{ 0x218, 0x80000100 }, { 0x21c, 0x01000100 }, { 0x220, 0x00ab008b },
 	{ 0x8a8, 0x80000080 }, { 0x8ac, 0x00800080 }, { 0x8b0, 0x00550045 },
 	{ 0x918, 0x80000040 }, { 0x91c, 0x00400040 }, { 0x920, 0x002b0023 },
@@ -98,6 +99,8 @@ struct cannon_dip {
 	struct dip_layout layout;
 	struct dip_tile *tiles;
 	dma_addr_t tdri;
+	struct dip_cq *cq;
+	dma_addr_t cq_dma;
 	struct dip_reg regs[DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
 			    ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
@@ -221,17 +224,20 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->offset = 0x3040 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = ccm_d1[i];
+		dip->cq->ccm[i] = cpu_to_le32(reg->value);
 	}
 	for (int i = 0; i < DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl); i++, reg++) {
 		reg->offset = 0x30c0 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = i < DIP_GGM_ENTRIES ? dip_gamma(i) :
 			     ggm_ctrl[i - DIP_GGM_ENTRIES];
+		dip->cq->ggm[i] = cpu_to_le32(reg->value);
 	}
 	for (int i = 0; i < ARRAY_SIZE(g2c_d1); i++, reg++) {
 		reg->offset = 0x6180 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = g2c_d1[i];
+		dip->cq->g2c[i] = cpu_to_le32(reg->value);
 	}
 	ret = dip_submit(dip);
 	if (ret)
@@ -253,8 +259,11 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		 */
 		dma_wmb();
 		writel(lower_32_bits(dip->tdri), dip->base + DIP_TDRI_BASE);
-		if (readl(dip->base + DIP_TDRI_BASE) == lower_32_bits(dip->tdri))
+		writel(lower_32_bits(dip->cq_dma), dip->base + DIP_CQ0_BASE);
+		if (readl(dip->base + DIP_CQ0_BASE) == lower_32_bits(dip->cq_dma) &&
+		    readl(dip->base + DIP_TDRI_BASE) == lower_32_bits(dip->tdri))
 			return 0;
+		writel(0, dip->base + DIP_CQ0_BASE);
 		writel(0, dip->base + DIP_TDRI_BASE);
 		readl(dip->base + DIP_TDRI_BASE);
 		ret = -EIO;
@@ -333,8 +342,9 @@ static int dip_suspend(struct device *dev)
 
 	if (!dip_idle(dip))
 		return -EBUSY;
+	writel(0, dip->base + DIP_CQ0_BASE);
 	writel(0, dip->base + DIP_TDRI_BASE);
-	if (readl(dip->base + DIP_TDRI_BASE))
+	if (readl(dip->base + DIP_CQ0_BASE) || readl(dip->base + DIP_TDRI_BASE))
 		return -EIO;
 	if (dip_restore_layout(dip))
 		return -EIO;
@@ -406,6 +416,17 @@ put:
 	if (!dip->tdri || !IS_ALIGNED(dip->tdri, 16) ||
 	    dip->tdri > U32_MAX - (2 * sizeof(*dip->tiles) - 1))
 		return -ERANGE;
+	static_assert(sizeof(dip->cq->slot) == DIP_CQ_BYTES);
+	static_assert(ARRAY_SIZE(dip->cq->ccm) == ARRAY_SIZE(ccm_d1));
+	static_assert(ARRAY_SIZE(dip->cq->ggm) == DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl));
+	static_assert(ARRAY_SIZE(dip->cq->g2c) == ARRAY_SIZE(g2c_d1));
+	dip->cq = dmam_alloc_coherent(dev, sizeof(*dip->cq), &dip->cq_dma, GFP_KERNEL);
+	if (!dip->cq)
+		return -ENOMEM;
+	if (!dip->cq_dma || !IS_ALIGNED(dip->cq_dma, 16) ||
+	    dip->cq_dma > U32_MAX - (sizeof(*dip->cq) - 1))
+		return -ERANGE;
+	dip_cq_init(dip->cq, lower_32_bits(dip->cq_dma));
 	dip->dev = dev;
 	init_completion(&dip->queue.done);
 	platform_set_drvdata(pdev, dip);
@@ -415,7 +436,7 @@ put:
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "DIP power or DMA setup\n");
-	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM, GGM, G2C and TDRI ready\n",
+	dev_info(dev, "IMGI %u bytes, IMG3O %u + %u bytes, GCE geometry, DM, CCM, GGM, G2C, TDRI and CQ0 staged\n",
 		 dip->layout.input_size, dip->layout.uv_offset,
 		 dip->layout.output_size - dip->layout.uv_offset);
 	ret = pm_runtime_put_sync_suspend(dev);
