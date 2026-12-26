@@ -1,0 +1,27 @@
+--- a/drivers/gpu/cannon-kbase-core/mali_kbase_mem_linux.c
++++ b/drivers/gpu/cannon-kbase-core/mali_kbase_mem_linux.c
+@@ -2948,8 +2948,7 @@
+ 
+ 	if (!(vma->vm_flags & VM_READ))
+ 		vm_flags_clear(vma, VM_MAYREAD);
+-	if (!(vma->vm_flags & VM_WRITE))
+-		vm_flags_clear(vma, VM_MAYWRITE);
++	/* Linux 7.4 forbids clearing MAYWRITE on an MM-managed VMA. */
+ 
+ 	if (nr_pages == 0) {
+ 		err = -EINVAL;
+@@ -3390,9 +3389,11 @@
+ 
+ 	spin_unlock(&kctx->mm_update_lock);
+ 
+-	/* no real access */
+-	vm_flags_clear(vma, (VM_READ | VM_MAYREAD | VM_WRITE | VM_MAYWRITE | VM_EXEC | VM_MAYEXEC));
+-	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP | VM_IO);
++	/* no real access; Linux 7.4 forbids clearing MM-managed MAYWRITE and
++	 * setting VM_IO on an MM-managed VMA. Keep MAYWRITE and omit VM_IO;
++	 * the VMA has no fault handler, so accessing it still faults. */
++	vm_flags_clear(vma, (VM_READ | VM_MAYREAD | VM_WRITE | VM_EXEC | VM_MAYEXEC));
++	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP);
+ 	vma->vm_ops = &kbase_vm_special_ops;
+ 	vma->vm_private_data = kctx;
+ 

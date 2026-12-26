@@ -1,0 +1,40 @@
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -148,8 +148,7 @@
+ 
+    if (stat(PANVK_KBASE_PATH, &st)) {
+       if (PANVK_DEBUG(STARTUP))
+-         mesa_logi("kbase: %s not present, falling back to DRM enumeration",
+-                   PANVK_KBASE_PATH);
++         mesa_logi("kbase: %s not present", PANVK_KBASE_PATH);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+ 
+@@ -175,6 +174,7 @@
+    return VK_SUCCESS;
+ }
+ 
++#ifndef PANVK_CANNON_UK1131
+ static VkResult
+ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+                                  struct _drmDevice *drm_device,
+@@ -198,6 +198,8 @@
+    *out = &device->vk;
+    return VK_SUCCESS;
+ }
++
++#endif
+ 
+ static void
+ panvk_destroy_physical_device(struct vk_physical_device *device)
+@@ -299,8 +301,10 @@
+    };
+ 
+    instance->vk.physical_devices.enumerate = panvk_enumerate_kbase;
++#ifndef PANVK_CANNON_UK1131
+    instance->vk.physical_devices.try_create_for_drm =
+       panvk_physical_device_try_create;
++#endif
+    instance->vk.physical_devices.destroy = panvk_destroy_physical_device;
+ 
+    /* vk_errorf only logs in debug builds; startup debugging wants the reason a device failed. */
