@@ -115,26 +115,16 @@ static const struct v4l2_ioctl_ops cannon_ioctl = {
 	.vidioc_try_fmt_vid_cap = cannon_try_fmt,
 };
 
-/* Caller holds camera_lock. Pin both suppliers on unconfirmed DMA drain. */
+/* Caller holds camera_lock. Keep the module pinned on unconfirmed DMA drain. */
 static int take_frame(struct device *dev)
 {
-	typeof(&cannon_session_power) power;
-	typeof(&cannon_session_map) map;
 	void *group;
 	int ret;
 
-	power = symbol_get(cannon_session_power);
-	if (!power)
-		return -ENODEV;
-	map = symbol_get(cannon_session_map);
-	if (!map) {
-		symbol_put(cannon_session_power);
-		return -ENODEV;
-	}
-	ret = power(true);
+	ret = cannon_session_power(true);
 	if (ret)
-		goto put;
-	ret = map(true);
+		return ret;
+	ret = cannon_session_map(true);
 	if (ret)
 		goto off;
 	group = devres_open_group(dev, NULL, GFP_KERNEL);
@@ -154,12 +144,9 @@ static int take_frame(struct device *dev)
 	}
 	if (quarantined)
 		return -EIO;
-	map(false);
+	cannon_session_map(false);
 off:
-	power(false);
-put:
-	symbol_put(cannon_session_map);
-	symbol_put(cannon_session_power);
+	cannon_session_power(false);
 	return ret;
 }
 

@@ -3,10 +3,7 @@
 #include "vdec_queue.h"
 #include "vdec_headers.h"
 static bool inter;
-module_param(inter, bool, 0400);
 static unsigned int reference_ok, b_ok;
-module_param(reference_ok, uint, 0444);
-module_param(b_ok, uint, 0444);
 
 /* One job in flight. The submission release/acquire pair publishes
  * job to vpud. Commit anchor changes only after completed delivery.

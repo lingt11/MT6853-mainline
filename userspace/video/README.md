@@ -1,8 +1,6 @@
-# V4L2 媒体服务
+# VCU 原厂运行库
 
-桌面应用通过 V4L2 M2M 调用[内核编解码器](../../kernel/video/)。cannon-v4l2 注册前端，cannon-native 按需调度 AVC 解码与 H.264、HEVC 编码。其他解码服务共用会话锁。默认桌面账号为 qq，部署前按实际账号统一调整服务配置与代理程序。
-
-## 运行库和基础服务
+应用直接使用 [V4L2 M2M](../../kernel/video/)。只需要驱动内解码时可省略本目录。H.264 解码、H.264 和 HEVC 编码需要本机 ARM32 的 vpud。编码仅在准备工作区时启动 vpud，H.264 解码在首个有效输入到达后启动。
 
 准备本机原厂 32 位运行库、设备树和兼容的 Android 工具链。将解包目录按 [runtime.py](runtime.py) 的路径组织到 stock/，在本目录执行下列命令。生成的 probe/ 仅供本机运行。
 
@@ -13,19 +11,21 @@ clang --target=armv7a-linux-androideabi30 -fPIC -Os -shared -nostdlib -fuse-ld=l
   -Wl,-soname,libcannon_event.so -o probe/vendor/lib/libcannon_event.so vpud_event.c
 ```
 
-使用 root 所有、权限 0700 的 /opt/cannon-player/vdec。放入 probe/、cannon_venc.ko、cannon_vcu_caps.ko、v4l2-mem2mem.ko、logdw.py、avc-info.py、avc-count.py、ffmpeg-m2m.sh、v4l2_decode.py 和可执行的 ffmpeg。另在 /opt/cannon-player/usr 下准备带 V4L2 M2M 的发行版 FFmpeg、ffprobe、mpv 和依赖库。
+将 probe/ 放在仅 root 可访问的 /opt/cannon-player/vdec/ 下，父目录由 root 持有且禁止组和其他用户写入。probe/ 内程序、库和设备信息须允许 UID 65534 读取和遍历。私有运行库及设备信息留在本机。
 
-关闭正在使用编解码设备的程序并停止相关服务后，在手机上从本目录执行 `MODULE_DIR=/path/to/modules bash install-media-services.sh`。MODULE_DIR 指向与目标模块一致的构建产物。安装脚本检查已有运行环境并安装单元和会话脚本。vcu-session.sh 通过独立挂载空间和受限身份运行 vpud，运行目录仅允许管理员写入。
+在目标系统上安装 [vpud.py](vpud.py) 和 [cannon-vpud.service](cannon-vpud.service)。需要 Python 3、util-linux、ARM32 兼容内核和相应的 futex 支持。
 
-## 可选解码服务
+```sh
+install -Dm644 vpud.py /usr/lib/cannon/vpud.py
+install -Dm644 cannon-vpud.service /etc/systemd/system/cannon-vpud.service
+systemctl daemon-reload
+systemctl enable --now cannon-vpud.service
+```
 
-在 /opt/cannon-player 下建立对应的 root 私有目录。每个目录放入 hevc-broker.py、cannon_vcu_caps.ko 和表中的前端模块。安装对应的单元到 /etc/systemd/system 后执行 systemctl daemon-reload，按需启用服务。
+升级前停用旧版各格式服务并移除旧模块的加载配置。会话由 cannon_video 互斥管理。服务阻塞等待 /dev/cannon-vpud 请求，在私有挂载、PID 和网络命名空间中运行原厂进程。/dev/cannon-vcu 仅供该进程使用。
 
-| 子目录 | 前端 | 服务 |
-| --- | --- | --- |
-| hevc | cannon_hevc.ko | cannon-hevc.service |
-| vp8 | cannon_vp8.ko | cannon-vp8.service |
-| vp9 | cannon_vp9.ko | cannon-vp9.service |
-| mpeg | cannon_mpeg2.ko、cannon_mpeg4.ko、cannon_h263.ko | cannon-mpeg@.service，实例为 mpeg2、mpeg4 或 h263 |
+## 桌面应用
 
-可将 [cannon-mpv.conf](cannon-mpv.conf) 合入用户的 mpv 配置。FFmpeg 使用 h264_v4l2m2m 或 hevc_v4l2m2m 编码，GStreamer 使用 v4l2h264enc 或 v4l2h265enc。仅向受信任的账号开放设备，避免提交未知来源的码流。
+需要开放桌面账号时，在首次加载模块前将 `options cannon_video desktop_uid=数字UID` 写入 /etc/modprobe.d/cannon-video.conf，替换为实际 UID，并授予对应视频节点的访问权限。该用户的所有进程均可提交码流。显示与视频仍共用 DMA 映射域，仅处理可信来源。
+
+使用支持 V4L2 M2M 的 FFmpeg 或 GStreamer。mpv 的可选配置见 [cannon-mpv.conf](cannon-mpv.conf)。格式超出驱动能力或设备忙时，由播放器决定是否切换软件解码。

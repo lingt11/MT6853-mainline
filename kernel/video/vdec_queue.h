@@ -14,7 +14,7 @@ int cannon_vdec_submit(const u8 *access_unit, unsigned int len, bool restart,
 		       struct cannon_picture *pic);
 void cannon_vdec_copy(unsigned int slot, u8 *nv12);
 
-/* Version the dynamic interface: a front end must never call a stale ABI. */
+/* Frontend and session manager are linked into one module. */
 struct cannon_workspace;
 static inline bool cannon_preset(unsigned int w, unsigned int h)
 {
@@ -71,10 +71,9 @@ struct cannon_codec_ops {
 	typeof(cannon_vdec_submit) *submit;
 	typeof(cannon_vdec_copy) *copy;
 };
-extern const struct cannon_codec_ops cannon_codec_v6;
-extern const struct cannon_codec_ops cannon_henc_v1;
-extern const struct cannon_codec_ops cannon_hevc_v1;
-extern const struct cannon_codec_ops cannon_vp9_v2;
-extern const struct cannon_codec_ops cannon_vp8_v1;
-extern const struct cannon_codec_ops cannon_mpeg_v1;
+int cannon_vcu_register(void);
+void cannon_vcu_unregister(void);
+const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
+						 unsigned int w, unsigned int h);
+void cannon_session_end(const struct cannon_codec_ops *ops);
 #endif

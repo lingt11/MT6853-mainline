@@ -135,11 +135,10 @@ static void vp8_copy(unsigned int slot, u8 *dst)
 	wake_up_all(&vp8_readers);
 }
 
-const struct cannon_codec_ops cannon_vp8_v1 = {
+static const struct cannon_codec_ops cannon_vp8_v1 = {
 	.finish = vp8_finish,
 	.select_size = vp8_select,
 	.format = vp8_format,
 	.submit = vp8_submit,
 	.copy = vp8_copy,
 };
-EXPORT_SYMBOL_GPL(cannon_vp8_v1);

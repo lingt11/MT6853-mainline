@@ -250,3 +250,4 @@ module_init(cannon_amp_init);
 module_exit(cannon_amp_exit);
 MODULE_DESCRIPTION("Cannon AW87519 speaker amp bring-up");
 MODULE_LICENSE("GPL");
+MODULE_SOFTDEP("pre: cannon-hw-bus");

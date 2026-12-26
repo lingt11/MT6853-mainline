@@ -26,10 +26,6 @@ static bool mdp = true;
 static unsigned int mdp_frames, mdp_fallbacks;
 static u64 mdp_us, mdp_map_us;
 module_param(mdp, bool, 0400);
-module_param(mdp_frames, uint, 0444);
-module_param(mdp_fallbacks, uint, 0444);
-module_param(mdp_us, ullong, 0444);
-module_param(mdp_map_us, ullong, 0444);
 MODULE_PARM_DESC(mdp, "Use MT6853 MDP to unpack H.264/HEVC MM21 when available");
 #define MDP_TAIL SZ_64K
 #define MDP_GUARD (PAGE_SIZE + MDP_TAIL)

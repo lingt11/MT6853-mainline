@@ -104,7 +104,6 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	struct module *mod;
 	struct cam_shot *s;
 	struct shot_irq q = { .sv = sv, .limit = m->count, .result = -ETIMEDOUT };
-	typeof(&cannon_mt6853_camsv_quiesce) drain;
 	int ret = -ENODEV, irq, stop, idle;
 	u32 addr, frames, en;
 	bool keep = false, stopped = false;
@@ -128,24 +127,21 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	    s->capacity != ((m->dual || m->count) ? SHOT_LARGE : SHOT_SIZE))
 		goto release;
 	s->used = true;
-	drain = symbol_get(cannon_mt6853_camsv_quiesce);
-	if (!drain)
-		goto release;
 	irq = platform_get_irq(to_platform_device(owner), 0);
 	if (irq < 0 || (readl(s->larb + 0x398) & 0xff01) != 1 ||
 	    readl(s->larb) || readl(s->larb + 0x298) || readl(sv + 0x420) ||
 	    readl(sv + 0x428) || readl(sv + 0x134) || readl(sv + 0x18) ||
 	    readl(sv + 0x10) != 0x40000001 || readl(sv + 0xa00) ||
 	    (m->idle ? m->idle(ad, m->addr) : read_byte(ad, m->addr, 0x0100)) || m->check(ad, m->addr))
-		goto done;
-	ret = drain(sv, s->larb, 3);
+		goto release;
+	ret = cannon_mt6853_camsv_quiesce(sv, s->larb, 3);
 	dev_info(dev, "CAMSV shot preflight=%d reset=%08x\n", ret, readl(sv + 0x20));
 	if (ret)
-		goto done;
+		goto release;
 	init_completion(&q.done);
 	ret = request_irq(irq, shot_interrupt, IRQF_NO_AUTOEN, "cannon-capture", &q);
 	if (ret)
-		goto done;
+		goto release;
 	addr = lower_32_bits(s->dma + SHOT_PAD);
 	frames = readl(sv + 0x16c) >> 16;
 	dma_wmb();
@@ -265,7 +261,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		ret = -EIO;
 finish:
 	free_irq(irq, &q);
-	idle = drain(sv, s->larb, 3);
+	idle = cannon_mt6853_camsv_quiesce(sv, s->larb, 3);
 	en = readl(sv + 0x10);
 	if (!idle) {
 		writel(en & ~BIT(4), sv + 0x10);
@@ -295,8 +291,6 @@ finish:
 			ret = deliver_still(dev, s, m);
 		}
 	}
-done:
-	symbol_put(cannon_mt6853_camsv_quiesce);
 release:
 	if (!keep)
 		module_put(mod);

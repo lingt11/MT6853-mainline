@@ -19,6 +19,8 @@ int cannon_sd_rail(unsigned int id, int on)
 	u8 sel = id == 3 ? 0xb0 : 0x30;
 	int ret, val, v;
 
+	if (!guard)
+		return -ENODEV;
 	if ((id != 3 && id != 5) || on < -1 || on > 1)
 		return -EINVAL;
 	mutex_lock(&state_lock);

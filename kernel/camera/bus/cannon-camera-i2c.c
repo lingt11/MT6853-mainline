@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Cannon camera control buses. PIO only, no generic bus discovery. */
+#include "../camera.h"
 #include <linux/i2c.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -200,10 +201,9 @@ static const struct of_device_id cam_match[] = {
 	{}
 };
 MODULE_DEVICE_TABLE(of, cam_match);
-static struct platform_driver cam_driver = {
+struct platform_driver cam_driver = {
 	.probe = cam_probe,
 	.driver = { .name = "cannon-camera-i2c", .of_match_table = cam_match },
 };
-module_platform_driver(cam_driver);
 MODULE_DESCRIPTION("Cannon camera control buses");
 MODULE_LICENSE("GPL");

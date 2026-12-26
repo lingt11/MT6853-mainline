@@ -6,56 +6,19 @@ static bool cancelled;
 static DEFINE_MUTEX(submit_lock);
 static int activated;
 static bool lazy_decode, negotiate, selected;
-/* Only the privileged launcher itself may enroll before dropping
- * privileges and execing the private decoder. Hold a PID object so
- * neither a fork nor later reuse of the numeric PID grants access.
- */
-static struct pid *decoder_client;
-
-/* The desktop broker grants one UID a single fixed-format session.
- * The independent, bounded service still uses PID enrollment. */
-static unsigned int native_uid, native_width, native_height;
-module_param(native_uid, uint, 0400);
-module_param(native_width, uint, 0400);
-module_param(native_height, uint, 0400);
-module_param(cancelled, bool, 0400);
+static unsigned int native_width, native_height;
 
 static void cancel_decode(void)
 {
 	WRITE_ONCE(cancelled, true);
+	wake_up_all(&fw_wait);
 	wake_up_all(&queue);
 }
 
-static int enroll_decoder(const char *val, const struct kernel_param *kp)
-{
-	if (!capable(CAP_SYS_ADMIN) || !sysfs_streq(val, "self"))
-		return -EPERM;
-	guard(mutex)(&submit_lock);
-	if (native_uid || !negotiate || !lazy_decode || !m2m_decode || frames != 300 ||
-	    selected || decoder_client)
-		return -EBUSY;
-	decoder_client = get_task_pid(current, PIDTYPE_TGID);
-	return 0;
-}
-
-static const struct kernel_param_ops enroll_ops = {
-	.set = enroll_decoder,
-};
-module_param_cb(decoder_client, &enroll_ops, NULL, 0200);
-
-static bool client_closed;
-module_param(client_closed, bool, 0400);
-
-/* The initial capability probe has not committed an OUTPUT format.
- * Only a configured, explicitly bounded job owns the service lifetime.
- */
 static void finish_decode(void)
 {
-	if (m2m_decode && (native_uid || (frames && selected)))
-		WRITE_ONCE(client_closed, true);
+	cancel_decode();
 }
-module_param(negotiate, bool, 0400);
-module_param(selected, bool, 0400);
 
 /* Fix geometry exactly once per VCU session, before either queue
  * can allocate buffers. TRY_FMT never reaches this function.
@@ -67,9 +30,9 @@ static int select_size(unsigned int w, unsigned int h)
 	guard(mutex)(&submit_lock);
 	if (!negotiate || selected || activated)
 		return -EBUSY;
-	if (native_uid && (w != native_width || h != native_height))
+	if (w != native_width || h != native_height)
 		return -EPERM;
-	if (!cannon_size_ok(w, h) || (!native_uid && !cannon_preset(w, h)) ||
+	if (!cannon_size_ok(w, h) ||
 	    (uhd_clock && w * h <= 1920U * 1080))
 		return -EINVAL;
 	height = h;
@@ -84,8 +47,6 @@ static int select_size(unsigned int w, unsigned int h)
 	selected = true;
 	return 0;
 }
-module_param(lazy_decode, bool, 0400);
-module_param(activated, int, 0400);
 
 /* Called under submit_lock, after the first accepted slice header.
  * Never retry in a partially initialized DMA pool.
@@ -106,7 +67,7 @@ static int activate_decoder(void)
 	if (!ret && mdp)
 		mdp_open();
 	smp_store_release(&activated, ret ?: 1);
-	return ret;
+	return ret ?: start_firmware();
 }
 
 static bool access_unit_ready(void)
@@ -119,21 +80,7 @@ static bool access_unit_ready(void)
 int cannon_vdec_format(unsigned int *w, unsigned int *h, unsigned int *limit)
 {
 	guard(mutex)(&submit_lock);
-	if (native_uid) {
-		if (!uid_eq(current_euid(), KUIDT_INIT(native_uid)) ||
-		    !negotiate || !lazy_decode || !inter || !frames)
-			return -EPERM;
-	} else if (!capable(CAP_SYS_ADMIN)) {
-		struct pid *caller = get_task_pid(current, PIDTYPE_TGID);
-		bool allowed = caller && caller == decoder_client &&
-			       task_no_new_privs(current) &&
-			       !uid_eq(current_euid(), GLOBAL_ROOT_UID);
-
-		put_pid(caller);
-		if (!allowed)
-			return -EPERM;
-	}
-	if (!m2m_decode || !live || READ_ONCE(client_closed) || READ_ONCE(cancelled))
+	if (!m2m_decode || !live || READ_ONCE(cancelled))
 		return -ENODEV;
 	*w = width;
 	*h = height;
@@ -188,8 +135,7 @@ int cannon_vdec_submit(const u8 *access_unit, unsigned int len, bool restart,
 		bytes = stage_ip(input_frames + 4, access_unit, len, pic);
 
 		if (bytes < 0) {
-			if (native_uid)
-				cancel_decode();
+			cancel_decode();
 			dpb = (struct ip_order){ .future = dpb.future };
 			return bytes;
 		}
@@ -269,7 +215,7 @@ void cannon_vdec_copy(unsigned int slot, u8 *nv12)
 	linearize_plane(nv12 + width * height, bank + dec_y, height / 2, 16);
 }
 
-const struct cannon_codec_ops cannon_codec_v6 = {
+static const struct cannon_codec_ops cannon_codec_v6 = {
 	.finish = finish_decode,
 	.select_size = select_size,
 	.claim = cannon_venc_claim,
@@ -277,4 +223,3 @@ const struct cannon_codec_ops cannon_codec_v6 = {
 	.submit = cannon_vdec_submit,
 	.copy = cannon_vdec_copy,
 };
-EXPORT_SYMBOL_GPL(cannon_codec_v6);

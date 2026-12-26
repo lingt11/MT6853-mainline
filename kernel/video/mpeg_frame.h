@@ -4,7 +4,6 @@
  * Use separate bitstream, scratch, reconstruction and output banks.
  */
 static unsigned int mpeg_stream;
-module_param(mpeg_stream, uint, 0400);
 
 #define MPG_FIFO SZ_1M
 #define MPG_AUX (2 * SZ_1M)

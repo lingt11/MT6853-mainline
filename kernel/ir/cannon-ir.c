@@ -40,3 +40,4 @@ module_init(cannon_ir_init);
 module_exit(cannon_ir_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon GPIO139 infrared transmitter overlay");
+MODULE_SOFTDEP("pre: rc-core ir-nec-decoder ir-jvc-decoder ir-rc5-decoder ir-rc6-decoder ir-sanyo-decoder ir-sharp-decoder ir-sony-decoder gpio-ir-tx");

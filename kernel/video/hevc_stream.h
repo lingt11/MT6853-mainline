@@ -185,11 +185,10 @@ done:
 	wake_up_all(&hevc_readers);
 }
 
-const struct cannon_codec_ops cannon_hevc_v1 = {
+static const struct cannon_codec_ops cannon_hevc_v1 = {
 	.finish = hevc_finish,
 	.select_size = hevc_select,
 	.format = hevc_format,
 	.submit = hevc_submit,
 	.copy = hevc_copy,
 };
-EXPORT_SYMBOL_GPL(cannon_hevc_v1);

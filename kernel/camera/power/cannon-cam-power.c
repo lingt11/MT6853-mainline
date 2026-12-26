@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* The Samsung rails restore their previous selectors after disable. */
+#include "../camera.h"
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -226,10 +227,9 @@ static const struct of_device_id cam_power_match[] = {
 	{ .compatible = "xiaomi,cannon-cam-power" }, {}
 };
 MODULE_DEVICE_TABLE(of, cam_power_match);
-static struct i2c_driver cam_power_driver = {
+struct i2c_driver cam_power_driver = {
 	.driver = { .name = "cannon-cam-power", .of_match_table = cam_power_match },
 	.probe = cam_power_probe,
 };
-module_i2c_driver(cam_power_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6359P VCAMIO and FAN53870 L6");

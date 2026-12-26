@@ -64,3 +64,4 @@ if __name__ == '__main__':
     chosen.mkdir(exist_ok=True, parents=True)
     with (chosen / 'atag,devinfo').open('xb') as output:
         output.write(result)
+    (chosen.parent / 'model').write_bytes(b'MT6853\0')

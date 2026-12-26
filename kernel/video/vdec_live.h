@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Lab-only single-process mapping for trusted vpud. Never install as a service. */
+/* Mapping is restricted to the active, isolated ARM32 daemon. */
 static bool live, dec_suspended;
-module_param(live, bool, 0400);
 static int completed;
-module_param(completed, int, 0444);
 static struct platform_device *dec_larb;
 static void __iomem *dec_smi, *dec_misc;
 /* The MV register bank remains kernel-only. No new vpud mapping. */
@@ -14,8 +12,6 @@ static void *mv_cpu;
 static dma_addr_t mv_dma;
 static unsigned int mv_ok;
 static u64 wait_us;
-module_param(wait_us, ullong, 0444);
-module_param(mv_ok, uint, 0444);
 
 static atomic_t mapped = ATOMIC_INIT(0);
 
@@ -28,9 +24,6 @@ static bool mc_ref_ok(unsigned int slot, unsigned int y, unsigned int uv)
 }
 
 static unsigned int second_ref_ok, third_ref_ok, b_second_ok;
-module_param(b_second_ok, uint, 0444);
-module_param(third_ref_ok, uint, 0444);
-module_param(second_ref_ok, uint, 0444);
 
 /* POC type 0 selects only the first reference in each list. The shadow
  * supplies POC metadata, never an address or a register selector.
@@ -215,9 +208,9 @@ drop:
 	return ret;
 }
 
-/* The HEVC broker loads before S_FMT. Select the VDEC parent only
+/* HEVC opens before S_FMT. Select the VDEC parent only
  * after accepting an IDR, while the decoder is powered down anyway.
- * Leave AVC clock policy to its broker. */
+ * AVC chooses its clock from the negotiated geometry. */
 static bool hevc_fast = true;
 module_param(hevc_fast, bool, 0400);
 MODULE_PARM_DESC(hevc_fast, "Use the stock 416 MHz VDEC OPP above 1080p");
@@ -269,22 +262,6 @@ static int dec_rearm(void)
 {
 	return dec_rearm_mode(false);
 }
-
-/* Queried only after client, workers and firmware have relinquished
- * their module references. Do not unload while the SMI port is busy. */
-static int read_dec_idle(char *buf, const struct kernel_param *kp)
-{
-	u32 busy;
-	bool idle;
-
-	if (module_refcount(THIS_MODULE) > 1)
-		return -EBUSY;
-	idle = !dec_larb || dec_suspended ||
-		!readl_poll_timeout(dec_smi, busy, !busy, 100, 250000);
-	return sysfs_emit(buf, "%u\n", idle);
-}
-static const struct kernel_param_ops dec_idle_ops = { .get = read_dec_idle };
-module_param_cb(dec_idle, &dec_idle_ops, NULL, 0400);
 
 static bool dec_shutdown(void)
 {

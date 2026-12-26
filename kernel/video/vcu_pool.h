@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Single daemon. Allocation alone never submits jobs. Keep slots until last mapping closes
- * and module exits. Never import arbitrary IOVAs or return kernel pointers. */
+ * and the engine drains. Never import arbitrary IOVAs or return kernel pointers. */
 #include <linux/platform_device.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
@@ -53,6 +53,9 @@ static void pool_close(void)
 		dma_free_coherent(pool_dev, s->bytes, s->cpu, s->addr);
 	}
 	put_device(pool_dev);
+	pool_dev = NULL;
+	total = 0;
+	memset(slots, 0, sizeof(slots));
 }
 
 static long pool_request(unsigned int cmd, void __user *ptr)

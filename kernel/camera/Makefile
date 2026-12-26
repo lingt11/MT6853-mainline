@@ -1,7 +1,11 @@
 ccflags-y += -I$(srctree)/drivers/media/platform/cannon-camsv
-obj-m += cannon-dual-overlay.o cannon-dual-id.o
+ccflags-y += -I$(obj)
+obj-m += cannon_camera.o
+cannon_camera-y := bus/cannon-camera-i2c.o power/cannon-cam-power.o \
+                   rx/cannon-cam-cycle.o rx/cannon-map.o \
+                   samsung/cannon-dual-overlay.o samsung/cannon-dual-id.o
 
-$(obj)/cannon-dual-overlay.o: $(obj)/probe-blob.h
+$(obj)/samsung/cannon-dual-overlay.o: $(obj)/probe-blob.h
 targets += probe-blob.h probe.dtbo
 quiet_cmd_camblob = CAMBLOB $@
       cmd_camblob = ( tmp=$$(mktemp -d "$@.XXXXXX") && \
@@ -18,5 +22,5 @@ quiet_cmd_camtree = CAMDT $@
         trap 'exit 1' HUP INT TERM && \
         $(objtree)/scripts/dtc/dtc -q -I dts -O dtb -o "$$tmp/out" "$<" && \
         mv -fT -- "$$tmp/out" "$@" )
-$(obj)/probe.dtbo: $(src)/probe.dts FORCE
+$(obj)/probe.dtbo: $(src)/samsung/probe.dts FORCE
 	$(call if_changed,camtree)

@@ -3,7 +3,6 @@
 
 /* FIFO, five MV banks and five MM21 pictures in one coherent allocation. */
 static bool hevc_stream;
-module_param(hevc_stream, bool, 0400);
 
 /* Four reference slots plus a non-reference B picture. */
 #define HEVC_MAX_BANK (12 * SZ_1M)

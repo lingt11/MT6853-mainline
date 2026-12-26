@@ -5,7 +5,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | [kernel](kernel/) | 内核补丁、配置、设备树、设备驱动和构建工具 |
-| [userspace](userspace/) | initramfs、Arch 启动脚本、systemd 单元、设备服务和应用工具 |
+| [userspace](userspace/) | initramfs、Arch 系统集成、音频路由与原厂运行库桥接 |
 
 ## 硬件支持
 

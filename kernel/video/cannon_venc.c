@@ -16,77 +16,16 @@
 #include "venc_hevc.h"
 #include "vdec_queue.h"
 
-/* One direction per temporary VCU session. No decoder MMIO in this module. */
-static bool persistent;
-module_param(persistent, bool, 0400);
-MODULE_PARM_DESC(persistent, "Register both directions without powering the VCU");
-/* Only the root-owned broker can opt a desktop UID in. Merely probing
- * the node must not start the VCU. A generation binds each wakeup to a single session.
- */
-static unsigned int desktop_uid, request_id, request_seq, ready_id, request_width, request_height;
-static unsigned int failed_id, request_kind;
-static atomic_t broker_busy = ATOMIC_INIT(0);
-module_param(request_kind, uint, 0400);
-MODULE_PARM_DESC(request_kind, "0 decode, 1 AVC encode, 2 HEVC encode");
-static DECLARE_WAIT_QUEUE_HEAD(broker_wait);
+/* Format discovery never allocates the shared hardware workspace. */
+static unsigned int desktop_uid;
 module_param(desktop_uid, uint, 0600);
-module_param(request_id, uint, 0400);
-module_param(request_width, uint, 0400);
-module_param(request_height, uint, 0400);
-
+MODULE_PARM_DESC(desktop_uid, "Additional trusted V4L2 user, 0 for admin only");
 static bool desktop_allowed(void)
 {
 	unsigned int uid = READ_ONCE(desktop_uid);
 
-	return uid && uid_eq(current_euid(), KUIDT_INIT(uid));
+	return capable(CAP_SYS_ADMIN) || (uid && uid_eq(current_euid(), KUIDT_INIT(uid)));
 }
-
-static int set_ready(const char *v, const struct kernel_param *kp)
-{
-	unsigned int id;
-
-	if (!capable(CAP_SYS_ADMIN) || kstrtouint(v, 10, &id) ||
-	    !id || id != READ_ONCE(request_id))
-		return -EINVAL;
-	if (kp->arg == &failed_id)
-		WRITE_ONCE(failed_id, id);
-	else
-		WRITE_ONCE(ready_id, id);
-	wake_up_all(&broker_wait);
-	return 0;
-}
-static const struct kernel_param_ops ready_ops = { .set = set_ready };
-module_param_cb(ready_id, &ready_ops, NULL, 0200);
-module_param_cb(failed_id, &ready_ops, &failed_id, 0200);
-
-#ifndef CANNON_MPEG_ID
-#define CANNON_MPEG_ID 0
-#endif
-static const unsigned int mpeg = CANNON_MPEG_ID;
-static bool vp8;
-module_param(vp8, bool, 0400);
-static bool vp9;
-module_param(vp9, bool, 0400);
-static bool hevc;
-module_param(hevc, bool, 0400);
-
-static u32 compressed_format(bool henc)
-{
-	if (mpeg == 2)
-		return V4L2_PIX_FMT_MPEG2;
-	if (mpeg == 4)
-		return V4L2_PIX_FMT_MPEG4;
-	if (mpeg == 263)
-		return V4L2_PIX_FMT_H263;
-	if (vp8)
-		return V4L2_PIX_FMT_VP8;
-	if (vp9)
-		return V4L2_PIX_FMT_VP9;
-	return hevc || henc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
-}
-
-static bool decoder;
-module_param(decoder, bool, 0400);
 
 static const u8 aud[] = { 0, 0, 0, 1, 9, 0x10 };
 static const u8 idr_prefix[] = { 0, 0, 0, 1, 0x65 };
@@ -113,7 +52,11 @@ struct cannon_enc {
 	struct mutex lock;
 	atomic_t opened;
 	bool wedged, retain, decode, pending_size;
-	bool direct, want_hevc, raw_set, coded_set, lease;
+	bool direct, want_hevc, raw_set, coded_set;
+	const char *driver_name, *card_name;
+	u32 fourcc;
+	unsigned int mpeg;
+	bool hevc, vp8, vp9;
 	const struct henc_preset *henc;
 	const struct cannon_codec_ops *backend;
 	struct cannon_workspace pool;
@@ -427,6 +370,7 @@ static int encode_input(struct enc_session *s, const struct enc_input *in,
 static void enc_worker(struct work_struct *work)
 {
 	struct enc_session *s = container_of(work, struct enc_session, work);
+	struct cannon_enc *enc = s->enc;
 	struct v4l2_m2m_ctx *m = s->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(m);
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(m);
@@ -438,7 +382,7 @@ static void enc_worker(struct work_struct *work)
 	if (s->enc->decode) {
 		if (!s->enc->jobs)
 			s->enc->first_ns = ktime_get_ns();
-		if ((mpeg || hevc || vp8 || vp9) && vb2_plane_size(&dst->vb2_buf, 0) <
+		if ((enc->mpeg || enc->hevc || enc->vp8 || enc->vp9) && vb2_plane_size(&dst->vb2_buf, 0) <
 		    s->enc->pool.width * s->enc->pool.height * 3 / 2) {
 			len = -ENOSPC;
 		} else {
@@ -446,7 +390,7 @@ static void enc_worker(struct work_struct *work)
 				in, vb2_get_plane_payload(&src->vb2_buf, 0),
 				s->restart, &pic);
 		}
-		if ((hevc || vp8 || vp9) && len == -EPIPE) {
+		if ((enc->hevc || enc->vp8 || enc->vp9) && len == -EPIPE) {
 			const struct v4l2_event change = {
 				.type = V4L2_EVENT_SOURCE_CHANGE,
 				.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
@@ -491,7 +435,7 @@ static void enc_worker(struct work_struct *work)
 	/* A packet containing only invisible VP8/VP9 frames consumes OUTPUT,
 	 * but the queued CAPTURE buffer belongs to the next display frame.
 	 * When draining, return a single empty LAST instead. */
-	if ((vp8 || vp9) && !len) {
+	if ((enc->vp8 || enc->vp9) && !len) {
 		src = v4l2_m2m_src_buf_remove(m);
 		src->sequence = s->src_seq++;
 		if (v4l2_m2m_is_last_draining_src_buf(m, src)) {
@@ -750,39 +694,17 @@ static int bind_encoder(struct cannon_enc *enc)
 	return enc->y && enc->uv && enc->bs ? 0 : -ENODATA;
 }
 
-/* No DMA pointers survive the symbol reference. In the wedged case
- * retain both modules, the domain and the entire DMA allocation.
- */
+/* Flush both work items before returning ownership to the shared engine. */
 static void detach_backend(struct cannon_enc *enc)
 {
 	if (enc->retain)
 		return;
+	if (enc->backend)
+		cannon_session_end(enc->backend);
+	enc->backend = NULL;
 	enc->pool = (struct cannon_workspace){};
+	enc->henc = NULL;
 	enc->y = enc->uv = enc->bs = NULL;
-	if (enc->backend) {
-		enc->backend = NULL;
-		if (enc->henc) {
-			enc->henc = NULL;
-			symbol_put(cannon_henc_v1);
-		} else if (mpeg)
-			symbol_put(cannon_mpeg_v1);
-		else if (vp8)
-			symbol_put(cannon_vp8_v1);
-		else if (vp9)
-			symbol_put(cannon_vp9_v2);
-		else if (hevc)
-			symbol_put(cannon_hevc_v1);
-		else
-			symbol_put(cannon_codec_v6);
-	}
-	if (enc->lease) {
-		enc->lease = false;
-		if (enc->direct) {
-			smp_store_release(&request_id, 0);
-			sysfs_notify(&THIS_MODULE->mkobj.kobj, "parameters", "request_id");
-		}
-		atomic_set_release(&broker_busy, 0);
-	}
 }
 
 /* Clients such as GStreamer read both controls during negotiation.
@@ -819,64 +741,6 @@ static void reset_controls(struct cannon_enc *enc)
 	v4l2_ctrl_s_ctrl(enc->max_qp, 51);
 }
 
-static int attach_backend(struct cannon_enc *enc)
-{
-	int ret = -ENODEV;
-
-	enc->pending_size = false;
-	if (!enc->decode) {
-		enc->backend = symbol_get(cannon_henc_v1);
-		if (enc->backend) {
-			ret = bind_encoder(enc);
-			if (!ret) {
-				enc->henc = henc_preset(enc->pool.height);
-				if (enc->henc && enc->pool.header_size &&
-				    enc->pool.header_size <= sizeof(enc->henc->header))
-					goto controls;
-				ret = -EINVAL;
-			}
-			enc->backend = NULL;
-			enc->henc = NULL;
-			detach_backend(enc);
-			symbol_put(cannon_henc_v1);
-			if (ret != -ENODATA)
-				return ret;
-		}
-	}
-	enc->backend = mpeg ? symbol_get(cannon_mpeg_v1) :
-		       vp8 ? symbol_get(cannon_vp8_v1) :
-		       vp9 ? symbol_get(cannon_vp9_v2) :
-		       hevc ? symbol_get(cannon_hevc_v1) : symbol_get(cannon_codec_v6);
-	if (enc->backend) {
-		if (enc->decode)
-			ret = enc->backend->format(&enc->pool.width,
-						   &enc->pool.height,
-						   &enc->pool.bs_size);
-		else
-			ret = bind_encoder(enc);
-		if (enc->decode && ret == 1) {
-			enc->pending_size = true;
-			ret = 0;
-		}
-	}
-	if (ret) {
-		detach_backend(enc);
-		/* Idle discovery can enumerate formats but cannot submit
-		 * jobs. Close and reopen after provisioning the backend.
-		 */
-		if (!persistent || (ret != -ENODEV && ret != -ENODATA &&
-				    ret != -EBUSY))
-			return ret;
-		enc->pool.width = mpeg == 263 ? 176 : 320;
-		enc->pool.height = mpeg == 263 ? 144 : 240;
-		enc->pool.bs_size = enc->decode ? SZ_64K : SZ_1M;
-	}
-controls:
-	if (!enc->decode && !enc->direct)
-		reset_controls(enc);
-	return 0;
-}
-
 static void clear_workspace(struct cannon_enc *enc)
 {
 	unsigned int i;
@@ -893,8 +757,7 @@ static int enc_open(struct file *file)
 	struct enc_session *s;
 	int ret;
 
-	if ((mpeg || hevc || vp8 || vp9 || !enc->decode) && !capable(CAP_SYS_ADMIN) &&
-	    !(persistent && desktop_allowed()))
+	if (!desktop_allowed())
 		return -EPERM;
 	if (atomic_xchg(&enc->opened, 1))
 		return -EBUSY;
@@ -907,34 +770,14 @@ static int enc_open(struct file *file)
 		atomic_set_release(&enc->opened, 0);
 		return -ENOMEM;
 	}
-	/* Desktop encoders request their own workspace at allocation, and
-	 * standalone decoders at S_FMT. Neither may adopt a loaded backend.
-	 */
-	enc->direct = persistent && !enc->decode && desktop_allowed();
+	enc->direct = !enc->decode;
 	enc->raw_set = enc->coded_set = enc->want_hevc = false;
-	if (enc->direct || ((mpeg || hevc || vp8 || vp9) && persistent)) {
-		enc->pool.width = mpeg == 263 ? 176 : 320;
-		enc->pool.height = mpeg == 263 ? 144 : 240;
-		enc->pool.bs_size = SZ_1M;
-		enc->pending_size = true;
-		if (enc->direct)
-			reset_controls(enc);
-		ret = 0;
-	} else {
-		ret = attach_backend(enc);
-	}
-	if (!ret && !enc->backend && !capable(CAP_SYS_ADMIN)) {
-		if ((enc->decode || enc->direct) && desktop_allowed())
-			enc->pending_size = true;
-		else
-			ret = -EPERM;
-	}
-	if (ret) {
-		kfree(s);
-		atomic_set_release(&enc->opened, 0);
-		return ret;
-	}
-	clear_workspace(enc);
+	enc->pool.width = enc->mpeg == 263 ? 176 : 320;
+	enc->pool.height = enc->mpeg == 263 ? 144 : 240;
+	enc->pool.bs_size = SZ_1M;
+	enc->pending_size = true;
+	if (enc->direct)
+		reset_controls(enc);
 	enc->force = false;
 	s->enc = enc;
 	mutex_init(&s->drain);
@@ -986,8 +829,6 @@ static int enc_release(struct file *file)
 	}
 	v4l2_fh_del(&s->fh, file);
 	v4l2_fh_exit(&s->fh);
-	if (enc->decode && enc->backend && (!enc->pending_size || desktop_allowed()))
-		enc->backend->finish();
 	detach_backend(enc);
 	atomic_set_release(&enc->opened, 0);
 	kfree(s);
@@ -1007,14 +848,9 @@ static int querycap(struct file *file, void *priv, struct v4l2_capability *cap)
 {
 	struct cannon_enc *enc = video_drvdata(file);
 
-	strscpy(cap->driver, mpeg ? KBUILD_MODNAME : vp8 ? "cannon-vp8" :
-		vp9 ? "cannon-vp9" :
-		hevc ? "cannon-hevc" : enc->decode ? "cannon-vdec" : "cannon-venc");
+	strscpy(cap->driver, enc->driver_name);
 	strscpy(cap->card, video_devdata(file)->name);
-	strscpy(cap->bus_info,
-		mpeg ? "platform:" KBUILD_MODNAME : vp8 ? "platform:cannon-vp8" :
-		vp9 ? "platform:cannon-vp9" :
-		hevc ? "platform:cannon-hevc" : enc->decode ? "platform:cannon-vdec" : "platform:cannon-venc");
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", enc->driver_name);
 	return 0;
 }
 
@@ -1032,7 +868,7 @@ static int enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 	if (!!V4L2_TYPE_IS_OUTPUT(f->type) != enc->decode)
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 	else {
-		f->pixelformat = compressed_format(!enc->direct && enc->henc);
+		f->pixelformat = enc->fourcc;
 		f->flags = V4L2_FMT_FLAG_COMPRESSED;
 	}
 	return 0;
@@ -1046,11 +882,11 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 {
 	struct cannon_enc *enc = video_drvdata(file);
 
-	if (mpeg) {
-		if (f->pixel_format != compressed_format(false) &&
+	if (enc->mpeg) {
+		if (f->pixel_format != enc->fourcc &&
 		    f->pixel_format != V4L2_PIX_FMT_NV12)
 			return -EINVAL;
-		if (mpeg == 263) {
+		if (enc->mpeg == 263) {
 			if (f->index >= ARRAY_SIZE(h263_sizes))
 				return -EINVAL;
 			f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
@@ -1061,23 +897,23 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 			return -EINVAL;
 		f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 		f->stepwise = (struct v4l2_frmsize_stepwise) {
-			.min_width = 160, .max_width = mpeg == 2 ? 1920 : 1280,
-			.min_height = 128, .max_height = mpeg == 2 ? 1088 : 720,
+			.min_width = 160, .max_width = enc->mpeg == 2 ? 1920 : 1280,
+			.min_height = 128, .max_height = enc->mpeg == 2 ? 1088 : 720,
 			.step_width = 16, .step_height = 16,
 		};
 		return 0;
 	}
 	if (enc->decode && (!enc->backend || enc->pending_size)) {
-		if (f->index || (f->pixel_format != compressed_format(enc->henc) &&
+		if (f->index || (f->pixel_format != enc->fourcc &&
 				 f->pixel_format != V4L2_PIX_FMT_NV12))
 			return -EINVAL;
-		if (hevc || vp8 || vp9) {
+		if (enc->hevc || enc->vp8 || enc->vp9) {
 			f->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 			f->stepwise = (struct v4l2_frmsize_stepwise) {
-				.min_width = 320, .max_width = vp8 ? VP8_MAX_W : DEC_MAX_W,
-				.step_width = vp8 ? 2 : 64,
-				.min_height = 240, .max_height = vp8 ? VP8_MAX_H : DEC_MAX_H,
-				.step_height = vp8 ? 2 : 8,
+				.min_width = 320, .max_width = enc->vp8 ? VP8_MAX_W : DEC_MAX_W,
+				.step_width = enc->vp8 ? 2 : 64,
+				.min_height = 240, .max_height = enc->vp8 ? VP8_MAX_H : DEC_MAX_H,
+				.step_height = enc->vp8 ? 2 : 8,
 			};
 			return 0;
 		}
@@ -1092,7 +928,7 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 	    (f->pixel_format != V4L2_PIX_FMT_NV12 &&
 	     (enc->direct ? f->pixel_format != V4L2_PIX_FMT_H264 &&
 			    f->pixel_format != V4L2_PIX_FMT_HEVC :
-			    f->pixel_format != compressed_format(enc->henc))))
+			    f->pixel_format != enc->fourcc)))
 		return -EINVAL;
 	f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 	if (enc->direct || !enc->backend || enc->pending_size) {
@@ -1116,7 +952,7 @@ static int fmt(struct file *file, void *priv, struct v4l2_format *f)
 		.height = enc->pool.height,
 		.field = V4L2_FIELD_NONE,
 		.pixelformat = raw ? V4L2_PIX_FMT_NV12 :
-			       compressed_format(enc->want_hevc || enc->henc),
+			       (enc->want_hevc ? V4L2_PIX_FMT_HEVC : enc->fourcc),
 		.bytesperline = raw ? enc->pool.width : 0,
 		.sizeimage = image_size(enc, f->type),
 		.colorspace = enc->pool.height == 240 ?
@@ -1165,7 +1001,7 @@ static int direct_fmt(struct cannon_enc *enc, struct v4l2_format *f, bool commit
 	}
 	*pix = (struct v4l2_pix_format){
 		.width = w, .height = h, .field = V4L2_FIELD_NONE,
-		.pixelformat = raw ? V4L2_PIX_FMT_NV12 : compressed_format(h265),
+		.pixelformat = raw ? V4L2_PIX_FMT_NV12 : (h265 ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264),
 		.bytesperline = raw ? w : 0,
 		.sizeimage = raw ? w * h * 3 / 2 : enc_bs_size(h) + ENC_HEADROOM,
 		.colorspace = h == 240 ? V4L2_COLORSPACE_SMPTE170M : V4L2_COLORSPACE_REC709,
@@ -1180,11 +1016,11 @@ static int try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 
 	if (enc->direct)
 		return direct_fmt(enc, f, false);
-	if (enc->pending_size && vp8 && w && h && !vp8_size_ok(w, h))
+	if (enc->pending_size && enc->vp8 && w && h && !vp8_size_ok(w, h))
 		return -EINVAL;
-	if (enc->pending_size && vp9 && (w > VP9_MAX_W || h > VP9_MAX_H || w % 64 || h % 8))
+	if (enc->pending_size && enc->vp9 && (w > VP9_MAX_W || h > VP9_MAX_H || w % 64 || h % 8))
 		return -EINVAL;
-	if (!enc->pending_size || !(mpeg ? mpeg_size_ok(mpeg, w, h) : cannon_size_ok(w, h)))
+	if (!enc->pending_size || !(enc->mpeg ? mpeg_size_ok(enc->mpeg, w, h) : cannon_size_ok(w, h)))
 		return fmt(file, priv, f);
 	fmt(file, priv, f);
 	f->fmt.pix.width = w;
@@ -1192,7 +1028,7 @@ static int try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	f->fmt.pix.colorspace = h == 240 ? V4L2_COLORSPACE_SMPTE170M :
 					  V4L2_COLORSPACE_REC709;
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-		f->fmt.pix.sizeimage = !mpeg && !hevc && !vp8 && !vp9 && w == 320 && h == 240 ? SZ_64K : SZ_1M;
+		f->fmt.pix.sizeimage = !enc->mpeg && !enc->hevc && !enc->vp8 && !enc->vp9 && w == 320 && h == 240 ? SZ_64K : SZ_1M;
 	} else {
 		f->fmt.pix.bytesperline = w;
 		f->fmt.pix.sizeimage = w * h * 3 / 2;
@@ -1212,57 +1048,38 @@ static bool matches_request(struct cannon_enc *enc, unsigned int w, unsigned int
 	       enc->pool.header_size <= ENC_HEADROOM - sizeof(aud);
 }
 
-/* Encoder and AVC decoder share one set of sysfs attributes. Serialize
- * publication and keep the lease until work and DMA have been drained.
- */
 static int request_codec(struct cannon_enc *enc, unsigned int width, unsigned int height)
 {
-	unsigned int id;
-	long done;
+	const struct cannon_codec_ops *ops;
 	int ret;
 
-	if (atomic_cmpxchg(&broker_busy, 0, 1))
-		return -EBUSY;
-	id = ++request_seq;
-	if (!id)
-		id = ++request_seq;
-	WRITE_ONCE(request_kind, enc->decode ? 0 : enc->want_hevc ? 2 : 1);
-	WRITE_ONCE(failed_id, 0);
-	WRITE_ONCE(ready_id, 0);
-	WRITE_ONCE(request_width, width);
-	WRITE_ONCE(request_height, height);
-	smp_store_release(&request_id, id);
-	sysfs_notify(&THIS_MODULE->mkobj.kobj, "parameters", "request_id");
-	done = wait_event_killable_timeout(broker_wait, READ_ONCE(ready_id) == id ||
-					   READ_ONCE(failed_id) == id,
-					   msecs_to_jiffies(8000));
-	if (done > 0 && READ_ONCE(failed_id) == id) {
-		ret = -EBUSY;
-	} else if (done > 0 && desktop_allowed()) {
-		ret = attach_backend(enc);
-		if (!ret && !matches_request(enc, width, height)) {
-			detach_backend(enc);
-			ret = -ENODEV;
-		}
-	} else {
-		ret = done < 0 ? done : -ETIMEDOUT;
+	ops = cannon_session_begin(enc->want_hevc ? V4L2_PIX_FMT_HEVC : enc->fourcc,
+				   !enc->decode, width, height);
+	if (IS_ERR(ops))
+		return PTR_ERR(ops);
+	enc->backend = ops;
+	if (enc->decode)
+		return 0;
+	enc->pending_size = false;
+	ret = bind_encoder(enc);
+	if (!ret && enc->want_hevc) {
+		enc->henc = henc_preset(height);
+		if (!enc->henc || !enc->pool.header_size ||
+		    enc->pool.header_size > sizeof(enc->henc->header))
+			ret = -EINVAL;
 	}
-	if (ret || enc->decode)
-		WRITE_ONCE(request_id, 0);
+	if (!ret && !matches_request(enc, width, height))
+		ret = -EINVAL;
 	if (ret) {
+		detach_backend(enc);
 		enc->pending_size = true;
-		if (enc->direct) {
-			enc->pool.width = width;
-			enc->pool.height = height;
-			enc->pool.bs_size = enc_bs_size(height);
-		}
-		atomic_set_release(&broker_busy, 0);
-	} else {
-		enc->lease = true;
-		if (enc->direct)
-			clear_workspace(enc);
+		enc->pool.width = width;
+		enc->pool.height = height;
+		enc->pool.bs_size = enc_bs_size(height);
+		return ret;
 	}
-	return ret;
+	clear_workspace(enc);
+	return 0;
 }
 
 static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
@@ -1279,15 +1096,15 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		if (!enc->decode || !desktop_allowed() || !enc->pending_size)
 			return -EAGAIN;
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) ||
-		    pix->pixelformat != compressed_format(enc->henc) ||
-		    !(mpeg ? mpeg_size_ok(mpeg, pix->width, pix->height) :
+		    pix->pixelformat != enc->fourcc ||
+		    !(enc->mpeg ? mpeg_size_ok(enc->mpeg, pix->width, pix->height) :
 		      cannon_size_ok(pix->width, pix->height)))
 			return -EINVAL;
-		if (vp8 && !vp8_size_ok(pix->width, pix->height))
+		if (enc->vp8 && !vp8_size_ok(pix->width, pix->height))
 			return -EINVAL;
-		if ((hevc || vp9) && (pix->width % 64 || pix->height % 8))
+		if ((enc->hevc || enc->vp9) && (pix->width % 64 || pix->height % 8))
 			return -EINVAL;
-		if (vp9 && (pix->width > VP9_MAX_W || pix->height > VP9_MAX_H))
+		if (enc->vp9 && (pix->width > VP9_MAX_W || pix->height > VP9_MAX_H))
 			return -EINVAL;
 		ret = request_codec(enc, pix->width, pix->height);
 		if (ret)
@@ -1298,15 +1115,16 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		int ret;
 
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) ||
-		    pix->pixelformat != compressed_format(enc->henc))
+		    pix->pixelformat != enc->fourcc)
 			return -EINVAL;
 		ret = enc->backend->select_size(pix->width, pix->height);
-		if (ret)
+		if (!ret)
+			ret = enc->backend->format(&enc->pool.width, &enc->pool.height,
+						   &enc->pool.bs_size);
+		if (ret) {
+			detach_backend(enc);
 			return ret;
-		ret = enc->backend->format(&enc->pool.width, &enc->pool.height,
-					   &enc->pool.bs_size);
-		if (ret)
-			return -EIO;
+		}
 		enc->pending_size = false;
 	}
 	if (vb2_is_busy(v4l2_m2m_get_vq(fh->m2m_ctx, f->type)))
@@ -1339,7 +1157,9 @@ static int dec_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd *cmd)
 static int codec_subscribe(struct v4l2_fh *fh,
 			   const struct v4l2_event_subscription *sub)
 {
-	if ((hevc || vp8 || vp9) && sub->type == V4L2_EVENT_SOURCE_CHANGE && !sub->id)
+	struct cannon_enc *enc = video_get_drvdata(fh->vdev);
+
+	if ((enc->hevc || enc->vp8 || enc->vp9) && sub->type == V4L2_EVENT_SOURCE_CHANGE && !sub->id)
 		return v4l2_src_change_event_subscribe(fh, sub);
 	if (sub->type != V4L2_EVENT_EOS || sub->id)
 		return -EINVAL;
@@ -1535,13 +1355,7 @@ static int register_codec(struct device *dev, struct cannon_enc *enc)
 		goto unregister;
 	}
 	node = &enc->node;
-	strscpy(node->name,
-		mpeg == 2 ? "Cannon MPEG2 Decoder" :
-		mpeg == 4 ? "Cannon MPEG4 Decoder" :
-		mpeg == 263 ? "Cannon H263 Decoder" :
-		vp8 ? "Cannon VP8 Decoder" :
-		vp9 ? "Cannon VP9 Decoder" :
-		hevc ? "Cannon HEVC Decoder" : enc->decode ? "Cannon H264 Decoder" : "Cannon H264 Encoder");
+	strscpy(node->name, enc->card_name);
 	node->v4l2_dev = &enc->v4l2;
 	node->fops = &fops;
 	node->ioctl_ops = enc->decode ? &dec_ioctls : &ioctls;
@@ -1584,6 +1398,9 @@ static int enc_probe(struct platform_device *pdev)
 	if (!enc)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, enc);
+	enc->driver_name = "cannon-venc";
+	enc->card_name = "Cannon H264 Encoder";
+	enc->fourcc = V4L2_PIX_FMT_H264;
 	np = of_parse_phandle(dev->of_node, "mediatek,larb", 0);
 	if (!np)
 		return -ENODEV;
@@ -1637,61 +1454,71 @@ static struct platform_driver cannon_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-/* VCU owns the hardware and power domain during decode. Bind the
- * V4L2 frontend separately so no second driver claims the live device.
- */
-static struct platform_device *dec_pdev;
-static struct platform_driver dec_driver = {
-	.remove = enc_remove,
-	.driver = {
-		.name = "cannon-vdec-m2m",
-		.suppress_bind_attrs = true,
-	},
-};
 
-static int __init dec_probe(struct platform_device *pdev)
+/* Each decoder owns its V4L2 queues; all share one VDEC/MDP session. */
+static const struct {
+	u32 fourcc;
+	const char *driver, *card;
+	unsigned int mpeg;
+} formats[] = {
+	{ V4L2_PIX_FMT_H264, "cannon-vdec", "Cannon H264 Decoder" },
+	{ V4L2_PIX_FMT_HEVC, "cannon-hevc", "Cannon HEVC Decoder" },
+	{ V4L2_PIX_FMT_VP8, "cannon-vp8", "Cannon VP8 Decoder" },
+	{ V4L2_PIX_FMT_VP9, "cannon-vp9", "Cannon VP9 Decoder" },
+	{ V4L2_PIX_FMT_MPEG2, "cannon_mpeg2", "Cannon MPEG2 Decoder", 2 },
+	{ V4L2_PIX_FMT_MPEG4, "cannon_mpeg4", "Cannon MPEG4 Decoder", 4 },
+	{ V4L2_PIX_FMT_H263, "cannon_h263", "Cannon H263 Decoder", 263 },
+};
+static struct platform_device *decoders[ARRAY_SIZE(formats)];
+
+static int dec_probe(struct platform_device *pdev)
 {
 	struct cannon_enc *enc;
+	unsigned int i = pdev->id;
 
+	if (i >= ARRAY_SIZE(formats))
+		return -ENODEV;
 	enc = devm_kzalloc(&pdev->dev, sizeof(*enc), GFP_KERNEL);
 	if (!enc)
 		return -ENOMEM;
 	enc->decode = true;
+	enc->fourcc = formats[i].fourcc;
+	enc->card_name = formats[i].card;
+	enc->driver_name = formats[i].driver;
+	enc->mpeg = formats[i].mpeg;
+	enc->vp8 = enc->fourcc == V4L2_PIX_FMT_VP8;
+	enc->vp9 = enc->fourcc == V4L2_PIX_FMT_VP9;
+	enc->hevc = enc->fourcc == V4L2_PIX_FMT_HEVC;
 	platform_set_drvdata(pdev, enc);
-	strscpy(enc->v4l2.name, dec_driver.driver.name);
+	strscpy(enc->v4l2.name, enc->driver_name);
 	return register_codec(&pdev->dev, enc);
+}
+
+static struct platform_driver dec_driver = {
+	.probe = dec_probe, .remove = enc_remove,
+	.driver = { .name = "cannon-vdec-m2m", .suppress_bind_attrs = true },
+};
+
+static void unregister_decoders(unsigned int count)
+{
+	while (count)
+		platform_device_unregister(decoders[--count]);
+	platform_driver_unregister(&dec_driver);
 }
 
 static int __init codec_init(void)
 {
+	unsigned int i;
 	int ret;
 
 	if (!of_machine_is_compatible("xiaomi,cannon"))
 		return -ENODEV;
-	if (mpeg) {
-		if (vp8 || vp9 || hevc || !decoder || !persistent)
-			return -EINVAL;
-		dec_driver.driver.name = KBUILD_MODNAME "-m2m";
-	}
-	if (vp8 && (vp9 || hevc || !decoder))
-		return -EINVAL;
-	if (vp8)
-		dec_driver.driver.name = "cannon-vp8-m2m";
-	if (vp9 && (hevc || !decoder))
-		return -EINVAL;
-	if (vp9)
-		dec_driver.driver.name = "cannon-vp9-m2m";
-	if (hevc && !decoder)
-		return -EINVAL;
-	if (hevc)
-		dec_driver.driver.name = "cannon-hevc-m2m";
-	if (persistent && decoder && !mpeg && !hevc && !vp8 && !vp9)
-		return -EINVAL;
-	if (!decoder) {
-		ret = platform_driver_register(&cannon_driver);
-		if (ret || !persistent)
-			return ret;
-	}
+	ret = cannon_vcu_register();
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&cannon_driver);
+	if (ret)
+		goto vcu;
 	dec_ioctls = ioctls;
 	dec_ioctls.vidioc_expbuf = dec_expbuf;
 	dec_ioctls.vidioc_s_parm = NULL;
@@ -1700,24 +1527,39 @@ static int __init codec_init(void)
 	dec_ioctls.vidioc_try_encoder_cmd = NULL;
 	dec_ioctls.vidioc_decoder_cmd = dec_cmd;
 	dec_ioctls.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd;
-	/* v4l2_device_register expects a bound parent when deriving names. */
-	dec_pdev = platform_create_bundle(&dec_driver, dec_probe, NULL, 0, NULL,
-					  0);
-	if (IS_ERR(dec_pdev) && persistent && !decoder)
-		platform_driver_unregister(&cannon_driver);
-	return PTR_ERR_OR_ZERO(dec_pdev);
+	ret = platform_driver_register(&dec_driver);
+	if (ret)
+		goto encoder;
+	for (i = 0; i < ARRAY_SIZE(formats); i++) {
+		decoders[i] = platform_device_register_simple(dec_driver.driver.name, i, NULL, 0);
+		if (IS_ERR(decoders[i])) {
+			ret = PTR_ERR(decoders[i]);
+			goto fail;
+		}
+		if (!device_is_bound(&decoders[i]->dev)) {
+			ret = -ENODEV;
+			i++;
+			goto fail;
+		}
+	}
+	return 0;
+fail:
+	unregister_decoders(i);
+encoder:
+	platform_driver_unregister(&cannon_driver);
+vcu:
+	cannon_vcu_unregister();
+	return ret;
 }
 
 static void __exit codec_exit(void)
 {
-	if (dec_pdev) {
-		platform_device_unregister(dec_pdev);
-		platform_driver_unregister(&dec_driver);
-	}
-	if (!decoder)
-		platform_driver_unregister(&cannon_driver);
+	unregister_decoders(ARRAY_SIZE(formats));
+	platform_driver_unregister(&cannon_driver);
+	cannon_vcu_unregister();
 }
 module_init(codec_init);
 module_exit(codec_exit);
-MODULE_DESCRIPTION("Cannon V4L2 H.264/HEVC encoder and H.264/HEVC/VP8/VP9 decoder");
+MODULE_DEVICE_TABLE(of, matches);
+MODULE_DESCRIPTION("Cannon V4L2 video encoders and decoders");
 MODULE_LICENSE("GPL");

@@ -13,7 +13,6 @@
 #define VP8_PIC(i) (VP8_PICS + (i) * VP8_BANK)
 
 static bool vp8_stream;
-module_param(vp8_stream, bool, 0400);
 
 struct vp8_probs {
 	u32 coeff[96][3];

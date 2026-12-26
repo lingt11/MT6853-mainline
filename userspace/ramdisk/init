@@ -123,7 +123,13 @@ if rootfs_os_allowed /home/archroot/etc/os-release arch archarm && [ -x /home/ar
  say 'booting Arch rootfs from /home/archroot'
  prepare_arch_root
  cp -a /wifi13/. /arch/cannon13/ || fail arch-wifi13
- if [ -r /camera/boot-camera.sh ]; then . /camera/boot-camera.sh; fi
+ # Optional numbered module tree selected by the boot image.
+ if [ -f /cannon-version ]; then
+  version=$(cat /cannon-version) || fail cannon-version
+  case "$version" in ''|*[!0-9]*) fail cannon-version;; esac
+  extra=/arch/usr/lib/cannon-$version
+  mount --bind "$extra/modules" "/arch/usr/lib/modules/$(uname -r)" || fail modules
+ fi
  for d in dev proc sys; do mount --move /$d /arch/$d || fail "arch move $d"; done
  exec switch_root /arch /usr/local/sbin/cannon-boot
 fi

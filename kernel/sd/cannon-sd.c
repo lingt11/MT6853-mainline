@@ -104,3 +104,4 @@ static int __init install(void)
 module_init(install);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon microSD slot and MT6360 LDO3/LDO5");
+MODULE_SOFTDEP("pre: mmc_block post: mtk-sd");

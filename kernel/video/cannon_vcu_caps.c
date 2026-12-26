@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include <linux/poll.h>
 #include <linux/mm.h>
 
 #include "vcu_pool.h"
@@ -23,11 +24,30 @@ static unsigned int dec_ipi(void)
 	return 2;
 }
 static bool hevc_encode;
-module_param(hevc_encode, bool, 0400);
 static unsigned int enc_ipi(void)
 {
 	return hevc_encode ? 16 : 15;
 }
+/* The private daemon control descriptor pins one invocation. V4L2
+ * supplies the codec and geometry; the daemon cannot select a device.
+ */
+static DECLARE_WAIT_QUEUE_HEAD(fw_wait);
+static bool fw_online, fw_pending, fw_running, fw_done;
+static int start_firmware(void)
+{
+	/* A missing optional service must not stall a player's codec probe.
+	 * Allow the supervisor to reopen its control fd between jobs.
+	 */
+	if (!wait_event_timeout(fw_wait, READ_ONCE(fw_online), msecs_to_jiffies(250)))
+		return -ENODEV;
+	guard(mutex)(&pool_mutex);
+	if (!fw_online)
+		return -ENODEV;
+	WRITE_ONCE(fw_pending, true);
+	wake_up_all(&fw_wait);
+	return 0;
+}
+
 #include "vcu_trace.h"
 static_assert(sizeof(struct packet) == 88);
 #define SEND _IOW('v', 0, struct packet)
@@ -36,7 +56,6 @@ static_assert(sizeof(struct packet) == 88);
 static void *shared, *shadow;
 #include "vdec_session.h"
 static int parsed;
-module_param(parsed, int, 0444);
 #include "vdec_rate.h"
 #include "vdec_live.h"
 #include "vdec_mdp.h"
@@ -46,18 +65,11 @@ static atomic_t sent[2] = { ATOMIC_INIT(0), ATOMIC_INIT(0) };
 static u32 instance[2];
 static int ready, answered, closed;
 #include "vdec_submit.h"
-const struct cannon_codec_ops cannon_henc_v1 = { .claim = claim_hevc };
-EXPORT_SYMBOL_GPL(cannon_henc_v1);
-module_param(closed, int, 0444);
+static const struct cannon_codec_ops cannon_henc_v1 = { .claim = claim_hevc };
 static bool configure;
 static int configured;
-module_param(configure, bool, 0400);
-module_param(configured, int, 0444);
 static bool init_h264;
-module_param(init_h264, bool, 0400);
 static DEFINE_MUTEX(lock);
-module_param(ready, int, 0444);
-module_param(answered, int, 0444);
 
 static int map_shared(struct file *file, struct vm_area_struct *vma)
 {
@@ -209,8 +221,7 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 				    !dec_layout_ok(pic, !READ_ONCE(parsed)) ||
 				    (pic[13] & 7) || n >= decode_limit()) {
 					if (m2m_decode) {
-						WRITE_ONCE(cancelled, true);
-						wake_up_all(&queue);
+						cancel_decode();
 					}
 					return wait_event_interruptible(queue, false);
 				}
@@ -402,7 +413,8 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 static int vcu_open(struct inode *inode, struct file *file)
 {
 	guard(mutex)(&pool_mutex);
-	if (lazy_decode && smp_load_acquire(&activated) != 1)
+	if (!fw_pending || !fw_running || !uid_eq(current_euid(), KUIDT_INIT(65534)) ||
+	    (lazy_decode && smp_load_acquire(&activated) != 1))
 		return -EAGAIN;
 	if (claimed)
 		return -EBUSY;
@@ -414,6 +426,7 @@ static int vcu_release(struct inode *inode, struct file *file)
 {
 	guard(mutex)(&pool_mutex);
 	users--;
+	wake_up_all(&fw_wait);
 	return 0;
 }
 
@@ -440,115 +453,4 @@ static struct miscdevice vcu = {
 #include "mpeg_frame.h"
 #include "mpeg_stream.h"
 
-static int legacy_init(unsigned int pool_size)
-{
-	int ret;
-
-	if (vp9_stream || inter || live || init_h264 || configure || decode ||
-	    m2m_decode || frames || uhd_clock || stock_clock || height != 240)
-		return -EINVAL;
-	vcore_uv = read_core_uv();
-	if (vcore_uv < DEC_OPP1_MIN_UV)
-		return -EAGAIN;
-	ret = pool_open();
-	if (ret)
-		return ret;
-	mv_size = pool_size;
-	ret = dec_setup();
-	if (ret) {
-		pool_close();
-		return ret;
-	}
-	if (mdp && mdp_open())
-		pr_info("cannon-vcu: legacy decoder using CPU conversion\n");
-	return 0;
-}
-
-static int __init start(void)
-{
-	int ret;
-
-	if (hevc_encode && (!configure || !trace_frame || !init_h264 ||
-			    decode || live || frames || vp8_stream || vp9_stream ||
-			    hevc_stream || mpeg_stream))
-		return -EINVAL;
-	if (!!mpeg_stream + vp8_stream + vp9_stream + hevc_stream > 1)
-		return -EINVAL;
-	if (mpeg_stream) {
-		if (mpeg_stream != 2 && mpeg_stream != 4 && mpeg_stream != 263)
-			return -EINVAL;
-		return legacy_init(MPG_POOL);
-	}
-	if (vp8_stream)
-		return legacy_init(VP8_POOL);
-	if (vp9_stream)
-		return vp9_init();
-	if (hevc_stream)
-		return legacy_init(HEVC_POOL);
-	if (!init_h264 || !trace_frame || decode != live || live != m2m_decode ||
-	    configure == decode || frames > INT_MAX || (frames && !live) ||
-	    (inter && !m2m_decode) || (negotiate && (!lazy_decode || height != 240)) ||
-	    (lazy_decode && !m2m_decode) ||
-	    (uhd_clock && (!live || !stock_clock || (!negotiate && height != 2160))))
-		return -EINVAL;
-	if (stock_clock)
-		vcore_uv = read_core_uv();
-	ret = select_profile();
-	if (ret)
-		return ret;
-	if (live)
-		select_decode_profile();
-	shared = vmalloc_user(SHARED_SIZE);
-	if (!shared)
-		return -ENOMEM;
-	shadow = vmalloc_user(decode ? SZ_256K : 3 * PAGE_SIZE);
-	if (!shadow) {
-		vfree(shared);
-		return -ENOMEM;
-	}
-	ret = pool_open();
-	if (!ret && live && !lazy_decode)
-		ret = dec_setup();
-	if (!ret && m2m_decode) {
-		input_frames = vzalloc(negotiate ? SZ_1M : dec_block);
-		if (!input_frames)
-			ret = -ENOMEM;
-	}
-	/* Eager mode reserves all banks before publishing the device. */
-	if (!ret && m2m_decode && !lazy_decode)
-		ret = reserve_decode_banks();
-	if (!ret)
-		ret = misc_register(&vcu);
-	if (!ret && m2m_decode && !lazy_decode && mdp)
-		mdp_open();
-	if (ret) {
-		vfree(input_frames);
-		vfree(shadow);
-		dec_shutdown();
-		pool_close();
-	}
-	if (ret)
-		vfree(shared);
-	return ret;
-}
-static void __exit stop(void)
-{
-	if (hevc_stream || vp9_stream || vp8_stream || mpeg_stream) {
-		mdp_report();
-		if (dec_shutdown())
-			pool_close();
-		return;
-	}
-	misc_deregister(&vcu);
-	put_pid(decoder_client);
-	mdp_report();
-	vfree(input_frames);
-	vfree(shadow);
-	if (dec_shutdown())
-		pool_close();
-	vfree(shared);
-}
-module_init(start);
-module_exit(stop);
-MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Cannon V4L2 video codec backend");
+#include "session.h"

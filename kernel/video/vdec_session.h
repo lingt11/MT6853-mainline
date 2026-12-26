@@ -1,12 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 static bool decode, m2m_decode;
-module_param(m2m_decode, bool, 0400);
-module_param(decode, bool, 0400);
 static struct slot *bs_in, *raw_out;
 static bool dec_stream_ready;
 static u64 dec_alloc_us;
-module_param(dec_alloc_us, ullong, 0444);
 static unsigned long vsi_offset;
 static unsigned int dec_block = SZ_64K, dec_bank = SZ_256K;
 #include "vdec_queue.h"
@@ -58,10 +55,8 @@ static unsigned int decode_limit(void)
 }
 
 static unsigned int delivered;
-module_param(delivered, uint, 0444);
 static unsigned int dec_len;
 static u64 dec_start_ns, dec_elapsed_us;
-module_param(dec_elapsed_us, ullong, 0444);
 
 #define AVC_BANKS 4
 

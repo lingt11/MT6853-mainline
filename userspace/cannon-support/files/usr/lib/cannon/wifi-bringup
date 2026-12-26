@@ -12,11 +12,7 @@ SYS_MODULE=${CANNON_SYS_MODULE:-/sys/module}
 PROC_DIR=${CANNON_PROC_DIR:-/proc}
 WMTLOADER=${CANNON_WMTLOADER:-/usr/local/bin/wmtloader}
 MTK_LAUNCHER=${CANNON_MTK_LAUNCHER:-/usr/local/bin/mtk_launcher}
-PYTHON=${CANNON_PYTHON:-/usr/bin/python3}
-MAC_TOOL=${CANNON_MAC_TOOL:-/usr/lib/cannon/mac}
 MAC_FILE=${CANNON_WIFI_MAC_FILE:-/etc/wifi-mac}
-NVRAM_FILE=${CANNON_NVRAM:-$CANNON13/WIFI_NVRAM}
-WMTWIFI_DEV=${CANNON_WMTWIFI_DEV:-/dev/wmtWifi}
 STPWMT_DEV=${CANNON_STPWMT_DEV:-/dev/stpwmt}
 LAUNCHER_LOG=${CANNON_LAUNCHER_LOG:-$RUN_DIR/launcher.log}
 IP=${CANNON_IP:-ip}
@@ -25,7 +21,6 @@ LOCK_WAIT=${CANNON_LOCK_WAIT:-30}
 LAUNCHER_WAIT=${CANNON_LAUNCHER_WAIT:-60}
 WLAN_WAIT=${CANNON_WLAN_WAIT:-30}
 STPWMT_WAIT=${CANNON_STPWMT_WAIT:-10}
-WMTWIFI_WAIT=${CANNON_WMTWIFI_WAIT:-15}
 SERVICE_NAME=${CANNON_WIFI_SERVICE:-cannon-wifi.service}
 STATE_FILE="$RUN_DIR/cannon-wifi.state"
 COMPAT_FILE="$RUN_DIR/wifi-state"
@@ -134,13 +129,16 @@ if [ -n "$(mtk_pids | head -n 1 || true)" ]; then
 fi
 
 state initializing 'checking Wi-Fi prerequisites'
+mac=
+if [ -s "$MAC_FILE" ]; then
+    mac=$(read_mac_file "$MAC_FILE") || fail 'cannot read fixed MAC'
+    printf '%s\n' "$mac" | grep -Eq '^[[:xdigit:]][02468ace](:[[:xdigit:]]{2}){5}$' ||
+        fail 'invalid fixed MAC'
+    [ "$mac" != 00:00:00:00:00:00 ] || fail 'zero fixed MAC'
+fi
 module_loaded cannon_battery || fail 'cannon_battery module not loaded'
-[ -s "$NVRAM_FILE" ] || fail "missing or empty required NVRAM: $NVRAM_FILE"
-nvram_bytes=$(wc -c < "$NVRAM_FILE" 2>/dev/null | tr -d '[:space:]' || true)
-case "$nvram_bytes" in ''|*[!0-9]*|0) fail "invalid or empty NVRAM size: $NVRAM_FILE";; esac
 [ -x "$WMTLOADER" ] || fail "missing WMT loader: $WMTLOADER"
 [ -x "$MTK_LAUNCHER" ] || fail "missing WMT launcher: $MTK_LAUNCHER"
-[ -x "$PYTHON" ] || fail "missing python: $PYTHON"
 
 for m in cannon_btif_bind btif cannon_conn cannon_emi wmt_drv wmt_chrdev_wifi; do
     if module_loaded "$m"; then continue; fi
@@ -168,44 +166,18 @@ while ! grep -Eq 'LPBK_POWER_CTRL\(0x2\).*->[[:space:]]*0|上电完成' "$LAUNCH
     sleep 1; i=$((i+1))
 done
 
-for m in cannon_wifinode wlan_drv_gen4m; do
-    if module_loaded "$m"; then continue; fi
-    state initializing "loading $m"
-    "$INSMOD" "$CANNON13/$m.ko" || fail "failed to load module: $m"
-    module_loaded "$m" || fail "module did not appear after insmod: $m"
-done
-
-# The command device is created by the module/loader sequence and may arrive after the module appears.
-i=0
-while [ ! -c "$WMTWIFI_DEV" ]; do
-    if [ -e "$WMTWIFI_DEV" ]; then
-        fail "WMT Wi-Fi command path is not a character device: $WMTWIFI_DEV"
-    fi
-    [ "$i" -lt "$WMTWIFI_WAIT" ] || fail "timed out waiting for WMT Wi-Fi character device: $WMTWIFI_DEV"
-    sleep 1; i=$((i+1))
-done
-# One single write: never continue a short or failed NVRAM packet on the command device.
-state initializing 'submitting NVRAM calibration'
-result=$("$PYTHON" - "$NVRAM_FILE" "$WMTWIFI_DEV" <<'PY'
-import sys
-src, dev = sys.argv[1], sys.argv[2]
-data = open(src, 'rb').read()
-if not data:
-    raise SystemExit('empty NVRAM')
-payload = b'WR-BUF:NVRAM' + data
-with open(dev, 'wb', buffering=0) as f:
-    n = f.write(payload)
-if not isinstance(n, int) or n != len(payload):
-    raise SystemExit(f'short write {n}/{len(payload)}')
-print(f'bytes={len(data)} write={n}')
-PY
- ) || fail 'NVRAM device write failed or short write'
-case "$result" in bytes=*\ write=*) ;; *) fail "unexpected NVRAM result: $result";; esac
-result_write=${result##*write=}
-result_write=${result_write%% *}
-expected_write=$((nvram_bytes + 12))
-[ "$result_write" = "$expected_write" ] || fail "NVRAM short write: reported ${result_write}/${expected_write} bytes"
-state calibration-submitted "NVRAM submitted (${result}); driver_ack=not_exposed"
+if ! module_loaded cannon_wifinode; then
+    "$INSMOD" "$CANNON13/cannon_wifinode.ko" || fail 'cannot register WLAN device'
+fi
+if ! module_loaded wlan_drv_gen4m; then
+    state initializing 'loading WLAN firmware and calibration'
+    set --
+    if [ -n "$mac" ]; then set -- "cannon_mac=$mac"; fi
+    "$INSMOD" "$CANNON13/wlan_drv_gen4m.ko" "$@" || fail 'WLAN or calibration load failed'
+fi
+grep -qx Y "$SYS_MODULE/wlan_drv_gen4m/parameters/cannon_calibrated" ||
+    fail 'WLAN driver did not load board calibration'
+state calibration-submitted 'board calibration loaded by driver'
 
 if ! wlan_present; then
     if ! module_loaded cannon_wifion; then
@@ -222,13 +194,11 @@ while ! wlan_present; do
 done
 
 if [ -s "$MAC_FILE" ]; then
-    [ -x "$MAC_TOOL" ] || fail "missing MAC helper: $MAC_TOOL"
-    "$MAC_TOOL" pre-up || fail 'MAC pre-up failed'
     actual=$(cat "$SYS_CLASS_NET/wlan0/address" 2>/dev/null || true)
     expected=$(read_mac_file "$MAC_FILE" 2>/dev/null || true)
     [ -n "$expected" ] || fail 'fixed MAC file invalid'
-    [ "$actual" = "$expected" ] || fail 'MAC address mismatch after pre-up'
-    log 'MAC pre-up result: same'
+    [ "$actual" = "$expected" ] || fail 'driver MAC address mismatch'
+    log 'driver MAC verified'
 else
     log 'MAC config absent; no fixed MAC check'
 fi

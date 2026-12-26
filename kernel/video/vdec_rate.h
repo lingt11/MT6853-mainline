@@ -9,10 +9,6 @@
 extern int cannon_pmic_read16(u16 reg);
 static unsigned int vcore_uv, dec_rate;
 static bool stock_clock, uhd_clock;
-module_param(uhd_clock, bool, 0400);
-module_param(stock_clock, bool, 0400);
-module_param(vcore_uv, uint, 0444);
-module_param(dec_rate, uint, 0444);
 
 static struct clk *dec_mux, *dec_original, *dec_target;
 #define DEC_OPP1_MIN_UV 687500U /* includes vendor high-voltage bin */

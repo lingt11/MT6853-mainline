@@ -7,7 +7,7 @@ MT6631 使用 WMT/STP、原厂接收固件和 CONNSYS I²S。V4L2 节点只开�
 - 使用 AOSP-on-Cannon/kernel_xiaomi_cannon 提交 575094594b964272449ad3f33b56359f574426ce 的 drivers/misc/mediatek/connectivity/fmradio 源码和本项目已经移植的 common 目录。
 - 在原 WMT 构建 KCFLAGS 中保留 GPS，追加 `-DCONFIG_MTK_FMRADIO_MODULE=1`。更新 boot 和根文件系统的 wmt_drv.ko。不要卸载运行中的 WMT。
 - 导出绝对路径 KERNEL_OUT（内核构建目录）、WMT（含 Module.symvers 的 common 目录）、FM_SOURCE（原厂 fmradio 目录）、BUILD_DIR（新的可写目录）。运行 `sh build.sh`，将生成的 fmradio_drv.ko 及本项目 kernel/audio/machine 的 cannon_snd.ko 安装到对应内核的 extra 目录并运行 depmod。
-- 手机需自备 fm_cust.cfg、mt6631_fm_v1_coeff.bin 和 mt6631_fm_v1_patch.bin。使用 Arch 部署的 cannon-wifi 和 cannon-audio 时，在 /etc/systemd/system 安装并启用 userspace/fm/cannon-fm.service。避免用 modules-load.d 提前触发 WMT。
+- 手机需自备 fm_cust.cfg、mt6631_fm_v1_coeff.bin 和 mt6631_fm_v1_patch.bin。启用 cannon-wifi 并安装声卡模块时，在 /etc/systemd/system 安装并启用 userspace/fm/cannon-fm.service。避免用 modules-load.d 提前触发 WMT。
 
 ## 使用与限制
 

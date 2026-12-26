@@ -4,7 +4,6 @@
 #include <linux/pm_runtime.h>
 
 static unsigned int height = 240;
-module_param(height, uint, 0400);
 static unsigned int width = 320, rate = 1000000;
 static unsigned int y_alloc = SZ_128K, uv_alloc = SZ_128K, bs_alloc = SZ_1M;
 
@@ -37,7 +36,6 @@ static int select_profile(void)
 
 static u8 *input_frames;
 static unsigned int frames;
-module_param(frames, uint, 0400);
 static struct slot *frame_y, *frame_uv, *frame_bs;
 #include "venc_regs.h"
 #include "venc_hevc.h"
@@ -55,7 +53,7 @@ static int claim_prepared(struct device *dev, struct cannon_workspace *pool)
 	if (!setup_valid || !pool_dev || !iommu_get_domain_for_dev(dev) ||
 	    iommu_get_domain_for_dev(dev) != iommu_get_domain_for_dev(pool_dev))
 		return -ENODATA;
-	/* Keep vpud locked out until unload. Only the exclusive V4L2
+	/* Keep vpud locked out until session release. Only the exclusive V4L2
 	 * device can reopen this same prepared workspace.
 	 */
 	claimed = dev;

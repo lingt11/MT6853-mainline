@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/module.h>
 #include <linux/of.h>
-#include "probe-blob.h"
+#include "../camera.h"
+#include <probe-blob.h>
 static int cookie;
 static bool matches(const char *path, u32 id)
 {
@@ -11,7 +12,7 @@ static bool matches(const char *path, u32 id)
 	of_node_put(np);
 	return ok;
 }
-static int __init install_overlay(void)
+int __init install_overlay(void)
 {
 	int ret;
 
@@ -25,14 +26,12 @@ static int __init install_overlay(void)
 		of_overlay_remove(&cookie);
 	return ret;
 }
-static void __exit uninstall_overlay(void)
+void uninstall_overlay(void)
 {
 	int ret = of_overlay_remove(&cookie);
 
 	if (ret)
 		pr_err("samsung: overlay removal failed: %d\n", ret);
 }
-module_init(install_overlay);
-module_exit(uninstall_overlay);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon temporary camera control tree");

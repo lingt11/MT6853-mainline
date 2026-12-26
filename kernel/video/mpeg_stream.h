@@ -103,11 +103,10 @@ static void mpg_copy(unsigned int slot, u8 *dst)
 	wake_up_all(&mpg_wait);
 }
 
-const struct cannon_codec_ops cannon_mpeg_v1 = {
+static const struct cannon_codec_ops cannon_mpeg_v1 = {
 	.finish = mpg_finish,
 	.select_size = mpg_select,
 	.format = mpg_format,
 	.submit = mpg_submit,
 	.copy = mpg_copy,
 };
-EXPORT_SYMBOL_GPL(cannon_mpeg_v1);

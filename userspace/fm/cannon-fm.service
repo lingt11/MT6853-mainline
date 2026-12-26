@@ -1,7 +1,7 @@
 [Unit]
 Description=Cannon FM receiver and CONNSYS audio routing
-After=cannon-wifi.service cannon-audio.service alsa-restore.service
-Wants=cannon-wifi.service cannon-audio.service
+After=cannon-wifi.service sound.target alsa-restore.service
+Wants=cannon-wifi.service
 ConditionPathExists=/sys/module/wmt_drv
 
 [Service]

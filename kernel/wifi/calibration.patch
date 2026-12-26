@@ -1,0 +1,157 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+@@ -2279,83 +2279,40 @@
+ }
+ #if CFG_WLAN_ASSISTANT_NVRAM
+-static void wlanNvramUpdateOnTestMode(void)
+-{
+-	struct GLUE_INFO *prGlueInfo = NULL;
+-	enum ENUM_NVRAM_STATE nvrmState;
+-	struct REG_INFO *prRegInfo = NULL;
+-	struct ADAPTER *prAdapter = NULL;
+-
+-	/* <1> Sanity Check */
+-	if (u4WlanDevNum == 0) {
+-		DBGLOG(INIT, ERROR,
+-			   "wlanNvramUpdateOnTestMode invalid!!\n");
+-		return;
+-	}
+-
+-	prGlueInfo = wlanGetGlueInfo();
+-	if (prGlueInfo == NULL) {
+-		DBGLOG(INIT, WARN,
+-			   "prGlueInfo invalid!!\n");
+-		return;
+-	}
+-	prAdapter = prGlueInfo->prAdapter;
+-	if (prAdapter == NULL) {
+-		DBGLOG(INIT, WARN,
+-			   "prAdapter invalid!!\n");
+-		return;
+-	}
+-	prRegInfo = &prGlueInfo->rRegInfo;
+-	if (prRegInfo == NULL) {
+-		DBGLOG(INIT, WARN,
+-			   "prRegInfo invalid!!\n");
+-		return;
+-	}
+-
+-	if (prAdapter->fgTestMode == FALSE) {
+-		DBGLOG(INIT, INFO,
+-			   "by-pass on Normal mode\n");
+-		return;
+-	}
+-
+-	nvrmState = wlanNvramGetState();
+-
+-	if (nvrmState == NVRAM_STATE_READY) {
+-		DBGLOG(RFTEST, INFO,
+-		"update nvram to fw on test mode!\n");
+-
+-		if (kalIsConfigurationExist(prGlueInfo) == TRUE)
+-			wlanLoadManufactureData(prAdapter, prRegInfo);
+-		else
+-			DBGLOG(INIT, WARN, "%s: load manufacture data fail\n",
+-					   __func__);
+-	}
+-}
+-static uint8_t wlanNvramBufHandler(void *ctx,
+-			const char *buf,
+-			uint16_t length)
+-{
+-	DBGLOG(INIT, INFO, "buf = %p, length = %u\n", buf, length);
+-	if (buf == NULL || length <= 0)
+-		return -EFAULT;
+-
+-	if (length > sizeof(g_aucNvram)) {
+-		DBGLOG(INIT, ERROR, "is over nvrm size %d\n",
+-			sizeof(g_aucNvram));
++#include <linux/firmware.h>
++#include <linux/etherdevice.h>
++#include <linux/hex.h>
++
++#define CANNON_CAL "cannon/WIFI_NVRAM"
++MODULE_FIRMWARE(CANNON_CAL);
++static bool cannon_calibrated;
++module_param(cannon_calibrated, bool, 0444);
++char cannon_mac[18];
++module_param_string(cannon_mac, cannon_mac, sizeof(cannon_mac), 0400);
++
++static int cannon_load_calibration(void)
++{
++	const struct firmware *fw;
++	u8 mac[ETH_ALEN];
++	int ret;
++
++	if (cannon_mac[0] &&
++	    (strlen(cannon_mac) != 17 || !mac_pton(cannon_mac, mac) ||
++	     !is_valid_ether_addr(mac)))
+ 		return -EINVAL;
+-	}
+-
+-	kalMemZero(&g_aucNvram, sizeof(g_aucNvram));
+-	if (copy_from_user(g_aucNvram, buf, length)) {
+-		DBGLOG(INIT, ERROR, "copy nvram fail\n");
+-		g_NvramFsm = NVRAM_STATE_INIT;
+-		return -EINVAL;
+-	}
+-
+-	g_NvramFsm = NVRAM_STATE_READY;
+-
+-	/*do nvram update on test mode then driver sent new NVRAM to FW*/
+-	wlanNvramUpdateOnTestMode();
+-
+-	return 0;
++
++	ret = request_firmware_direct(&fw, CANNON_CAL, NULL);
++	if (ret)
++		return ret;
++
++	if (!fw->size || fw->size > sizeof(g_aucNvram)) {
++		ret = -EINVAL;
++	} else {
++		memset(g_aucNvram, 0, sizeof(g_aucNvram));
++		memcpy(g_aucNvram, fw->data, fw->size);
++		g_NvramFsm = NVRAM_STATE_READY;
++		cannon_calibrated = true;
++	}
++	release_firmware(fw);
++	return ret;
+ }
+ 
+@@ -2537,8 +2494,4 @@
+ 		gprWdev[u4Idx] = prWdev[u4Idx];
+ 	}
+-#if CFG_WLAN_ASSISTANT_NVRAM
+-	register_file_buf_handler(wlanNvramBufHandler, (void *)NULL,
+-			ENUM_BUF_TYPE_NVRAM);
+-#endif
+ 	DBGLOG(INIT, INFO, "Create wireless device success\n");
+ 	return;
+@@ -5314,4 +5267,11 @@
+ 	int ret = 0;
+ 	struct GLUE_INFO *prGlueInfo = NULL;
++#if CFG_WLAN_ASSISTANT_NVRAM
++	ret = cannon_load_calibration();
++	if (ret)
++		return ret;
++#else
++#error Cannon requires CFG_WLAN_ASSISTANT_NVRAM
++#endif
+ 	if (!cannon_conn_ready()) {
+ 		pr_warn("cannon-wlan: hardware initialization blocked before DMA\n");
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/common/wlan_lib.c
+@@ -7444,4 +7444,12 @@
+ 	    "00:0c:e7:66:32:e1", 0))
+ 		DBGLOG(INIT, TRACE, "get MacAddr fail, use defaul\n");
++	{
++		extern char cannon_mac[18];
++
++		if (cannon_mac[0]) {
++			prWifiVar->ucMacAddrOverride = 1;
++			memcpy(prWifiVar->aucMacAddrStr, cannon_mac, sizeof(cannon_mac));
++		}
++	}
+ 
+ 	prWifiVar->ucCtiaMode = (uint8_t) wlanCfgGetUint32(

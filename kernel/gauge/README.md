@@ -20,7 +20,7 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/gauge" \
 
 ## Arch 正常重启
 
-将匹配当前内核的 cannon_gauge.ko 和校验清单一起更新到持久模块目录和对应的 gauge.sha256。将 userspace/arch/load-gauge 安装到启动时绑定的加载脚本源路径，将 userspace/arch/save-gauge 安装为 /usr/local/lib/cannon-std/save-gauge，将 userspace/arch/gauge-save.conf 安装为 /etc/systemd/system/cannon-gauge.service.d/save.conf，然后执行 systemctl daemon-reload。原加载顺序不变。
+将匹配当前内核的 cannon_gauge.ko 和校验清单一起更新到持久模块目录和对应的 gauge.sha256。将 userspace/arch/load-gauge 安装为 /usr/local/lib/cannon-std/load-gauge，将 userspace/arch/save-gauge 安装为 /usr/local/lib/cannon-std/save-gauge，将 userspace/arch/gauge-save.conf 安装为 /etc/systemd/system/cannon-gauge.service.d/save.conf，然后执行 systemctl daemon-reload。原加载顺序不变。
 
 服务退出时从 root 只读的 snapshot 读取同一采样周期的剩余电量、CAR 和容量，连同启动标识及 RTC 秒数原子写入 /var/lib/cannon-gauge/last。采样超过 16 秒拒绝导出。下次加载只消费一次，要求不同启动、RTC 间隔 0 至 180 秒、容量匹配。无记录或读写失败时使用原 OCV 估算。
 

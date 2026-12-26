@@ -11,9 +11,7 @@ struct command_list {
 #include "venc_one.h"
 #define SUBMIT _IOW('v', 8, struct submission)
 static bool trace_frame;
-module_param(trace_frame, bool, 0400);
 static int captured;
-module_param(captured, int, 0444);
 static int trace_commands(void __user *ptr)
 {
 	struct submission req;
@@ -39,6 +37,7 @@ static int trace_commands(void __user *ptr)
 		}
 	}
 	kvfree(list);
+	wake_up_all(&fw_wait);
 	return -EOPNOTSUPP;
 }
 

@@ -154,11 +154,10 @@ static void vp9_copy(unsigned int slot, u8 *dst)
 	wake_up_all(&vp9_readers);
 }
 
-const struct cannon_codec_ops cannon_vp9_v2 = {
+static const struct cannon_codec_ops cannon_vp9_v2 = {
 	.finish = vp9_finish,
 	.select_size = vp9_select,
 	.format = vp9_format,
 	.submit = vp9_submit,
 	.copy = vp9_copy,
 };
-EXPORT_SYMBOL_GPL(cannon_vp9_v2);

@@ -24,6 +24,8 @@ HEVC 和 VP9 解码宽度为 320–3840，步长 64，高度为 240–2160，步
 make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/video" modules
 ```
 
-cannon_venc 提供双格式编码及 AVC 解码。其他解码器由同源的独立前端注册。cannon_vcu_caps 负责共享工作区、硬件会话及 /dev/cannon-vcu 接口。前端与[用户态服务](../../userspace/video/)须成套更新。
+将 cannon_video.ko 和 v4l2-mem2mem、videobuf2 等依赖安装到模块树，运行 depmod。模块注册一个双格式编码节点和七个解码节点。驱动在解码设置输入格式或编码分配队列时申请工作区，关闭文件后释放。仅查询格式不占用引擎。
+
+HEVC、VP8、VP9、MPEG-2、MPEG-4 和 H.263 解码在驱动内完成。H.264 解码及两种编码还需要[原厂运行库桥接](../../userspace/video/)。默认只允许管理员打开编解码节点，可用 `desktop_uid` 授权一个可信用户。
 
 视频、相机和显示共用 DMA 映射域，仅处理可信媒体。驱动会检查提交参数和缓冲区边界。硬件无法停机时保留映射，禁止强制卸载。当前没有 Android MediaCodec 接口。

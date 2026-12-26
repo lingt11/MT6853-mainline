@@ -1,7 +1,7 @@
 # Maintainer: local Cannon device support
 pkgname=cannon-support
 pkgver=0.2.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Cannon MT6853 userland support: Wi-Fi bring-up, audio, USB bridge, zram, helpers and UCM2"
 arch=('any')
 license=('custom')
@@ -10,15 +10,16 @@ optdepends=('networkmanager: Wi-Fi association and DHCP' 'bluez: Bluetooth' 'upo
 install=cannon-support.install
 backup=('etc/cannon/usb-audio-bridge.conf' 'etc/wireplumber/wireplumber.conf.d/50-cannon-ucm.conf' 'etc/systemd/system/usb-audio-bridge.service.d/20-uac2.conf' 'etc/systemd/system/cannon-bluetooth.service.d/10-wifi.conf')
 source=("${pkgname}-${pkgver}-src.tar.gz")
-sha256sums=('87e737d219d23122989c29c207cd9e5f4d1ee07d4ad9034d11ae299e4985c7d3')
+sha256sums=('79d42008fa03dd613825b787b8d5f21588c182a4891225166effee557f12f72b')
 options=('!strip')
 
 package() {
   local f src="$srcdir/cannon-support-$pkgver/files"
-  for f in wifi-bringup cannon-audio usb-audio-bridge zram mac clock usb-irq cannon-preflight; do
+  install -Dm644 "$src/usr/lib/modules-load.d/cannon.conf" "$pkgdir/usr/lib/modules-load.d/cannon.conf"
+  for f in wifi-bringup usb-audio-bridge zram; do
     install -Dm755 "$src/usr/lib/cannon/$f" "$pkgdir/usr/lib/cannon/$f"
   done
-  for f in cannon-wifi.service cannon-audio.service cannon-zram.service usb-audio-bridge.service cannon-usb-irq.service; do
+  for f in cannon-wifi.service cannon-zram.service usb-audio-bridge.service; do
     install -Dm644 "$src/usr/lib/systemd/system/$f" "$pkgdir/usr/lib/systemd/system/$f"
   done
   install -Dm644 "$src/etc/cannon/usb-audio-bridge.conf" "$pkgdir/etc/cannon/usb-audio-bridge.conf"

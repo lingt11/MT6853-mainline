@@ -24,11 +24,3 @@ int SESSION_FN(bool enable)
 	mutex_unlock(&binding_lock);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(SESSION_FN);
-
-static void __exit session_exit(void)
-{
-	if (bound)
-		platform_driver_unregister(&SESSION_DRIVER);
-}
-module_exit(session_exit);

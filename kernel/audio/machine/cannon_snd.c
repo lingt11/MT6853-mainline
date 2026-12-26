@@ -453,3 +453,4 @@ static struct platform_driver cannon_snd_driver = {
 module_platform_driver(cannon_snd_driver);
 MODULE_DESCRIPTION("Cannon MT6853 MT8192-AFE + MT6359 sound card");
 MODULE_LICENSE("GPL");
+MODULE_SOFTDEP("pre: snd-soc-core snd-soc-mtk-common snd-soc-mt8192-afe snd-soc-mt6359 cannon_mt6359_mfd post: cannon_audio_pinmux cannon_audio_amp");

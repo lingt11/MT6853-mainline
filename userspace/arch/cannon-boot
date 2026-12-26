@@ -10,17 +10,6 @@ mountpoint -q /run 2>/dev/null || mount -t tmpfs -o size=64m,mode=0755 tmpfs /ru
 mountpoint -q /dev/pts 2>/dev/null || mount -t devpts devpts /dev/pts
 mountpoint -q /dev/shm 2>/dev/null || mount -t tmpfs -o size=16m,mode=1777 tmpfs /dev/shm
 mkdir -p /run/sshd /run/svcstate
-if [ "$(uname -r)" = 7.4.0-rc6 ]; then
-    if [ ! -e /dev/rtc0 ] && [ -r /usr/local/lib/cannon-rtc24/cannon_rtc.ko ]; then
-        insmod /usr/local/lib/cannon-rtc24/cannon_rtc.ko >>"$LOG" 2>&1
-    fi
-    if [ -e /dev/rtc0 ]; then
-        clock=/usr/lib/cannon/clock
-        if [ -x "$clock" ]; then
-            "$clock" boot >>"$LOG" 2>&1 || say "RTC unavailable"
-        fi
-    fi
-fi
 mountpoint -q /home 2>/dev/null || mount -t ext4 -o rw,nosuid,nodev /dev/sdc59 /home 2>/dev/null
 
 ip link set lo up 2>/dev/null
@@ -39,7 +28,7 @@ if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
 	fi
 fi
 
-# WiFi 硬件/NVRAM 由 cannon-wifi.service 启动；MAC 配置也在该单元中执行。
+# WMT 用户态握手由 cannon-wifi.service 负责，驱动加载校准和固定 MAC。
 # 连接和 DHCP 仍由 NetworkManager 管理。
 # Start the USB serial console.
 i=0

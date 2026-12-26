@@ -9,12 +9,10 @@
 先按[内核说明](../)构建 PMIC，再从仓库根目录编译相机模块。
 
 ```sh
-for d in bus power rx samsung; do
-    make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/$d" \
-        KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules || exit 1
-done
+make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera" \
+    KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules
 ```
 
-将上述模块、videobuf2-common、videobuf2-memops、videobuf2-vmalloc、videobuf2-v4l2、mt6853-camsv-reset 和 [boot-camera.sh](../../userspace/camera/samsung/boot-camera.sh) 放入 initramfs 的 /camera。regmap-i2c 按启动脚本中的模块树路径提供。无需常驻相机服务。
+将 cannon_camera.ko、cannon_battery、regmap-i2c、videobuf2 系列模块和 mt6853-camsv-reset 安装到同一内核模块树，运行 depmod。通过 `modprobe cannon_camera` 注册总线、电源、设备树覆盖层和采集节点。Arch 支持包提供开机加载配置。更新时移除旧的 initramfs 相机加载入口，避免重复注册。
 
 [独立 OV8856 子设备](ov8856-ofilm/)需要单独的媒体图和供电描述，不能与这套采集驱动同时控制同一颗传感器。

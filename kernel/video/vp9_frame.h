@@ -4,7 +4,6 @@
 #include "vp9_quant.h"
 
 static bool vp9_stream;
-module_param(vp9_stream, bool, 0400);
 #define VP9_FIFO SZ_1M
 #define VP9_VECTOR (2 * SZ_1M)
 #define VP9_IMAGE (6 * SZ_1M)
@@ -318,28 +317,4 @@ out:
 	if (vld)
 		iounmap(vld);
 	return ret;
-}
-
-static int vp9_init(void)
-{
-	int ret;
-
-	if (inter || live || init_h264 || configure || decode ||
-	    m2m_decode || frames || uhd_clock || stock_clock || hevc_stream || height != 240)
-		return -EINVAL;
-	vcore_uv = read_core_uv();
-	if (vcore_uv < DEC_OPP1_MIN_UV)
-		return -EAGAIN;
-	ret = pool_open();
-	if (ret)
-		return ret;
-	mv_size = VP9_POOL;
-	ret = dec_setup();
-	if (ret) {
-		pool_close();
-		return ret;
-	}
-	if (mdp && mdp_open())
-		pr_info("cannon-vcu: VP9 using CPU conversion\n");
-	return 0;
 }

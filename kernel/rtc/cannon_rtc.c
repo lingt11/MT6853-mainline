@@ -192,6 +192,19 @@ static int __init start(void)
 		return ret;
 	}
 
+	/* Seed an unset wall clock only. A reload must not undo NTP. */
+	if (!IS_ENABLED(CONFIG_RTC_HCTOSYS) &&
+	    ktime_get_real_seconds() < mktime64(2025, 1, 1, 0, 0, 0)) {
+		struct rtc_time tm;
+
+		if (!rtc_read_time(rtc, &tm) && tm.tm_year >= 125) {
+			struct timespec64 ts = { .tv_sec = rtc_tm_to_time64(&tm) };
+
+			if (ktime_get_real_seconds() < mktime64(2025, 1, 1, 0, 0, 0) &&
+			    do_settimeofday64(&ts))
+				dev_warn(&rtc_pdev->dev, "cannot seed UTC from RTC\n");
+		}
+	}
 	register_reboot_notifier(&fastboot_nb);
 	return 0;
 }

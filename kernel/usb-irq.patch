@@ -1,0 +1,40 @@
+--- a/drivers/usb/mtu3/mtu3.h
++++ b/drivers/usb/mtu3/mtu3.h
+@@ -330,4 +330,5 @@
+  */
+ struct mtu3 {
++	bool irq_clamp_set;
+ 	spinlock_t lock;
+ 	struct ssusb_mtk *ssusb;
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -15,4 +15,5 @@
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
++#include <uapi/linux/sched/types.h>
+ 
+ #include "mtu3.h"
+@@ -793,4 +794,23 @@
+ 	u32 level1;
+ 
++	/* Only this threaded IRQ needs the RT utilization floor removed.
++	 * Do it once, in its own task context before acquiring the lock.
++	 */
++	if (IS_ENABLED(CONFIG_UCLAMP_TASK) && !mtu->irq_clamp_set) {
++		mtu->irq_clamp_set = true;
++		if (of_device_is_compatible(mtu->dev->of_node, "xiaomi,cannon-mtu3")) {
++			struct sched_attr attr = {
++				.size = sizeof(attr),
++				.sched_policy = -1,
++				.sched_flags = SCHED_FLAG_KEEP_PARAMS |
++					       SCHED_FLAG_UTIL_CLAMP_MIN,
++				.sched_priority = current->rt_priority,
++				.sched_util_min = 0,
++			};
++
++			if (sched_setattr_nocheck(current, &attr))
++				dev_warn(mtu->dev, "could not clear USB IRQ uclamp.min\n");
++		}
++	}
+ 	spin_lock_bh(&mtu->lock);
+ 

@@ -51,3 +51,4 @@ module_init(install_overlay);
 module_exit(uninstall_overlay);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon sensor bus tree");
+MODULE_SOFTDEP("pre: industrialio kfifo_buf industrialio-triggered-buffer ak8975 stk3310 cannon-i2c1 cannon-bmi220");

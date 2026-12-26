@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* On-demand V4L2 camera capture. */
+#include "../camera.h"
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -35,12 +36,12 @@ static int get_id(struct i2c_adapter *ad, u16 addr, u16 reg)
 }
 
 #include "camsv-raw10.h"
-static bool video, scene, quarantined;
+static bool video = true, scene = true, quarantined;
 module_param(video, bool, 0400);
 module_param(scene, bool, 0400);
 MODULE_PARM_DESC(video, "Enable on-demand V4L2 read nodes");
-MODULE_PARM_DESC(scene, "Permit live sensor input for V4L2 reads only on explicit opt-in");
-static bool standard;
+MODULE_PARM_DESC(scene, "Permit live sensor input for V4L2 reads and streams");
+static bool standard = true;
 module_param(standard, bool, 0400);
 MODULE_PARM_DESC(standard, "Register both 720p YUYV and NV12 nodes with exclusive streaming");
 static bool hd_main;
@@ -202,18 +203,40 @@ static struct platform_driver cam = {
 };
 static int __init cannon_camera_init(void)
 {
+	int ret;
+
 	if (standard) {
 		if (hd_frames || hd_main || !video)
 			return -EINVAL;
 		hd_frames = INT_MAX;
 	}
-	return platform_driver_register(&cam);
+	ret = platform_driver_register(&cam_driver);
+	if (ret)
+		return ret;
+	ret = i2c_add_driver(&cam_power_driver);
+	if (ret)
+		goto bus;
+	ret = install_overlay();
+	if (ret)
+		goto power;
+	ret = platform_driver_register(&cam);
+	if (!ret)
+		return 0;
+	uninstall_overlay();
+power:
+	i2c_del_driver(&cam_power_driver);
+bus:
+	platform_driver_unregister(&cam_driver);
+	return ret;
 }
 module_init(cannon_camera_init);
 
 static void __exit cannon_camera_exit(void)
 {
 	platform_driver_unregister(&cam);
+	uninstall_overlay();
+	i2c_del_driver(&cam_power_driver);
+	platform_driver_unregister(&cam_driver);
 }
 module_exit(cannon_camera_exit);
 MODULE_LICENSE("GPL");

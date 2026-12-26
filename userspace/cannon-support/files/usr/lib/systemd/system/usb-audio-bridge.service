@@ -1,7 +1,6 @@
 [Unit]
 Description=Cannon USB audio bridge (host UAC2 capture to phone speaker)
-Wants=cannon-audio.service
-After=cannon-audio.service sound.target
+After=systemd-modules-load.service sound.target
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
