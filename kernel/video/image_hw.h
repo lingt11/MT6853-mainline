@@ -164,9 +164,12 @@ static int image_strip(const struct strip *s, u32 y, u32 uv, u32 oh)
 	return ret;
 }
 
+#include "image_plan.h"
+
 static int image_mdp(const struct transform *t, u32 src, u32 dst)
 {
 	const struct scaling *scale = t->rotate ? NULL : find_scale(t);
+	struct scaling *plan __free(kfree) = NULL;
 	u32 pitch = t->src.width, plane = pitch * t->src.height;
 	u32 w = t->crop.width, h = t->crop.height, ow = t->dst.width,
 	    oh = t->dst.height;
@@ -175,6 +178,15 @@ static int image_mdp(const struct transform *t, u32 src, u32 dst)
 	u32 rot[] = { 0, 0x40100000, 0x50200000, 0x10300000 };
 	struct mdp_source in = { src, pitch, plane };
 	int ret;
+	if (!scale && !t->rotate && (w != ow || h != oh)) {
+		plan = kzalloc(sizeof(*plan), GFP_KERNEL);
+		if (!plan)
+			return -ENOMEM;
+		ret = image_plan(t, plan);
+		if (ret)
+			return ret;
+		scale = plan;
+	}
 	if (read_core_uv() < mdp_min_uv || mr(MDP_LARB) ||
 	    clk_get_rate(mdp_clk) != mdp_hz)
 		return -EAGAIN;
@@ -279,8 +291,6 @@ int cannon_image_run(const struct transform *t, const void *src, void *dst)
 		first.dst.bytesperline = first.dst.width;
 		if (first.crop.width != first.dst.width ||
 		    first.crop.height != first.dst.height) {
-			if (!find_scale(&first))
-				return -EINVAL;
 			split = t->rotate != 0;
 		}
 	}
