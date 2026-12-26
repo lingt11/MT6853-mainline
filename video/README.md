@@ -1,6 +1,6 @@
 # Cannon 视频编解码
 
-MT6853 已在真机上用 FFmpeg 的 `h264_v4l2m2m` 完成 H.264 硬编码和硬解码。编码支持 IDR、P 帧和目标码率调节，解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立 HEVC 和 VP9 服务。尚未接入 Android MediaCodec。
+MT6853 已在真机上用 FFmpeg 的 `h264_v4l2m2m` 完成 H.264 硬编码和硬解码。编码支持 IDR、P 帧和目标码率调节，解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立的 HEVC、VP8 和 VP9 服务。尚未接入 Android MediaCodec。
 
 ## 桌面播放器直连
 
@@ -445,9 +445,31 @@ python3 -I decode_motion.py v4l2.h264 --hash-tiled decoded.raw > frames.sha
 - 编解码均轮询硬件完成位。gce 目录的通道测试独立于这条路径。高频选项受原厂频率档与电压模式约束，遇到不匹配会拒绝启动。尚未接入系统级动态调压与带宽管理。
 - 默认 HEIGHT=240。旧的 ENCODE=1 诊断入口仅适用于 320×240，单帧使用 verify.py。V4L2 编码测试支持 1 至 60 帧，整批导出解码上限 30 帧。码流缓冲区为 64 KiB 或 1 MiB（高清预设），尾部预留 256 字节。三字节 IDR 起始码可补齐为四字节，补齐后仍须满足长度上限。
 
+## VP8 硬解
+
+`cannon-vp8.service` 注册独立的 V4L2 M2M 节点 `Cannon VP8 Decoder`，设备号由系统分配。FFmpeg 使用 `-c:v vp8_v4l2m2m`。桌面账号 qq 的 mpv 在现有 `hwdec-codecs` 列表中追加 `vp8` 即可，其他选项见 `cannon-mpv.conf`。不支持的码流交给播放器尝试软解回退。
+
+支持 VP8 版本 0、8 位 4:2:0，暂不支持分段编码（segmentation）。宽 320–1920，步长 16，高 240–1080，步长 8。每个 OUTPUT 缓冲区提交一帧，最多 1047552 字节，首分区连同未压缩帧头须小于 512 KiB。驱动解析最多 8 个系数分区，维护 LAST、GOLDEN、ALTREF 三个参考帧。隐藏帧只更新解码状态。可见帧使用 MDP 将 MM21 转成 NV12，必要时由 CPU 转换。
+
+后端与其他解码器共用独占锁，按需分配 19 MiB 的码流、参考帧及辅助缓冲区。寄存器由内核操作。沿用现有共享 M4U 组和硬件空闲检查。部署需要已有的 `cannon-v4l2.service` 和匹配的内核。用下列命令构建，将两个模块、`hevc-broker.py` 和 `cannon-vp8.service` 送到手机后以 root 安装。升级时先退出播放器并停止 VP8 服务。
+
+```sh
+# 构建端
+make -C "$KDIR" M="$PWD" cannon_vcu_caps.ko cannon_vp8.ko
+
+# 手机端
+install -d -o root -g root -m700 /opt/cannon-player/vp8
+install -o root -g root -m600 cannon_vcu_caps.ko cannon_vp8.ko hevc-broker.py /opt/cannon-player/vp8/
+install -m644 cannon-vp8.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cannon-vp8.service
+```
+
+真机简测使用 320×240 和 1920×1080 合成片，各 4 帧。FFmpeg 硬解输出的 NV12 逐帧校验值均与软解一致。1080p 的 4 帧均使用 MDP，mpv 以空视频输出确认选择了 `v4l2m2m-copy`。未测长片、持续帧率及全部编码选项。
+
 ## VP9 硬解
 
-`cannon-vp9.service` 注册独立的 V4L2 M2M 节点。FFmpeg 可用 `-c:v vp9_v4l2m2m`，mpv 可用 `hwdec=v4l2m2m-copy`、`hwdec-codecs=h264,hevc,vp9` 和 `hwdec-software-fallback=1`。设备号由系统分配。服务沿用 HEVC 的按需加载脚本和桌面账号限制。设置格式时获取与 AVC、HEVC 共用的硬件锁，关闭后检查空闲并释放后端。使用内核私有缓冲区和寄存器，不依赖原厂用户态服务。共享 IOMMU 域的限制仍然存在。
+`cannon-vp9.service` 注册独立的 V4L2 M2M 节点。FFmpeg 可用 `-c:v vp9_v4l2m2m`，mpv 可用 `hwdec=v4l2m2m-copy`、`hwdec-codecs=h264,hevc,vp9,vp8` 和 `hwdec-software-fallback=1`。设备号由系统分配。服务沿用 HEVC 的按需加载脚本和桌面账号限制。设置格式时获取与 AVC、HEVC 共用的硬件锁，关闭后检查空闲并释放后端。使用内核私有缓冲区和寄存器，不依赖原厂用户态服务。共享 IOMMU 域的限制仍然存在。
 
 支持 VP9 Profile 0、8 位 4:2:0 的一部分码流，输出 NV12。宽 320–3840，步长 64，高 240–2160，步长 8。每个 OUTPUT 缓冲区最多 1047552 字节，每帧最多 8 个 tile。MDP 将 MM21 转成 NV12，不可用时由 CPU 转换。超过 1080p 时沿用 HEVC 的电压检查与原厂时钟策略。解码后端活动时，码流、运动矢量和 9 个图像槽共预留约 116 MiB，另需 V4L2 队列空间。
 

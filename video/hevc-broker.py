@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""On-demand HEVC or VP9 backend. Share the AVC broker's hardware lock."""
+"""On-demand HEVC, VP8 or VP9 backend. Share the AVC broker's hardware lock."""
 import fcntl
 import os
 from pathlib import Path
@@ -11,9 +11,9 @@ import subprocess
 import time
 import sys
 
-if sys.argv[1:] not in ([], ['vp9']):
-    raise SystemExit('expected no arguments or vp9')
-codec = 'vp9' if sys.argv[1:] else 'hevc'
+if sys.argv[1:] not in ([], ['vp8'], ['vp9']):
+    raise SystemExit('expected no arguments, vp8 or vp9')
+codec = sys.argv[1] if sys.argv[1:] else 'hevc'
 params = Path(f'/sys/module/cannon_{codec}/parameters')
 caps = Path('/sys/module/cannon_vcu_caps')
 uid = pwd.getpwnam('qq').pw_uid

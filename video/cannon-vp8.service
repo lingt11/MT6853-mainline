@@ -1,0 +1,18 @@
+[Unit]
+Description=Cannon on-demand VP8 decoding for the desktop
+Requires=cannon-v4l2.service
+After=cannon-v4l2.service
+ConditionPathExists=/opt/cannon-player/vp8/cannon_vp8.ko
+ConditionPathExists=/opt/cannon-player/vp8/cannon_vcu_caps.ko
+
+[Service]
+WorkingDirectory=/opt/cannon-player/vp8
+ExecStartPre=/usr/bin/insmod ./cannon_vp8.ko decoder=1 vp8=1 persistent=1
+ExecStart=/usr/bin/python3 -I ./hevc-broker.py vp8
+ExecStopPost=-/usr/bin/bash -c 'echo 0 > /sys/module/cannon_vp8/parameters/desktop_uid'
+ExecStopPost=-/usr/bin/rmmod cannon_vp8
+TimeoutStopSec=70
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

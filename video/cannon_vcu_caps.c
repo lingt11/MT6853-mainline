@@ -516,10 +516,14 @@ static struct miscdevice vcu = {
 #include "hevc_stream.h"
 #include "vp9_frame.h"
 #include "vp9_stream.h"
+#include "vp8_frame.h"
+#include "vp8_stream.h"
 static int __init start(void)
 {
 	int ret;
 
+	if (vp8_stream)
+		return vp8_init();
 	if (vp9_stream)
 		return vp9_init();
 	if (hevc_stream) {
@@ -614,7 +618,7 @@ static int __init start(void)
 }
 static void __exit stop(void)
 {
-	if (hevc_fetch || vp9_stream) {
+	if (hevc_fetch || vp9_stream || vp8_stream) {
 		mdp_report();
 		if (dec_shutdown())
 			pool_close();
