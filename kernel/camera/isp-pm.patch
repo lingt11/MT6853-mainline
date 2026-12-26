@@ -1,0 +1,141 @@
+--- a/include/dt-bindings/power/mt6853-power.h
++++ b/include/dt-bindings/power/mt6853-power.h
+@@ -9,4 +9,7 @@
+ #define MT6853_POWER_DOMAIN_VDEC 2
+ #define MT6853_POWER_DOMAIN_VENC 3
+ 
++#define MT6853_POWER_DOMAIN_ISP 4
++#define MT6853_POWER_DOMAIN_ISP2 5
++
+ #endif /* _DT_BINDINGS_POWER_MT6853_POWER_H */
+--- a/drivers/pmdomain/mediatek/mt6853-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6853-pm-domains.h
+@@ -54,6 +54,37 @@
+ 				MT8192_TOP_AXI_PROT_EN_MM_2_CLR,
+ 				MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
+ 		},
++	},
++	[MT6853_POWER_DOMAIN_ISP] = {
++		.name = "isp",
++		.sta_mask = BIT(12),
++		.ctl_offs = 0x0330,
++		.pwr_sta_offs = 0x016c,
++		.pwr_sta2nd_offs = 0x0170,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA, BIT(8),
++				MT8192_TOP_AXI_PROT_EN_MM_2_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_2_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(9),
++				MT8192_TOP_AXI_PROT_EN_MM_2_SET,
++				MT8192_TOP_AXI_PROT_EN_MM_2_CLR,
++				MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
++		},
++	},
++	/* ISP2 has SRAM isolation but no MM_2 bus protection steps. */
++	[MT6853_POWER_DOMAIN_ISP2] = {
++		.name = "isp2",
++		.sta_mask = BIT(13),
++		.ctl_offs = 0x0334,
++		.pwr_sta_offs = 0x016c,
++		.pwr_sta2nd_offs = 0x0170,
++		.sram_pdn_bits = BIT(8),
++		.sram_pdn_ack_bits = BIT(12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+ 	},
+ 	[MT6853_POWER_DOMAIN_VDEC] = {
+ 		.name = "vdec",
+--- a/drivers/clk/mediatek/clk-mt6853-cam.c
++++ b/drivers/clk/mediatek/clk-mt6853-cam.c
+@@ -10,8 +10,8 @@
+ 	u32 mask;
+ };
+ 
+-/* Only genpd may request these bridge gates, between power-on and isolation.
+- * No is_enabled callback: debugfs must never touch a powered-off CAM bank.
++/* Access gates only between genpd power-on and isolation.
++ * No is_enabled callback: debugfs must never touch a powered-off clock bank.
+  */
+ static int cam_enable(struct clk_hw *hw)
+ {
+@@ -39,28 +39,57 @@
+ 	.disable = cam_disable,
+ };
+ 
++struct gate_bit {
++	const char *name;
++	u8 bit;
++};
++
++struct gate_bank {
++	const struct gate_bit *gates;
++	unsigned int count;
++};
++
++static const struct gate_bit cam_bits[] = {
++	{ "cam_m_larb13", 0 }, { "cam_m_larb14", 2 },
++	{ "cam_m_ccu_gals", 18 }, { "cam_m_cam2mm_gals", 19 },
++};
++
++static const struct gate_bit img1_bits[] = {
++	{ "imgsys1_larb9", 0 }, { "imgsys1_larb10", 1 },
++	{ "imgsys1_dip", 2 }, { "imgsys1_gals", 12 },
++};
++
++static const struct gate_bit img2_bits[] = {
++	{ "imgsys2_larb9", 0 }, { "imgsys2_larb10", 1 },
++	{ "imgsys2_mfb", 6 }, { "imgsys2_wpe", 7 },
++	{ "imgsys2_mss", 8 }, { "imgsys2_gals", 12 },
++};
++
++#define GATE_BANK(bits) { .gates = bits, .count = ARRAY_SIZE(bits) }
++static const struct gate_bank cam_bank = GATE_BANK(cam_bits);
++static const struct gate_bank img1_bank = GATE_BANK(img1_bits);
++static const struct gate_bank img2_bank = GATE_BANK(img2_bits);
++
+ static int cam_probe(struct platform_device *pdev)
+ {
+-	static const struct {
+-		const char *name;
+-		u8 bit;
+-	} gates[] = {
+-		{ "cam_m_larb13", 0 }, { "cam_m_larb14", 2 },
+-		{ "cam_m_ccu_gals", 18 }, { "cam_m_cam2mm_gals", 19 },
+-	};
++	const struct gate_bank *bank = device_get_match_data(&pdev->dev);
++	const struct gate_bit *gates;
+ 	const struct clk_parent_data parent = { .index = 0 };
+ 	struct device *dev = &pdev->dev;
+ 	struct clk_hw_onecell_data *data;
+ 	void __iomem *base;
+ 	int ret;
+ 
++	if (!bank)
++		return -ENODEV;
++	gates = bank->gates;
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+-	data = devm_kzalloc(dev, struct_size(data, hws, ARRAY_SIZE(gates)), GFP_KERNEL);
++	data = devm_kzalloc(dev, struct_size(data, hws, bank->count), GFP_KERNEL);
+ 	if (!data)
+ 		return -ENOMEM;
+-	data->num = ARRAY_SIZE(gates);
++	data->num = bank->count;
+ 	for (unsigned int i = 0; i < data->num; i++) {
+ 		struct clk_init_data init = {
+ 			.name = gates[i].name,
+@@ -85,7 +114,9 @@
+ }
+ 
+ static const struct of_device_id cam_match[] = {
+-	{ .compatible = "mediatek,mt6853-cam-bridges" },
++	{ .compatible = "mediatek,mt6853-cam-bridges", .data = &cam_bank },
++	{ .compatible = "mediatek,mt6853-imgsys1-gates", .data = &img1_bank },
++	{ .compatible = "mediatek,mt6853-imgsys2-gates", .data = &img2_bank },
+ 	{}
+ };
+ 

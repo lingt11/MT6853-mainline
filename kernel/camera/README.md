@@ -22,3 +22,9 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera" \
 四路相机的 MMAP 采集队列支持 `VIDIOC_EXPBUF`。选择 NV12 可以将转换后的帧交给 [MDP 或 JPEG](../video/README.md)。等待采集完成再提交给消费者，所有消费者用完后才能重新入队。导出的是 V4L2 成品帧，传感器 RAW 转换仍由相机驱动处理。
 
 NV12 队列为 HEVC 末尾色度行预留空间。有效尺寸和 bytesused 保持不变，映射和导入按 QUERYBUF 返回的实际缓冲区长度执行。详见[编码共享输入](../video/README.md)。
+
+## ISP 电源与时钟
+
+在 cam-pm.patch 和 [mt6853-video.patch](../video/mt6853-video.patch) 之后应用 [isp-pm.patch](isp-pm.patch)，将 [isp-pm.dtsi](isp-pm.dtsi) 合入同一设备树。ISP 和 ISP2 对应显示域的子域 4 和 5。两组门控都使用 img1_sel 作为父时钟，ISP2 的电源时钟使用 img2_sel。ISP 使用 MM_2 两步总线保护，ISP2 只操作 SRAM 隔离。电源域默认关闭。
+
+这部分只提供电源和时钟。DIP 的 DMA 端口、RAW10 输入、去马赛克及 NV12 输出尚未接入，当前采集仍使用 CAMSV 和内核软件转换。

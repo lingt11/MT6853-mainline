@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Gate indices follow the MT6853 IMGSYS1/2 clock banks. The DIP core
+ * clock is separate from the LARB and GALS clocks required by genpd. */
+/ {
+	img1_cg: clock-controller@15020000 {
+		compatible = "mediatek,mt6853-imgsys1-gates";
+		reg = <0 0x15020000 0 0x1000>;
+		#clock-cells = <1>;
+		clocks = <&topckgen 6>;
+	};
+
+	img2_cg: clock-controller@15820000 {
+		compatible = "mediatek,mt6853-imgsys2-gates";
+		reg = <0 0x15820000 0 0x1000>;
+		#clock-cells = <1>;
+		clocks = <&topckgen 6>;
+	};
+};
+
+&disp_pm {
+	power-domain@0 {
+		power-domain@4 {
+			reg = <4>;
+			mediatek,infracfg = <&infracfg>;
+			clocks = <&topckgen 6>, <&img1_cg 0>, <&img1_cg 3>;
+			clock-names = "isp", "isp-larb9", "isp-gals";
+		};
+
+		power-domain@5 {
+			reg = <5>;
+			mediatek,infracfg = <&infracfg>;
+			/* ISP2 uses img2_sel for power and img1_sel for gates. */
+			clocks = <&topckgen 7>, <&img2_cg 0>, <&img2_cg 1>,
+				 <&img2_cg 5>;
+			clock-names = "isp2", "isp2-larb9", "isp2-larb10", "isp2-gals";
+		};
+	};
+};
