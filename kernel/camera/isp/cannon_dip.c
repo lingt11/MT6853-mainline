@@ -127,14 +127,21 @@ static int dip_restore_layout(struct cannon_dip *dip)
 }
 
 /* Runtime PM serializes submissions. EOC acknowledges register writes only. */
-static int dip_submit(struct cannon_dip *dip)
+static int dip_submit(struct cannon_dip *dip, unsigned int tile)
 {
 	struct dip_queue *q = &dip->queue;
 	struct cmdq_client *cl;
 	struct cmdq_pkt pkt = {};
 	struct device *gce;
+	u32 addr;
 	int ret;
 
+	if (tile >= 2)
+		return -EINVAL;
+	/* onConfigTile converts the running TDR word count to bytes.
+	 * The second tile follows immediately, without 16-byte padding.
+	 */
+	addr = lower_32_bits(dip->tdri + tile * sizeof(*dip->tiles));
 	cl = cmdq_mbox_create(dip->dev, 0);
 	if (IS_ERR(cl))
 		return PTR_ERR(cl);
@@ -145,7 +152,7 @@ static int dip_submit(struct cannon_dip *dip)
 	cl->client.rx_callback = dip_done;
 	reinit_completion(&q->done);
 	/* Two instructions per physical write, then EOC and jump. */
-	ret = cmdq_pkt_create(cl, &pkt, PAGE_ALIGN((ARRAY_SIZE(dip->regs) + 1) *
+	ret = cmdq_pkt_create(cl, &pkt, PAGE_ALIGN((ARRAY_SIZE(dip->regs) + 3) *
 						   2 * CMDQ_INST_SIZE));
 	if (ret)
 		goto put;
@@ -158,18 +165,28 @@ static int dip_submit(struct cannon_dip *dip)
 		if (ret)
 			goto destroy;
 	}
-	ret = cmdq_pkt_eoc(&pkt);
+	ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID, 0x15021000,
+				0x1000 + DIP_TDRI_BASE, addr);
+	if (!ret)
+		ret = cmdq_pkt_write_pa(&pkt, CMDQ_SUBSYS_INVALID, 0x15021000,
+					0x1000 + DIP_CQ0_BASE, lower_32_bits(dip->cq_dma));
+	if (!ret)
+		ret = cmdq_pkt_eoc(&pkt);
 	if (!ret)
 		ret = cmdq_pkt_jump_rel(&pkt, CMDQ_INST_SIZE, pkt.priv.shift_pa);
 	if (ret)
 		goto destroy;
 	dma_sync_single_for_device(gce, pkt.pa_base, pkt.buf_size, DMA_TO_DEVICE);
+	dma_wmb();
 	ret = mbox_send_message(cl->chan, &pkt);
 	if (ret >= 0) {
 		mbox_client_txdone(cl->chan, 0);
 		ret = wait_for_completion_timeout(&q->done, HZ) ?
 		      q->status : -ETIMEDOUT;
 	}
+	if (!ret && (readl(dip->base + DIP_TDRI_BASE) != addr ||
+		     readl(dip->base + DIP_CQ0_BASE) != lower_32_bits(dip->cq_dma)))
+		ret = -EIO;
 destroy:
 	/* Stop the channel before releasing the instruction mapping. */
 	mbox_free_channel(cl->chan);
@@ -219,7 +236,13 @@ static int dip_apply_layout(struct cannon_dip *dip)
 			reg->value |= reg->saved & ~GENMASK(9, 0);
 		if (reg->offset == 0x25f4)
 			reg->value = (misc & BIT(2)) << 8;
+		dip->cq->dm[i] = cpu_to_le32(reg->value);
 	}
+	/* Slot 65 spans 26 words but the untuned path defines only 23.
+	 * Preserve the remaining powered-up words for each new session.
+	 */
+	for (int i = ARRAY_SIZE(dm_d1); i < ARRAY_SIZE(dip->cq->dm); i++)
+		dip->cq->dm[i] = cpu_to_le32(readl(dip->base + 0x25c0 + i * 4));
 	for (int i = 0; i < ARRAY_SIZE(ccm_d1); i++, reg++) {
 		reg->offset = 0x3040 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
@@ -239,7 +262,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->value = g2c_d1[i];
 		dip->cq->g2c[i] = cpu_to_le32(reg->value);
 	}
-	ret = dip_submit(dip);
+	ret = dip_submit(dip, 0);
 	if (ret)
 		goto restore;
 	for (int i = 0; i < ARRAY_SIZE(dip->regs); i++) {
@@ -253,22 +276,12 @@ static int dip_apply_layout(struct cannon_dip *dip)
 			ret = -EIO;
 		}
 	}
-	if (!ret) {
-		/* TDRI uses byte addresses. START and DMA enables stay clear.
-		 * Leave the first tile selected until runtime suspend.
-		 */
-		dma_wmb();
-		writel(lower_32_bits(dip->tdri), dip->base + DIP_TDRI_BASE);
-		writel(lower_32_bits(dip->cq_dma), dip->base + DIP_CQ0_BASE);
-		if (readl(dip->base + DIP_CQ0_BASE) == lower_32_bits(dip->cq_dma) &&
-		    readl(dip->base + DIP_TDRI_BASE) == lower_32_bits(dip->tdri))
-			return 0;
-		writel(0, dip->base + DIP_CQ0_BASE);
-		writel(0, dip->base + DIP_TDRI_BASE);
-		readl(dip->base + DIP_TDRI_BASE);
-		ret = -EIO;
-	}
+	if (!ret)
+		return 0;
 restore:
+	writel(0, dip->base + DIP_CQ0_BASE);
+	writel(0, dip->base + DIP_TDRI_BASE);
+	readl(dip->base + DIP_TDRI_BASE);
 	if (dip_restore_layout(dip))
 		dev_err(dip->dev, "DIP register restore failed\n");
 	return ret;
