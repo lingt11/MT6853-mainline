@@ -2,6 +2,38 @@
 
 MT6853 已在真机上通过 FFmpeg 和 V4L2 M2M 完成 H.264 与 HEVC 硬件编解码。编码支持 IDR、P 帧和目标码率调节，H.264 解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立的 HEVC、VP8 和 VP9 服务。尚未接入 Android MediaCodec。
 
+## AV1 软件编解码
+
+Cannon 的 Arch 桌面使用 CPU 处理 AV1。FFmpeg 和 mpv 使用 dav1d 解码，FFmpeg 使用 libaom 编码。GStreamer 可用 `dav1ddec` 解码、`av1enc` 编码，也可交给 `decodebin` 自动选择解码器。保留 mpv 的硬解白名单 `h264,hevc,vp9,vp8`，不注册 AV1 硬件节点。应用需重启才能发现新增插件。
+
+[联发科天玑 800U 规格](https://i.mediatek.com/dimensity-800U)未列出 AV1。本机原厂 `media_codecs_c2.xml` 中的 AV1 组件为 `c2.android.av1.decoder`。用匹配本机的设备信息运行 `SIZES=1` 查询，VCU 返回下表。表中列的是原厂报告的格式，主线驱动已接入的子集见本文开头。
+
+| 方向 | 原厂返回的 FourCC |
+| --- | --- |
+| 解码 | H264、H265、HEIF、MPG2、MPG4、H263、VP80、VP90、WVC1 |
+| 编码 | H264、H265、HEIF、MPG4、H263 |
+
+### 安装与使用
+
+在完整的 Arch Linux ARM 上，可通过发行版的 `ffmpeg`、`mpv`、`gst-plugin-dav1d`、`gst-plugins-bad` 和 `gst-plugins-good` 提供上述功能。使用带 libaom 和 libdav1d 的发行版 FFmpeg。下文的精简版 FFmpeg 仅用于硬件测试。
+
+已有 Cannon 私有运行环境时，保留原来的 FFmpeg 和 mpv。可从与手机 GStreamer 版本匹配且已验证发行版签名的 `gst-plugin-dav1d` 和 `gst-plugins-bad` 包分别提取 `usr/lib/gstreamer-1.0/libgstdav1d.so` 和 `usr/lib/gstreamer-1.0/libgstaom.so`。本机已有系统 `libdav1d.so.7`，libaom 仅在私有运行环境中提供。此时在构建目录中只改插件副本的依赖名，保留系统动态库搜索路径。
+
+```sh
+patchelf --replace-needed libaom.so.3 /opt/cannon-player/usr/lib/libaom.so.3 libgstaom.so
+```
+
+将两个插件以 root 所有、0644 权限装入手机 `/opt/cannon-player/gst/`，由 qq 在项目的 video 目录运行 `bash configure-player.sh`。该脚本保留已有用户插件，优先使用已安装的系统 AV1 插件。若已有自定义 mpv 配置，按提示手动合并。使用以下命令检查和转码。
+
+```sh
+bash check-av1.sh
+ffmpeg -i input.mp4 -c:v libaom-av1 -usage realtime -cpu-used 8 -threads 4 \
+  -row-mt 1 -lag-in-frames 0 -crf 36 -b:v 0 -pix_fmt yuv420p -c:a aac output-av1.mp4
+mpv output-av1.mp4
+```
+
+真机简测采用 640×360、8 帧无声合成片。mpv 选择 libdav1d 播放至结尾，GStreamer 的 MP4 自动解码和 AV1 编码后解码均输出 8 帧 I420。未测长时间吞吐、10 位或 4K 实时性能。软件编码耗费 CPU，长时间录制优先选用下方硬编码。
+
 ## 桌面应用连续硬编码
 
 安装匹配的 `cannon_venc.ko`、`cannon_vcu_caps.ko`、`native-broker.py` 和 `test-caps.sh`，沿用私有原厂环境与 `cannon-v4l2.service`、`cannon-native.service`。升级前先退出编解码应用，确认后端空闲，再停止这两个服务并更新文件。先启动前端，再启动按需服务。由服务指定的桌面账号 qq 直接调用，应用无需 root、临时输入文件或逐次启动服务。
@@ -371,7 +403,7 @@ ffmpeg -v error -f lavfi -i 'testsrc2=s=3840x2160:r=30' -frames:v 30 \
   -vf 'scale=in_color_matrix=bt601:out_color_matrix=bt709,format=nv12' -f rawvideo input.nv12
 ```
 
-video_devinfo.py 校验库版本、SoC 和字段布局，只在私有目录生成视频库所需的最小字段，拒绝覆盖已有文件。不向内核写入设备树或 eFuse。原厂库缺少该字段时，实测 H.264 编解码均报告 1920×1088。补齐后编码报告 3840×2176，解码报告 4096×2176。可通过 SIZES=1 查询尺寸。这些是对齐后能力边界。
+video_devinfo.py 校验库版本、SoC 和字段布局，只在私有目录生成视频库所需的最小字段，拒绝覆盖已有文件。不向内核写入设备树或 eFuse。原厂库缺少该字段时，实测 H.264 编解码均报告 1920×1088。补齐后编码报告 3840×2176，解码报告 4096×2176。可通过 SIZES=1 查询尺寸。这些是对齐后能力边界。能力查询模式仅采集本轮格式记录，按编解码方向核对回报数量。日志缺行时会报错，不能用截断的日志判定格式缺失。
 
 ## 真机复测
 

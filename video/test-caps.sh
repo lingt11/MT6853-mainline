@@ -384,7 +384,31 @@ tail -10 codec.log
 for attr in /sys/module/cannon_vcu_caps/parameters/*; do
  if [[ ${attr##*/} != decoder_client && ${attr##*/} != dec_idle ]]; then grep -H . "$attr"; fi
 done
-dmesg | grep 'cannon-vcu:' | tail -12
+if [[ ${SIZES:-0} = 1 && ${INIT_H264:-0} = 0 ]]; then
+ # The old 12-line tail dropped formats from the beginning of the reply.
+ # Reject incomplete logs instead of treating a missing row as unsupported.
+ dmesg --color=never | awk -v start="$started" '
+  /^\[[[:space:]]*[0-9.]+\] cannon-vcu: / {
+   sub(/^\[[[:space:]]*/, "")
+   if ($1+0 < start) next
+   if ($3 == "sizes" && ($4 == "dec" || $4 == "enc")) {
+    seen[$4]++
+    print
+   } else if (($3 == "dec" || $3 == "enc") && $5 == "formats") {
+    expected[$3]=$4
+    print
+   }
+  }
+  END {
+   if (!expected["enc"] || !expected["dec"] ||
+       expected["enc"] != seen["enc"] || expected["dec"] != seen["dec"]) {
+    print "Incomplete VCU capabilities" > "/dev/stderr"
+    exit 1
+   }
+  }'
+else
+ dmesg | grep 'cannon-vcu:' | tail -12
+fi
 case "$rc" in 0|124|137) ;; *) exit "$rc";; esac
 if [[ ${TRACE_FRAME:-0} = 1 ]]; then
  params=/sys/module/cannon_vcu_caps/parameters
