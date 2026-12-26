@@ -450,6 +450,8 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->value = (reg->saved & ~dip_path[i].mask) | dip_path[i].value;
 	}
 	dip->cq->imgi_ext = cpu_to_le32(readl(dip->base + 0x10));
+	dip->cq->dma_ext2 = cpu_to_le32(readl(dip->base + 0x1c));
+	dip->cq->dcm3 = cpu_to_le32(readl(dip->base + 0x1118));
 	dip->cq->origin = 0;
 	dip->cq->imgi_ctl[0] = 0;
 	dip->cq->imgi_ctl[1] = cpu_to_le32(readl(dip->base + 0x4004) & ~BIT(8));

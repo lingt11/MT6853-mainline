@@ -43,8 +43,16 @@ static void dip_session_setup(struct cannon_dip *dip)
 		void __iomem *reg = dip->base + 0x1110 + i * 4;
 
 		dip->dcm[i] = readl(reg);
-		writel(i == 7 ? 1 : U32_MAX, reg);
+		/* DIP_ISP_PIPE::config clears DCM5[11] for uncompressed input
+		 * (YUV_EN3.UFBCD_D1 disabled).
+		 */
+		if (i == 4)
+			writel(U32_MAX & ~BIT(11), reg);
+		else
+			writel(i == 7 ? 1 : U32_MAX, reg);
 	}
+	/* Standalone P2, DCES disabled. CQ applies DCM3 at frame start. */
+	dip->cq->dcm3 = cpu_to_le32(BIT(13));
 	writel(BIT(31), dip->base + 0x10a0);
 }
 

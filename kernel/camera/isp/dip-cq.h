@@ -29,6 +29,8 @@ struct dip_cq {
 	__le32 tdr[8] __aligned(16);
 	__le32 imgi_ctl[2] __aligned(16);
 	__le32 imgi_ext __aligned(16);
+	__le32 dma_ext2 __aligned(16);
+	__le32 dcm3 __aligned(16);
 	__le32 y_ctl __aligned(16);
 	__le32 uv_ctl __aligned(16);
 	__le32 origin __aligned(16);
@@ -57,6 +59,7 @@ static inline void dip_cq_init(struct dip_cq *cq, u32 base)
 	 * Do not replay a base or a trigger from the DMA table.
 	 */
 	dip_cq_load(&cq->slot[1], 0x10, 1, base + offsetof(struct dip_cq, imgi_ext));
+	dip_cq_load(&cq->slot[2], 0x1c, 1, base + offsetof(struct dip_cq, dma_ext2));
 	dip_cq_load(&cq->slot[3], 0x204, 5, base + offsetof(struct dip_cq, planes[0]));
 	dip_cq_load(&cq->slot[34], 0x894, 5, base + offsetof(struct dip_cq, planes[1]));
 	dip_cq_load(&cq->slot[35], 0x8b4, 1, base + offsetof(struct dip_cq, origin));
@@ -64,6 +67,7 @@ static inline void dip_cq_init(struct dip_cq *cq, u32 base)
 	dip_cq_load(&cq->slot[37], 0x924, 1, base + offsetof(struct dip_cq, origin));
 	dip_cq_load(&cq->slot[49], 0x1060, ARRAY_SIZE(cq->tdr),
 		    base + offsetof(struct dip_cq, tdr));
+	dip_cq_load(&cq->slot[51], 0x1118, 1, base + offsetof(struct dip_cq, dcm3));
 	dip_cq_load(&cq->slot[65], 0x25c0, ARRAY_SIZE(cq->dm),
 		    base + offsetof(struct dip_cq, dm));
 	dip_cq_load(&cq->slot[71], 0x3040, ARRAY_SIZE(cq->ccm),
