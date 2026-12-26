@@ -2,13 +2,15 @@
 #ifndef CANNON_DIP_TILE_H
 #define CANNON_DIP_TILE_H
 
-/* Linear RAW10 -> NV12, two horizontal tiles, no crop or resampling. The first
+/* Linear RAW10 -> NV12, two horizontal tiles, full-frame crop and chroma resampling. The first
  * six words enable blocks. Variable sections follow in hardware order,
  * including chroma before luma. Do not publish this as a CQ descriptor.
  */
 struct dip_tile {
 	__le32 ctrl[6];
 	__le32 c42_edge;
+	__le32 crop_x, crop_y;
+	__le32 crsp_x_width, crsp_height, crsp_crop_x, crsp_crop_y;
 	__le32 dm_edge;
 	struct {
 		__le32 offset;
@@ -58,14 +60,22 @@ static inline int dip_pack_tiles(struct dip_tile tiles[2], const struct dip_layo
 				/* load size minus one, Bayer phase, last IRQ, edges */
 				cpu_to_le32(((words - 1) << 12) |
 					    (pixel_id << 6) | last_irq | edges),
-				cpu_to_le32(BIT(26) | BIT(1) | BIT(0)), /* DM, CCM, C42_D2 */
+				/* DM, CRSP, CRP, CCM and C42_D2 */
+				cpu_to_le32(BIT(26) | BIT(16) | BIT(12) | BIT(1) | BIT(0)),
 				/* IMGI, IMG3O, IMG3BO, GGM, G2C */
 				cpu_to_le32(BIT(13) | BIT(10) | BIT(8) | BIT(3) | BIT(0)),
-				0,
+				cpu_to_le32(BIT(8)), /* PLNW1 */
 				cpu_to_le32(BIT(10)), /* UNP, bypass untuned WB */
 				0,
 			},
 			.c42_edge = cpu_to_le32(edges),
+			/* Crop windows are local. Only the DMA bases advance. */
+			.crop_x = cpu_to_le32((width - 1) << 16),
+			.crop_y = cpu_to_le32((y->rows - 1) << 16),
+			.crsp_x_width = cpu_to_le32(width << 16),
+			.crsp_height = cpu_to_le32(y->rows),
+			.crsp_crop_x = cpu_to_le32(width - 1),
+			.crsp_crop_y = cpu_to_le32(y->rows - 1),
 			.dm_edge = cpu_to_le32(edges),
 			/* Offsets are relative to each plane's own base address. */
 			.uv.offset = cpu_to_le32(x),

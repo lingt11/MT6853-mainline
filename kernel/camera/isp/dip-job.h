@@ -26,7 +26,7 @@ static int dip_append_job(struct cmdq_pkt *pkt, u32 tdri, u32 phase)
 	};
 	int ret;
 
-	ret = dip_mask(pkt, 0x15021000 + DIP_MISC_SEL, phase, 3);
+	ret = dip_mask(pkt, 0x15021000 + DIP_MISC_SEL, phase | BIT(4), 0x33);
 	if (!ret)
 		ret = dip_write(pkt, DIP_DMA_EN1, BIT(0));
 	if (!ret)

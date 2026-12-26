@@ -23,11 +23,20 @@ static bool dip_has_imgsys(struct cannon_dip *dip)
 	return valid;
 }
 
-/* DIP_INIT_ARY: clock controls and write-one-to-clear status mode.
- * Save the implemented bits only, since reserved bits can read as zero.
+/* configTpipeData copies these eight controls into CQ slot 49.
+ * The last two words are tile masks, not DMA base addresses.
  */
+static const u32 dip_tdr_control[] = {
+	1, 0x54, 0x1001, 6, 0x1000c000, 6, BIT(0), BIT(3) | BIT(4),
+};
+
 static void dip_session_setup(struct cannon_dip *dip)
 {
+	static_assert(ARRAY_SIZE(dip_tdr_control) == ARRAY_SIZE(dip->cq->tdr));
+	for (int i = 0; i < ARRAY_SIZE(dip_tdr_control); i++) {
+		dip->tdr_saved[i] = readl(dip->base + 0x1060 + 4 * i);
+		dip->cq->tdr[i] = cpu_to_le32(dip_tdr_control[i]);
+	}
 	dip->misc = readl(dip->base + DIP_MISC_SEL);
 	dip->int_en = readl(dip->base + 0x10a0);
 	for (int i = 0; i < ARRAY_SIZE(dip->dcm); i++) {
@@ -45,6 +54,8 @@ static void dip_session_release(struct cannon_dip *dip)
 	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2)))
 		dip_quarantine(dip, -EBUSY);
 	if (!dip->quarantined) {
+		for (int i = ARRAY_SIZE(dip_tdr_control) - 1; i >= 0; i--)
+			writel(dip->tdr_saved[i], dip->base + 0x1060 + 4 * i);
 		writel(dip->misc, dip->base + DIP_MISC_SEL);
 		writel(dip->int_en, dip->base + 0x10a0);
 		for (int i = ARRAY_SIZE(dip->dcm) - 1; i >= 0; i--)

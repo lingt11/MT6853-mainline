@@ -124,9 +124,13 @@ static const struct {
 	{ 0x924, U32_MAX, 0 },
 	{ 0x1010, BIT(12) | BIT(9) | BIT(0), BIT(12) | BIT(0) }, /* DM, UNP */
 	{ 0x1014, BIT(1) | BIT(2), BIT(1) | BIT(2) }, /* CCM, GGM */
-	{ 0x1018, BIT(14) | BIT(15) | BIT(1), BIT(14) | BIT(15) }, /* G2C, C42 */
+	{ 0x1018, BIT(28) | BIT(14) | BIT(15) | BIT(1),
+		  BIT(28) | BIT(14) | BIT(15) }, /* CRP, G2C, C42_D2 */
+	{ 0x101c, BIT(1) | BIT(2), BIT(1) | BIT(2) }, /* CRSP, PLNW1 */
+	{ 0x1040, U32_MAX, 0x2000 }, /* configPipe, normal RAW to IMG3O */
+	{ 0x1044, U32_MAX, 0x500 },
 	{ 0x1050, GENMASK(4, 0), 9 }, /* IMGI */
-	{ 0x1054, GENMASK(16, 12), 3 << 12 }, /* IMG3O */
+	{ 0x1054, GENMASK(16, 12) | GENMASK(4, 0), (3 << 12) | 9 }, /* IMG3O */
 };
 
 struct cannon_dip {
@@ -135,7 +139,7 @@ struct cannon_dip {
 	struct cmdq_pkt packet;
 	struct cmdq_client *stalled;
 	bool quarantined, failed;
-	u32 misc, phase, dcm[8], int_en;
+	u32 misc, phase, dcm[8], int_en, tdr_saved[8];
 	void __iomem *base;
 	void __iomem *larb;
 	struct clk *clk;
@@ -146,7 +150,9 @@ struct cannon_dip {
 	dma_addr_t tdri;
 	struct dip_cq *cq;
 	dma_addr_t cq_dma;
-	struct dip_reg regs[ARRAY_SIZE(dip_path) + ARRAY_SIZE(c42_d2) +
+	struct dip_reg regs[ARRAY_SIZE(((struct dip_cq *)0)->crsp) +
+			    ARRAY_SIZE(((struct dip_cq *)0)->crop) +
+			    ARRAY_SIZE(dip_path) + ARRAY_SIZE(c42_d2) +
 			    DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
 			    ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
@@ -307,12 +313,22 @@ static int dip_submit(struct cannon_dip *dip, int phase)
 			dip_quarantine(dip, ret);
 			return ret;
 		}
-		if (phase >= 0)
-			dev_err(dip->dev, "START=%x TDRI=%x INT=%x CQ=%x DMA=%x/%x LARB=%x\n",
-				readl(dip->base + DIP_START), readl(dip->base + DIP_TDRI_BASE),
-				readl(dip->base + 0x10a8), readl(dip->base + 0x10b8),
-				readl(dip->base + DIP_DMA_EN1), readl(dip->base + DIP_DMA_EN2),
+		if (phase >= 0) {
+			void __iomem *base = dip->base;
+
+			dev_err(dip->dev, "START=%x TDRI=%x DMA=%x/%x LARB=%x\n",
+				readl(base + DIP_START), readl(base + DIP_TDRI_BASE),
+				readl(base + DIP_DMA_EN1), readl(base + DIP_DMA_EN2),
 				readl(dip->larb));
+			dev_err(dip->dev, "INT=%x/%x/%x CQ=%x/%x/%x TDR=%x/%x XSIZE=%x/%x/%x\n",
+				readl(base + 0x10a8), readl(base + 0x10b8),
+				readl(base + 0x10c8), readl(base + 0x10d8),
+				readl(base + 0x10e8), readl(base + 0x10f8),
+				readl(base + 0x1060), readl(base + 0x1064),
+				readl(base + DIP_IMGI + DIP_XSIZE),
+				readl(base + DIP_IMG3O + DIP_XSIZE),
+				readl(base + DIP_IMG3BO + DIP_XSIZE));
+		}
 		ret = -ETIMEDOUT;
 	}
 	if (!ret && (readl(dip->base + DIP_TDRI_BASE) != addr ||
@@ -424,7 +440,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		plane->ysize = cpu_to_le32(r[3].value);
 		plane->stride = cpu_to_le32(r[4].value);
 	}
-	/* External TDR overrides disabled, fetch tile controls from TDRI. */
+	/* Idle staging only. Session setup populates slot 49 before START. */
 	dip->cq->tdr[0] = 0;
 	for (int i = 1; i < ARRAY_SIZE(dip->cq->tdr); i++)
 		dip->cq->tdr[i] = cpu_to_le32(readl(dip->base + 0x1060 + i * 4));
@@ -483,6 +499,29 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = c42_d2[i];
 		dip->cq->c42[i] = cpu_to_le32(reg->value);
+	}
+	/* setCRSP_D1 and setCRP_D1 use the full output dimensions.
+	 * Per-tile inclusive ends override these in the TDR stream.
+	 */
+	{
+		u32 w = dip->layout.plane[1].row_bytes, h = dip->layout.plane[1].rows;
+		const u32 values[] = { BIT(31) | BIT(1), w | (h << 16), 0x01040004,
+				       (w - 1) << 16, (h - 1) << 16 };
+		const u32 masks[] = { BIT(31) | 3, U32_MAX, 0x03070307, U32_MAX, U32_MAX };
+
+		static_assert(ARRAY_SIZE(values) == ARRAY_SIZE(dip->cq->crsp));
+		for (int i = 0; i < ARRAY_SIZE(values); i++, reg++) {
+			reg->offset = 0x7680 + 4 * i;
+			reg->saved = readl(dip->base + reg->offset);
+			reg->value = (reg->saved & ~masks[i]) | values[i];
+			dip->cq->crsp[i] = cpu_to_le32(reg->value);
+		}
+		for (int i = 0; i < ARRAY_SIZE(dip->cq->crop); i++, reg++) {
+			reg->offset = 0x7a80 + 4 * i;
+			reg->saved = readl(dip->base + reg->offset);
+			reg->value = values[3 + i];
+			dip->cq->crop[i] = cpu_to_le32(reg->value);
+		}
 	}
 	ret = dip_submit(dip, -1);
 	if (ret)
@@ -646,7 +685,7 @@ put:
 	ret = dip_layout_init(&dip->layout, 1280, 720);
 	if (ret)
 		return ret;
-	static_assert(sizeof(struct dip_tile) == 17 * sizeof(__le32));
+	static_assert(sizeof(struct dip_tile) == 23 * sizeof(__le32));
 	dip->tiles = dmam_alloc_coherent(dev, 2 * sizeof(*dip->tiles),
 					 &dip->tdri, GFP_KERNEL);
 	if (!dip->tiles)

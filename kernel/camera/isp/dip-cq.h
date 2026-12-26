@@ -32,6 +32,8 @@ struct dip_cq {
 	__le32 y_ctl __aligned(16);
 	__le32 uv_ctl __aligned(16);
 	__le32 origin __aligned(16);
+	__le32 crsp[5] __aligned(16);
+	__le32 crop[2] __aligned(16);
 };
 
 static inline void dip_cq_load(struct dip_cq_entry *entry, u32 offset,
@@ -73,6 +75,10 @@ static inline void dip_cq_init(struct dip_cq *cq, u32 base)
 	dip_cq_load(&cq->slot[112], 0x6180, ARRAY_SIZE(cq->g2c),
 		    base + offsetof(struct dip_cq, g2c));
 	dip_cq_load(&cq->slot[77], 0x4000, 2, base + offsetof(struct dip_cq, imgi_ctl));
+	dip_cq_load(&cq->slot[132], 0x7680, ARRAY_SIZE(cq->crsp),
+		    base + offsetof(struct dip_cq, crsp));
+	dip_cq_load(&cq->slot[142], 0x7a80, ARRAY_SIZE(cq->crop),
+		    base + offsetof(struct dip_cq, crop));
 	dip_cq_load(&cq->slot[138], 0x7980, 1, base + offsetof(struct dip_cq, y_ctl));
 	dip_cq_load(&cq->slot[139], 0x79c0, 1, base + offsetof(struct dip_cq, uv_ctl));
 }
