@@ -1,6 +1,6 @@
 # Cannon 视频编解码
 
-MT6853 已在真机上用 FFmpeg 的 `h264_v4l2m2m` 完成 H.264 硬编码和硬解码。编码支持 IDR、P 帧和目标码率调节，解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立 HEVC 服务。尚未接入 Android MediaCodec。
+MT6853 已在真机上用 FFmpeg 的 `h264_v4l2m2m` 完成 H.264 硬编码和硬解码。编码支持 IDR、P 帧和目标码率调节，解码支持受限的 Baseline、Main 和 High 码流。可同时注册编码和解码两个节点，每次执行一个任务。桌面 mpv 支持自动尝试 H.264 硬解，可选独立 HEVC 和 VP9 服务。尚未接入 Android MediaCodec。
 
 ## 桌面播放器直连
 
@@ -444,6 +444,39 @@ python3 -I decode_motion.py v4l2.h264 --hash-tiled decoded.raw > frames.sha
 - 解码仅向原厂服务映射四页寄存器。兼容库请求普通 MT21 输出，内核单独配置运动矢量缓冲区并检查回读。4K 图像按 3840×2176 存放，亮度块 16×32，色度块 16×16。含 B 帧时，前两个区保存参考画面，其余两个区存放 B 帧。复用前等待复制完成。UFO 压缩布局不在支持范围内。
 - 编解码均轮询硬件完成位。gce 目录的通道测试独立于这条路径。高频选项受原厂频率档与电压模式约束，遇到不匹配会拒绝启动。尚未接入系统级动态调压与带宽管理。
 - 默认 HEIGHT=240。旧的 ENCODE=1 诊断入口仅适用于 320×240，单帧使用 verify.py。V4L2 编码测试支持 1 至 60 帧，整批导出解码上限 30 帧。码流缓冲区为 64 KiB 或 1 MiB（高清预设），尾部预留 256 字节。三字节 IDR 起始码可补齐为四字节，补齐后仍须满足长度上限。
+
+## VP9 硬解
+
+`cannon-vp9.service` 注册独立的 V4L2 M2M 节点。FFmpeg 可用 `-c:v vp9_v4l2m2m`，mpv 可用 `hwdec=v4l2m2m-copy`、`hwdec-codecs=h264,hevc,vp9` 和 `hwdec-software-fallback=1`。设备号由系统分配。服务沿用 HEVC 的按需加载脚本和桌面账号限制。设置格式时获取与 AVC、HEVC 共用的硬件锁，关闭后检查空闲并释放后端。使用内核私有缓冲区和寄存器，不依赖原厂用户态服务。共享 IOMMU 域的限制仍然存在。
+
+支持 VP9 Profile 0、8 位 4:2:0 的一部分码流，输出 NV12。宽 320–1920，步长 64，高 240–1080，步长 8。每个 OUTPUT 缓冲区一帧，最多 1047552 字节，最多 8 个 tile。保留 8 个参考索引和一个独立写入槽，支持向前单参考预测及帧并行模式的概率更新。MDP 负责 MM21 转 NV12，不可用时由 CPU 转换。
+
+当前不支持隐藏帧、重复显示已有帧、superframe、复合或缩放预测、分段、反向概率更新、无损、容错模式及高位深。建议保留 mpv 的软解回退。显式指定 FFmpeg 硬解时，应用需要自行处理错误。尚未验证长片、动态分辨率切换和 Android MediaCodec。
+
+在配置好交叉编译环境的 video 目录构建。仓库已包含概率表，只有更新内核默认概率时才需要运行生成脚本。
+
+```sh
+make -C "$KDIR" M="$PWD" cannon_vcu_caps.ko cannon_vp9.ko
+# 可选，核对 Linux 的默认概率表
+python3 pack-vp9.py "$KDIR/drivers/media/v4l2-core/v4l2-vp9.c" | cmp - vp9_probs.h
+```
+
+手机端需先安装现有 cannon-v4l2 服务。将这两个模块、`hevc-broker.py` 和 `cannon-vp9.service` 放到手机上的临时目录，在该目录以 root 安装。更新已有服务前先关闭使用该节点的应用并停止该服务。
+
+```sh
+install -d -o root -g root -m700 /opt/cannon-player/vp9
+install -o root -g root -m600 cannon_vcu_caps.ko cannon_vp9.ko hevc-broker.py /opt/cannon-player/vp9/
+install -m644 cannon-vp9.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now cannon-vp9.service
+```
+
+真机短片验证覆盖 320×240、1280×720、1920×1080，合计 16 帧 NV12 校验值逐帧匹配软解。桌面 mpv 对 720p 样片使用硬解，对 480×270 样片回退软解。复测可用下面两条命令比较输出，留意硬解日志中的 `cannon-vp9`。
+
+```sh
+ffmpeg -c:v vp9_v4l2m2m -i sample.ivf -pix_fmt nv12 -f framemd5 -
+ffmpeg -c:v vp9 -i sample.ivf -pix_fmt nv12 -f framemd5 -
+```
 
 ## HEVC 动态尺寸和帧间解码
 

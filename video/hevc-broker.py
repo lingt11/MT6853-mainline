@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Optional on-demand HEVC backend. Share the AVC broker's hardware lock."""
+"""On-demand HEVC or VP9 backend. Share the AVC broker's hardware lock."""
 import fcntl
 import os
 from pathlib import Path
@@ -9,8 +9,12 @@ import select
 import signal
 import subprocess
 import time
+import sys
 
-params = Path('/sys/module/cannon_hevc/parameters')
+if sys.argv[1:] not in ([], ['vp9']):
+    raise SystemExit('expected no arguments or vp9')
+codec = 'vp9' if sys.argv[1:] else 'hevc'
+params = Path(f'/sys/module/cannon_{codec}/parameters')
 caps = Path('/sys/module/cannon_vcu_caps')
 uid = pwd.getpwnam('qq').pw_uid
 root = Path.cwd().stat()
@@ -42,7 +46,7 @@ def serve(request):
     if caps.exists():
         unavailable(request)
         return
-    if run('insmod', './cannon_vcu_caps.ko', 'hevc_stream=1'):
+    if run('insmod', './cannon_vcu_caps.ko', f'{codec}_stream=1'):
         unavailable(request)
         return
     try:
@@ -60,7 +64,7 @@ def serve(request):
         if (caps/'parameters/dec_idle').read_text().strip() != '1':
             raise SystemExit('decoder busy, retaining allocation')
         if run('rmmod', 'cannon_vcu_caps'):
-            raise SystemExit('HEVC backend still in use')
+            raise SystemExit(f'{codec} backend still in use')
 
 
 signal.signal(signal.SIGTERM, stop)

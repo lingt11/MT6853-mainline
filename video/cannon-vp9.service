@@ -1,0 +1,18 @@
+[Unit]
+Description=Cannon on-demand VP9 decoding for the desktop
+Requires=cannon-v4l2.service
+After=cannon-v4l2.service
+ConditionPathExists=/opt/cannon-player/vp9/cannon_vp9.ko
+ConditionPathExists=/opt/cannon-player/vp9/cannon_vcu_caps.ko
+
+[Service]
+WorkingDirectory=/opt/cannon-player/vp9
+ExecStartPre=/usr/bin/insmod ./cannon_vp9.ko decoder=1 vp9=1 persistent=1
+ExecStart=/usr/bin/python3 -I ./hevc-broker.py vp9
+ExecStopPost=-/usr/bin/bash -c 'echo 0 > /sys/module/cannon_vp9/parameters/desktop_uid'
+ExecStopPost=-/usr/bin/rmmod cannon_vp9
+TimeoutStopSec=70
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

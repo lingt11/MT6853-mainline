@@ -25,6 +25,8 @@ static inline bool cannon_preset(unsigned int w, unsigned int h)
 #define DEC_MIN_H 240U
 #define DEC_MAX_W 3840U
 #define DEC_MAX_H 2160U
+#define VP9_MAX_W 1920U
+#define VP9_MAX_H 1080U
 static inline bool cannon_size_ok(unsigned int w, unsigned int h)
 {
 	return w >= DEC_MIN_W && w <= DEC_MAX_W && h >= DEC_MIN_H &&
@@ -41,4 +43,5 @@ struct cannon_codec_ops {
 };
 extern const struct cannon_codec_ops cannon_codec_v6;
 extern const struct cannon_codec_ops cannon_hevc_v1;
+extern const struct cannon_codec_ops cannon_vp9_v1;
 #endif
