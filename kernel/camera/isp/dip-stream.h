@@ -37,6 +37,13 @@ static void dip_session_setup(struct cannon_dip *dip)
 		dip->tdr_saved[i] = readl(dip->base + 0x1060 + 4 * i);
 		dip->cq->tdr[i] = cpu_to_le32(dip_tdr_control[i]);
 	}
+	for (int i = 0; i < ARRAY_SIZE(dip_pipe_groups); i++) {
+		void __iomem *reg = dip->base + dip_pipe_groups[i].reg;
+
+		dip->pipe_saved[i][0] = readl(reg);
+		dip->pipe_saved[i][1] = readl(reg + 4);
+		dip->pipe_saved[i][2] = readl(reg + 0x40);
+	}
 	dip->misc = readl(dip->base + DIP_MISC_SEL);
 	dip->int_en = readl(dip->base + 0x10a0);
 	for (int i = 0; i < ARRAY_SIZE(dip->dcm); i++) {
@@ -64,6 +71,13 @@ static void dip_session_release(struct cannon_dip *dip)
 	if (!dip->quarantined) {
 		for (int i = ARRAY_SIZE(dip_tdr_control) - 1; i >= 0; i--)
 			writel(dip->tdr_saved[i], dip->base + 0x1060 + 4 * i);
+		for (int i = ARRAY_SIZE(dip_pipe_groups) - 1; i >= 0; i--) {
+			void __iomem *reg = dip->base + dip_pipe_groups[i].reg;
+
+			writel(dip->pipe_saved[i][2], reg + 0x40);
+			writel(dip->pipe_saved[i][1], reg + 4);
+			writel(dip->pipe_saved[i][0], reg);
+		}
 		writel(dip->misc, dip->base + DIP_MISC_SEL);
 		writel(dip->int_en, dip->base + 0x10a0);
 		for (int i = ARRAY_SIZE(dip->dcm) - 1; i >= 0; i--)

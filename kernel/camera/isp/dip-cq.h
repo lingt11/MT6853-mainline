@@ -36,6 +36,8 @@ struct dip_cq {
 	__le32 origin __aligned(16);
 	__le32 crsp[5] __aligned(16);
 	__le32 crop[2] __aligned(16);
+	__le32 pipe_defaults[2] __aligned(16);
+	__le32 pipe_limit __aligned(16);
 };
 
 static inline void dip_cq_load(struct dip_cq_entry *entry, u32 offset,
@@ -48,12 +50,31 @@ static inline void dip_cq_load(struct dip_cq_entry *entry, u32 offset,
 	entry->source = cpu_to_le32(source);
 }
 
+static const struct {
+	u32 slot, reg;
+} dip_pipe_groups[] = {
+	{ 94, 0x4a80 }, { 97, 0x4b40 }, { 100, 0x4c40 },
+	{ 117, 0x6340 }, { 124, 0x65c0 },
+};
+
 static inline void dip_cq_init(struct dip_cq *cq, u32 base)
 {
 	for (int i = 0; i <= DIP_CQ_SLOTS; i++) {
 		cq->slot[i].command = cpu_to_le32(i == DIP_CQ_SLOTS ?
 						  DIP_CQ_END : DIP_CQ_SKIP);
 		cq->slot[i].source = 0;
+	}
+	/* DIP_ISP_PIPE::configTpipeData writes these five pairs even
+	 * without tuning. The two aligned sources are shared read-only.
+	 */
+	cq->pipe_defaults[0] = 0;
+	cq->pipe_defaults[1] = cpu_to_le32(0x10);
+	cq->pipe_limit = cpu_to_le32(0x000a0100);
+	for (int i = 0; i < ARRAY_SIZE(dip_pipe_groups); i++) {
+		dip_cq_load(&cq->slot[dip_pipe_groups[i].slot], dip_pipe_groups[i].reg, 2,
+			    base + offsetof(struct dip_cq, pipe_defaults));
+		dip_cq_load(&cq->slot[dip_pipe_groups[i].slot + 1], dip_pipe_groups[i].reg + 0x40, 1,
+			    base + offsetof(struct dip_cq, pipe_limit));
 	}
 	/* DIP_DMA::write2CQ loads the plane geometry after each base.
 	 * Do not replay a base or a trigger from the DMA table.

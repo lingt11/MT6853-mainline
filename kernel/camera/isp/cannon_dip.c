@@ -150,6 +150,7 @@ struct dip_handshake {
 
 struct cannon_dip {
 	struct dip_handshake idle_signals[7];
+	u32 pipe_saved[ARRAY_SIZE(dip_pipe_groups)][3];
 	struct device *dev;
 	struct dip_queue queue;
 	struct cmdq_pkt packet;
