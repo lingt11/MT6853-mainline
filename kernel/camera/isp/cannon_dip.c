@@ -788,8 +788,11 @@ put:
 		return -ERANGE;
 	dip_cq_init(dip->cq, lower_32_bits(dip->cq_dma));
 	if (crzo_only) {
+		struct dip_plane *raw = &dip->layout.plane[0];
+
 		static_assert(sizeof(struct dip_crzo_tile) <= sizeof(struct dip_tile));
-		dip->layout.plane[0].row_bytes = CRZO_WIDTH * 5 / 4;
+		raw->pitch = raw->row_bytes = CRZO_WIDTH * 5 / 4;
+		dip->layout.input_size = raw->pitch * raw->rows;
 		dip->layout.plane[1].reg = DIP_CRZO;
 		crzo_cq(dip->cq, lower_32_bits(dip->cq_dma));
 	}

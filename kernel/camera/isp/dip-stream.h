@@ -181,12 +181,17 @@ static int dip_check_output(struct cannon_dip *dip)
 {
 	u8 *raw = dip->raw.cpu, *out = dip->nv12.cpu;
 	int ret;
+	const struct dip_plane *src = &dip->layout.plane[0];
+	const u32 step = CRZO_WIDTH * 5 / 4;
 
-	for (int y = 0; y < 720; y++)
-		for (int x = 0; x < 1600; x += 800) {
-			memset(raw + 1600 * y + x, 0, 400);
-			memset(raw + 1600 * y + x + 400, 255, 400);
-		}
+	if (src->pitch != src->row_bytes || src->pitch % step ||
+	    src->pitch * src->rows != dip->layout.input_size)
+		return -EINVAL;
+	for (u32 off = 0; off < dip->layout.input_size; off += step) {
+		memset(raw + off, 0, step / 2);
+		memset(raw + off + step / 2, 255, step / 2);
+	}
+	memset(raw + dip->layout.input_size, 0xad, SZ_64K);
 	memset(out, 0x5a, dip->layout.output_size);
 	ret = dip_qualify_dma(dip);
 	if (ret == -ETIMEDOUT && dip->quarantined && !dip->stalled) {
@@ -203,6 +208,17 @@ static int dip_check_output(struct cannon_dip *dip)
 	}
 	if (ret)
 		return ret;
+	if (memchr_inv(raw + dip->layout.input_size, 0xad, SZ_64K)) {
+		dip_quarantine(dip, -EOVERFLOW);
+		return -EOVERFLOW;
+	}
+	for (u32 off = 0; off < dip->layout.input_size; off += step) {
+		if (memchr_inv(raw + off, 0, step / 2) ||
+		    memchr_inv(raw + off + step / 2, 255, step / 2)) {
+			dip_quarantine(dip, -EIO);
+			return -EIO;
+		}
+	}
 	if (crzo_only) {
 		u8 low = 255, high = 0, cmin = 255, cmax = 0;
 		bool valid = true;
