@@ -15,12 +15,13 @@
 #include "venc_regs.h"
 #include "venc_hevc.h"
 #include "vdec_queue.h"
+#include "image.h"
 
 /* Format discovery never allocates the shared hardware workspace. */
 static unsigned int desktop_uid;
 module_param(desktop_uid, uint, 0600);
 MODULE_PARM_DESC(desktop_uid, "Additional trusted V4L2 user, 0 for admin only");
-static bool desktop_allowed(void)
+bool cannon_image_allowed(void)
 {
 	unsigned int uid = READ_ONCE(desktop_uid);
 
@@ -544,7 +545,7 @@ static int setup(struct vb2_queue *q, unsigned int *count, unsigned int *planes,
 		unsigned int used = vb2_get_num_buffers(q);
 		int ret;
 
-		if (!desktop_allowed())
+		if (!cannon_image_allowed())
 			return -EPERM;
 		if (!enc->raw_set || !enc->coded_set ||
 		    (*planes && (*planes != 1 || sizes[0] != image_size(enc, q->type))))
@@ -757,7 +758,7 @@ static int enc_open(struct file *file)
 	struct enc_session *s;
 	int ret;
 
-	if (!desktop_allowed())
+	if (!cannon_image_allowed())
 		return -EPERM;
 	if (atomic_xchg(&enc->opened, 1))
 		return -EBUSY;
@@ -1093,7 +1094,7 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		struct v4l2_pix_format *pix = &f->fmt.pix;
 		int ret;
 
-		if (!enc->decode || !desktop_allowed() || !enc->pending_size)
+		if (!enc->decode || !cannon_image_allowed() || !enc->pending_size)
 			return -EAGAIN;
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) ||
 		    pix->pixelformat != enc->fourcc ||
@@ -1542,6 +1543,9 @@ static int __init codec_init(void)
 			goto fail;
 		}
 	}
+	ret = cannon_image_register();
+	if (ret)
+		goto fail;
 	return 0;
 fail:
 	unregister_decoders(i);
@@ -1554,6 +1558,7 @@ vcu:
 
 static void __exit codec_exit(void)
 {
+	cannon_image_unregister();
 	unregister_decoders(ARRAY_SIZE(formats));
 	platform_driver_unregister(&cannon_driver);
 	cannon_vcu_unregister();

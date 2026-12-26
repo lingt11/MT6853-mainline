@@ -454,3 +454,4 @@ static struct miscdevice vcu = {
 #include "mpeg_stream.h"
 
 #include "session.h"
+#include "image_hw.h"
