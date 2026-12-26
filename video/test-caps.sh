@@ -64,8 +64,14 @@ PYTHON
 }
 h=${HEIGHT:-240}
 encoder=h264
+if [[ -n ${NATIVE_ENC:-} ]]; then
+ [[ $NATIVE_ENC =~ ^[1-9][0-9]{0,9}$ && -z ${NATIVE_ID:-} ]]
+ test "${PERSISTENT:-0}:${V4L2_ENC:-0}:${V4L2_DEC:-0}:${FRAMES:-0}" = 1:0:0:0
+ test "${INIT_H264:-0}${CONFIGURE:-0}${TRACE_FRAME:-0}${ENCODE:-0}${HEADER:-0}${DECODE:-0}" = 111000
+ check_frontend
+fi
 if [[ ${HEVC_ENC:-0} = 1 ]]; then
- test "${V4L2_ENC:-0}:${FFMPEG_ENC:-0}" = 1:1
+ [[ -n ${NATIVE_ENC:-} || ${V4L2_ENC:-0}:${FFMPEG_ENC:-0} = 1:1 ]]
  encoder=hevc
 fi
 if [[ -n ${NATIVE_ID:-} ]]; then
@@ -451,6 +457,29 @@ if [[ ${TRACE_FRAME:-0} = 1 ]]; then
   exit
  fi
  test "$(cat "$params/captured")" -gt 0
+ if [[ -n ${NATIVE_ENC:-} ]]; then
+  test "$rc" = 0
+  test "$(cat "$params/configured")" = 1
+  # vpud has exited. Only the kernel owns the validated workspace now.
+  # The encoder drops its symbol reference before clearing the request.
+  python3 -I - "$NATIVE_ENC" <<'PYTHON'
+from pathlib import Path
+import select, sys
+params = Path("/sys/module/cannon_venc/parameters")
+with (params/"request_id").open("rb", buffering=0) as req:
+    poll = select.poll()
+    poll.register(req, select.POLLPRI | select.POLLERR)
+    (params/"ready_id").write_text(sys.argv[1])
+    while True:
+        req.seek(0)
+        if int(req.read(64)) != int(sys.argv[1]):
+            break
+        poll.poll(2000)
+PYTHON
+  test "$(cat /sys/module/cannon_vcu_caps/refcnt)" = 0
+  echo "VENC_CLOSED id=$NATIVE_ENC codec=$encoder height=$h"
+  exit 0
+ fi
  if [[ ${V4L2_ENC:-0} = 1 ]]; then
   if [[ ${PERSISTENT:-0} != 1 ]]; then
    insmod ./cannon_venc.ko
