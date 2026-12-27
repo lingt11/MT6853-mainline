@@ -5,6 +5,8 @@
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/delay.h>
+#include "../cannon-clocks.h"
+static struct clk *supply_clk;
 static void __iomem *wrap, *bus;
 static bool gated;
 static int bus_open(void)
@@ -44,10 +46,12 @@ static void cleanup(void)
 		iounmap(wrap);
 	if (bus)
 		iounmap(bus);
+	cannon_clk_drop(supply_clk);
 	release_mem_region(0x11d00000, 0x1000);
 }
 static int __init start(void)
 {
+	int clkret;
 	void __iomem *gpio;
 	u32 pins;
 	struct chip_state st;
@@ -57,6 +61,11 @@ static int __init start(void)
 		return -ENODEV;
 	if (!request_mem_region(0x11d00000, 0x1000, "cannon-i2c5"))
 		return -EBUSY;
+	clkret = cannon_clk_hold(&supply_clk, "mediatek,mt8192-topckgen", CLK_TOP_I2C_SEL, 124800000);
+	if (clkret) {
+		cleanup();
+		return clkret;
+	}
 	wrap = ioremap(0x11d04000, 0x1000);
 	bus = ioremap(0x11d00000, 0x1000);
 	gpio = ioremap(0x10005000, 0x1000);

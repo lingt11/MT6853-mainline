@@ -7,6 +7,8 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include "curve.inc"
+#include "../cannon-clocks.h"
+static struct clk *supply_clk;
 static DEFINE_MUTEX(lock);
 static struct backlight_device *bdev;
 static int last = 208, original;
@@ -206,10 +208,12 @@ static void release(void)
 {
 	if (bus) iounmap(bus);
 	if (wrap) iounmap(wrap);
+	cannon_clk_drop(supply_clk);
 	release_mem_region(0x11d01000, 0x1000);
 }
 static int __init start(void)
 {
+	int clkret;
 	void __iomem *gpio;
 	u32 pins;
 	int ret;
@@ -217,6 +221,11 @@ static int __init start(void)
 		return -ENODEV;
 	if (!request_mem_region(0x11d01000, 0x1000, "cannon-i2c7"))
 		return -EBUSY;
+	clkret = cannon_clk_hold(&supply_clk, "mediatek,mt8192-topckgen", CLK_TOP_I2C_SEL, 124800000);
+	if (clkret) {
+		release();
+		return clkret;
+	}
 	wrap = ioremap(0x11d04000, 4096);
 	bus = ioremap(0x11d01000, 4096);
 	gpio = ioremap(0x10005000, 4096);

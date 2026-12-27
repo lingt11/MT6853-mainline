@@ -21,6 +21,7 @@ static DEFINE_MUTEX(mdp_engine);
 static struct platform_device *encoder_larb;
 static void __iomem *mdp_base;
 static struct clk *mdp_clk, *mdp_old, *mdp_slow;
+static bool mdp_enabled;
 static u32 mdp_gated, mdp_rport, mdp_wport;
 static bool mdp_wedged, mdp_limits;
 static u32 mdp_ostd_r, mdp_ostd_w, mdp_min_uv;
@@ -64,9 +65,14 @@ static void mdp_close(void)
 		mr(0x100);
 		mdp_gated = 0;
 	}
-	if (mdp_old && clk_set_parent(mdp_clk, mdp_old))
+	if (mdp_old && clk_is_match(clk_get_parent(mdp_clk), mdp_slow) &&
+	    clk_set_parent(mdp_clk, mdp_old))
 		pr_err("cannon-mdp: cannot restore MDP parent\n");
 	mdp_old = NULL;
+	if (mdp_enabled) {
+		clk_disable_unprepare(mdp_clk);
+		mdp_enabled = false;
+	}
 	if (!IS_ERR_OR_NULL(mdp_clk))
 		clk_put(mdp_clk);
 	if (!IS_ERR_OR_NULL(mdp_slow))
@@ -151,7 +157,13 @@ static int mdp_start(struct platform_device *larb, struct device *dma_dev)
 	ret = mdp_clock();
 	if (ret)
 		goto fail;
+	ret = clk_prepare_enable(mdp_clk);
+	if (ret)
+		goto fail;
+	mdp_enabled = true;
 	ret = -EIO;
+	if (!mdp_hz || clk_get_rate(mdp_clk) != mdp_hz)
+		goto fail;
 	mdp_gated = mr(0x100) & MDP_GATES;
 	mw(0x108, mdp_gated);
 	if (mr(0x100) & MDP_GATES)

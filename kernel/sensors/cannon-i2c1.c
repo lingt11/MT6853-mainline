@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include "cannon-clocks.h"
 
 struct sensor_bus {
 	struct i2c_adapter adap;
@@ -124,12 +125,16 @@ static int sensor_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	struct sensor_bus *b;
+	int ret;
 
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    !of_machine_is_compatible("mediatek,mt6853") ||
 	    !res || resource_size(res) != 4096 ||
 	    (res->start != 0x11d20000 && res->start != 0x11f00000))
 		return -ENODEV;
+	ret = cannon_devm_top_clk(dev, CLK_TOP_I2C_SEL, 124800000);
+	if (ret)
+		return ret;
 	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
 	if (!b)
 		return -ENOMEM;

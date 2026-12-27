@@ -70,7 +70,14 @@
 #define TOUCH_RX_LEN	(TOUCH_DATA_LEN + 2)
 
 static struct clk *spi4_clk;
-static void __iomem *gpio, *cfg_lm, *cfg_tl, *spi;
+#include <linux/platform_device.h>
+#include <linux/of_platform.h>
+#include "pinctrl-mtk-common-v2.h"
+MODULE_IMPORT_NS("MTK_PINCTRL");
+
+static struct platform_device *pins;
+static struct mtk_pinctrl *pctl;
+static void __iomem *gpio, *spi;
 static struct input_dev *touch_input;
 static DEFINE_MUTEX(touch_spi_lock);
 static int fw_running;
@@ -89,7 +96,7 @@ static void regmod(void __iomem *base, u32 off, u32 mask, u32 val)
 
 static void touch_reset(int high)
 {
-	regmod(gpio, 0x100, BIT(15), high ? BIT(15) : 0);
+	mtk_rmw(pctl, 0, 0x100, BIT(15), high ? BIT(15) : 0);
 }
 
 static int crc16_kermit(const u8 *data, int len)
@@ -180,7 +187,7 @@ static int spi_frame(const u8 *tx, u8 *rx, int len, bool quiet)
 
 static void cs_set(int high)
 {
-	regmod(gpio, 0x130, BIT(2), high ? BIT(2) : 0);
+	mtk_rmw(pctl, 0, 0x130, BIT(2), high ? BIT(2) : 0);
 	if (high)
 		udelay(150);
 	else
@@ -527,13 +534,14 @@ static void touch_hw_unmap(void)
 {
 	if (spi)
 		iounmap(spi);
-	if (cfg_tl)
-		iounmap(cfg_tl);
-	if (cfg_lm)
-		iounmap(cfg_lm);
+	if (pins) {
+		platform_device_put(pins);
+		pins = NULL;
+		pctl = NULL;
+	}
 	if (gpio)
 		iounmap(gpio);
-	spi = cfg_tl = cfg_lm = gpio = NULL;
+	spi = gpio = NULL;
 	if (spi4_clk) {
 		clk_disable_unprepare(spi4_clk);
 		clk_put(spi4_clk);
@@ -547,6 +555,7 @@ static int touch_hw_setup(void)
 		.args_count = 1, .args = { CLK_INFRA_SPI4 },
 	};
 	struct clk *clk;
+	struct device_node *np;
 	int ret;
 	u32 v;
 
@@ -569,32 +578,45 @@ static int touch_hw_setup(void)
 	if (!clk_get_rate(clk))
 		return -EIO;
 
+	/* Use the Paris driver's lock for shared GPIO and IOCFG words. */
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-pinctrl");
+	if (!np)
+		return -ENODEV;
+	pins = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pins)
+		return -EPROBE_DEFER;
+	device_lock(&pins->dev);
+	if (device_is_bound(&pins->dev) &&
+	    !strcmp(dev_driver_string(&pins->dev), "mt6853-pinctrl"))
+		pctl = platform_get_drvdata(pins);
+	device_unlock(&pins->dev);
+	if (!pctl)
+		return -EPROBE_DEFER;
 	gpio = ioremap(GPIO_BASE, 0x1000);
-	cfg_lm = ioremap(IOCFG_LM, 0x1000);
-	cfg_tl = ioremap(IOCFG_TL, 0x1000);
 	spi = ioremap(SPI4_BASE, 0x100);
-	if (!gpio || !cfg_lm || !cfg_tl || !spi)
+	if (!gpio || !spi)
 		return -ENOMEM;
 
 	/* pinmux: GPIO12/13/97 = SPI4, GPIO98 = manual CS, 14/15 GPIO */
-	regmod(gpio, 0x310, GENMASK(19, 16), 2u << 16);
-	regmod(gpio, 0x310, GENMASK(23, 20), 2u << 20);
-	regmod(gpio, 0x310, GENMASK(27, 24), 0);
-	regmod(gpio, 0x310, GENMASK(31, 28), 0);
-	regmod(gpio, 0x3c0, GENMASK(7, 4), 2u << 4);
-	regmod(gpio, 0x3c0, GENMASK(11, 8), 0);
+	mtk_rmw(pctl, 0, 0x310, GENMASK(19, 16), 2u << 16);
+	mtk_rmw(pctl, 0, 0x310, GENMASK(23, 20), 2u << 20);
+	mtk_rmw(pctl, 0, 0x310, GENMASK(27, 24), 0);
+	mtk_rmw(pctl, 0, 0x310, GENMASK(31, 28), 0);
+	mtk_rmw(pctl, 0, 0x3c0, GENMASK(7, 4), 2u << 4);
+	mtk_rmw(pctl, 0, 0x3c0, GENMASK(11, 8), 0);
 	/* direction: GPIO15 reset output, GPIO98 CS output; 14 input */
-	regmod(gpio, 0x000, BIT(14), 0);
-	regmod(gpio, 0x000, BIT(15), BIT(15));
-	regmod(gpio, 0x030, BIT(2), BIT(2));
-	regmod(gpio, 0x130, BIT(2), BIT(2));
-	regmod(gpio, 0x100, BIT(15), 0);
+	mtk_rmw(pctl, 0, 0x000, BIT(14), 0);
+	mtk_rmw(pctl, 0, 0x000, BIT(15), BIT(15));
+	mtk_rmw(pctl, 0, 0x030, BIT(2), BIT(2));
+	mtk_rmw(pctl, 0, 0x130, BIT(2), BIT(2));
+	mtk_rmw(pctl, 0, 0x100, BIT(15), 0);
 	/* input enable and pull-ups */
-	regmod(cfg_lm, 0x50, BIT(10) | BIT(11) | BIT(17) | BIT(19),
+	mtk_rmw(pctl, 6, 0x50, BIT(10) | BIT(11) | BIT(17) | BIT(19),
 	       BIT(10) | BIT(11) | BIT(17) | BIT(19));
-	regmod(cfg_tl, 0x40, BIT(2) | BIT(3), BIT(2) | BIT(3));
-	regmod(cfg_tl, 0x50, BIT(2) | BIT(3), 0);
-	regmod(cfg_tl, 0x70, BIT(2) | BIT(3), BIT(2) | BIT(3));
+	mtk_rmw(pctl, 8, 0x40, BIT(2) | BIT(3), BIT(2) | BIT(3));
+	mtk_rmw(pctl, 8, 0x50, BIT(2) | BIT(3), 0);
+	mtk_rmw(pctl, 8, 0x70, BIT(2) | BIT(3), BIT(2) | BIT(3));
 	/* controller static reset/config */
 	writel(readl(spi + SPI_CMD) | SPI_CMD_RST, spi + SPI_CMD);
 	udelay(2);

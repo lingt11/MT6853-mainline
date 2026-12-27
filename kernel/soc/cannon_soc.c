@@ -6,6 +6,8 @@
 #include <linux/iopoll.h>
 #include <linux/thermal.h>
 #include <linux/delay.h>
+#include "../cannon-clocks.h"
+static struct clk *supply_clk;
 static void __iomem *infra, *pll, *divs, *lv;
 static const u32 counts[2][4] = { { 35350, 35351, 35287, 35275 },
 				  { 35205, 35229 } };
@@ -139,16 +141,23 @@ static void cleanup(void)
 		iounmap(pll);
 	if (infra)
 		iounmap(infra);
+	cannon_clk_drop(supply_clk);
 	release_mem_region(0x11278000, 0x200);
 }
 static int __init start(void)
 {
+	int clkret;
 	int i, t, ret = -ENOMEM;
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    !of_machine_is_compatible("mediatek,mt6853"))
 		return -ENODEV;
 	if (!request_mem_region(0x11278000, 0x200, "cannon-lvts"))
 		return -EBUSY;
+	clkret = cannon_clk_hold(&supply_clk, "mediatek,mt8192-infracfg", CLK_INFRA_THERM, 0);
+	if (clkret) {
+		cleanup();
+		return clkret;
+	}
 	infra = ioremap(0x10001000, 4096);
 	pll = ioremap(0x1000c000, 4096);
 	divs = ioremap(0x0c53a000, 4096);

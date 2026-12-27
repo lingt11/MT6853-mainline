@@ -74,6 +74,19 @@ static void dip_session_setup(struct cannon_dip *dip)
 	writel(BIT(31), dip->base + 0x10a0);
 }
 
+static void dip_session_put(struct cannon_dip *dip)
+{
+	int ret;
+
+	if (dip->quarantined) {
+		pm_runtime_put_noidle(dip->dev);
+		return;
+	}
+	ret = pm_runtime_put_sync_suspend(dip->dev);
+	if (ret < 0)
+		dev_err(dip->dev, "DIP suspend failed (%d)\n", ret);
+}
+
 static void dip_session_release(struct cannon_dip *dip)
 {
 	if (!dip->quarantined && (!dip_idle(dip) ||
@@ -98,7 +111,7 @@ static void dip_session_release(struct cannon_dip *dip)
 		for (int i = ARRAY_SIZE(dip->dcm) - 1; i >= 0; i--)
 			writel(dip->dcm[i], dip->base + 0x1110 + i * 4);
 	}
-	pm_runtime_put_sync_suspend(dip->dev);
+	dip_session_put(dip);
 }
 
 static int dip_process(struct cannon_dip *dip)
@@ -306,7 +319,7 @@ static int dip_open_stream(bool rear, bool nv12, bool uhd)
 		goto out;
 	}
 	if (readl(dip->base + 0x1060)) {
-		pm_runtime_put_sync_suspend(dip->dev);
+		dip_session_put(dip);
 		ret = -EBUSY;
 		goto out;
 	}

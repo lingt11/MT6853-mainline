@@ -3,17 +3,26 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include "../../cannon-clocks.h"
 
 static int cycle_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	void __iomem *spm, *cam;
 	u32 a, b, con, gates;
+	int ret;
 	const u32 bridges = BIT(0) | BIT(2) | BIT(18) | BIT(19);
 	const u32 mask = BIT(12) | BIT(8) | GENMASK(4, 0);
 
 	if (!dev->pm_domain || !of_machine_is_compatible("xiaomi,cannon"))
 		return -ENODEV;
+
+	/* The scoped CAM driver outlives the receiver and its final MMIO. */
+	for (unsigned int id = CLK_TOP_SENINF_SEL; id <= CLK_TOP_SENINF2_SEL; id++) {
+		ret = cannon_devm_top_clk(dev, id, 0);
+		if (ret)
+			return ret;
+	}
 
 	/* Platform probe runs with the attached domain powered. */
 	spm = devm_ioremap(dev, 0x10006000, SZ_4K);

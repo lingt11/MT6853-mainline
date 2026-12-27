@@ -9,6 +9,8 @@
 #include <linux/platform_device.h>
 #include <linux/string.h>
 /* LVTS3-0 only. Cannon devinfo[193] and [206], golden 60. */
+#include "../cannon-clocks.h"
+static struct clk *supply_clk;
 static void __iomem *infra, *lv;
 static const u32 counts[1][1] = {{35120}};
 static const u32 reference[] = {2848};
@@ -149,10 +151,12 @@ static void cleanup(void)
 		iounmap(lv);
 	if (infra)
 		iounmap(infra);
+	cannon_clk_drop(supply_clk);
 	release_mem_region(0x1100b000, 0x100);
 }
 static int __init start(void)
 {
+	int clkret;
 	int t, err = -ENODEV;
 
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
@@ -160,6 +164,11 @@ static int __init start(void)
 		return -ENODEV;
 	if (!request_mem_region(0x1100b000, 0x100, "cannon-gpu-lvts"))
 		return -EBUSY;
+	clkret = cannon_clk_hold(&supply_clk, "mediatek,mt8192-infracfg", CLK_INFRA_THERM, 0);
+	if (clkret) {
+		cleanup();
+		return clkret;
+	}
 	infra = ioremap(0x10001000, 4096);
 	lv = ioremap(0x1100b000, 0x100);
 	if (!infra || !lv || (readl(infra + 0x90) & BIT(10)))

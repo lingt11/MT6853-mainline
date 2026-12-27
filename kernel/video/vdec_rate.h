@@ -57,9 +57,11 @@ static unsigned int read_core_uv(void)
 	return value < 0 ? 0 : 506250 + (value & 0x7f) * 6250;
 }
 
-static void dec_clock_restore(void)
+static void dec_clock_restore(struct device *larb)
 {
-	if (dec_original && clk_is_match(clk_get_parent(dec_mux), dec_target)) {
+	if (dec_original && !pm_runtime_suspended(larb))
+		dev_warn(larb, "keeping active VDEC clock parent\n");
+	else if (dec_original && clk_is_match(clk_get_parent(dec_mux), dec_target)) {
 		if (clk_set_parent(dec_mux, dec_original) ||
 		    !clk_is_match(clk_get_parent(dec_mux), dec_original))
 			pr_err("cannon-vcu: failed to restore decoder clock\n");

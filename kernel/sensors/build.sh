@@ -7,6 +7,7 @@ grep -qx '# CONFIG_IIO is not set' "$k/.config"
 grep -qx 'CONFIG_SPI_MT65XX=y' "$k/.config"
 mkdir -p "$here/build"
 cp "$here"/{Makefile,hardware.dts,cannon-bmi220.c,cannon-i2c1.c,cannon-hw-bus.c} "$here/build/"
+cp "$here/../cannon-clocks.h" "$here/build/"
 cd "$here/build"
 src=$k/drivers/iio
 cp "$src"/imu/bmi270/{bmi270_core.c,bmi270.h} .

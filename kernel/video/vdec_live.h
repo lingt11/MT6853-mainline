@@ -189,9 +189,9 @@ static int dec_setup(void)
 		return 0;
 off:
 	ret = -EIO;
-	pm_runtime_put_sync(&dec_larb->dev);
+	pm_runtime_put_sync_suspend(&dec_larb->dev);
 unmap:
-	dec_clock_restore();
+	dec_clock_restore(&dec_larb->dev);
 	if (mv_cpu)
 		dma_free_coherent(pool_dev, mv_bytes, mv_cpu, mv_dma);
 	if (mc_regs)
@@ -222,6 +222,8 @@ static int dec_rearm_mode(bool hevc)
 	int ret;
 	struct device *dev = &dec_larb->dev;
 
+	if (dec_suspended)
+		return -EIO;
 	if (readl_poll_timeout(dec_smi, busy, !busy, 10, 50000))
 		return -EBUSY;
 	ret = pm_runtime_put_sync_suspend(dev);
@@ -231,7 +233,7 @@ static int dec_rearm_mode(bool hevc)
 	}
 	if (hevc && stock_clock != (hevc_fast && width * height > 1920U * 1080)) {
 		if (stock_clock) {
-			dec_clock_restore();
+			dec_clock_restore(&dec_larb->dev);
 			dec_rate = 0;
 			stock_clock = false;
 		} else {
@@ -239,7 +241,7 @@ static int dec_rearm_mode(bool hevc)
 			vcore_uv = read_core_uv();
 			ret = dec_clock_prepare(dev);
 			if (ret) {
-				dec_clock_restore();
+				dec_clock_restore(&dec_larb->dev);
 				dec_rate = 0;
 				stock_clock = false;
 				hevc_fast = false;
@@ -275,9 +277,9 @@ static bool dec_shutdown(void)
 		pr_err("cannon-vcu: decode still busy, retaining pool until reboot\n");
 		return false;
 	}
-	pm_runtime_put_sync(&dec_larb->dev);
+	pm_runtime_put_sync_suspend(&dec_larb->dev);
 unmap:
-	dec_clock_restore();
+	dec_clock_restore(&dec_larb->dev);
 	dma_free_coherent(pool_dev, mv_bytes, mv_cpu, mv_dma);
 	if (mc_regs)
 		iounmap(mc_regs);
