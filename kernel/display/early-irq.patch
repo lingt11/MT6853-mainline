@@ -1,0 +1,49 @@
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -649,15 +649,24 @@
+ static void mtk_crtc_ddp_irq(void *data)
+ {
+ 	struct drm_crtc *crtc = data;
+-	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+-	struct mtk_drm_private *priv = crtc->dev->dev_private;
++	struct mtk_crtc *mtk_crtc;
++	struct mtk_drm_private *priv;
++
++	/* Firmware may leave vblank running while components register
++	 * callbacks, before drm_crtc_init_with_planes or mode reset.
++	 */
++	if (!crtc)
++		return;
++	mtk_crtc = to_mtk_crtc(crtc);
++	if (!smp_load_acquire(&mtk_crtc->enabled) || !READ_ONCE(crtc->state))
++		return;
++	priv = crtc->dev->dev_private;
+ 
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+-	struct drm_device *dev = mtk_crtc->base.dev;
+ 	if (!priv->data->shadow_register && !mtk_crtc->cmdq_client.chan)
+ 		mtk_crtc_ddp_config(crtc, NULL);
+ 	else if (mtk_crtc->cmdq_vblank_cnt > 0 && --mtk_crtc->cmdq_vblank_cnt == 0)
+-		drm_err(dev, "mtk_crtc %d CMDQ execute command timeout!\n",
++		drm_err(crtc->dev, "mtk_crtc %d CMDQ execute command timeout!\n",
+ 			drm_crtc_index(&mtk_crtc->base));
+ #else
+ 	if (!priv->data->shadow_register)
+@@ -796,7 +805,7 @@
+ 	}
+ 
+ 	drm_crtc_vblank_on(crtc);
+-	mtk_crtc->enabled = true;
++	smp_store_release(&mtk_crtc->enabled, true);
+ }
+ 
+ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -837,7 +846,7 @@
+ 	mtk_crtc_ddp_hw_fini(mtk_crtc);
+ 	mtk_ddp_comp_power_off(comp);
+ 
+-	mtk_crtc->enabled = false;
++	smp_store_release(&mtk_crtc->enabled, false);
+ }
+ 
+ static int mtk_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *state)
