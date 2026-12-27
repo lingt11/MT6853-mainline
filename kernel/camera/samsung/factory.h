@@ -3,6 +3,7 @@
 static int infinity_code, macro_code;
 static bool factory_af, factory_wb;
 enum factory_module { GM1ST, FRONT_3L6, WIDE_OV8856, MACRO_HI259 };
+#include "shading.h"
 struct factory_color {
 	u32 red, blue;
 };
@@ -38,6 +39,7 @@ static void read_color(struct i2c_adapter *ad, enum factory_module module)
 
 	if (!scene || !standard || !hd_frames)
 		return;
+	load_shading(ad, addr, module);
 	if (factory_wb_mask & BIT(module)) {
 		start_balance(color);
 		return;

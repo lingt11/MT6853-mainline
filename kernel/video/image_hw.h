@@ -508,6 +508,11 @@ close:
 
 #include "../camera/isp/dip-mdp.h"
 
+static bool camera_nr = true;
+static bool filter_frame;
+static unsigned long filtered_frames;
+module_param(camera_nr, bool, 0644);
+module_param(filtered_frames, ulong, 0444);
 static unsigned long camera_nv12_frames;
 module_param(camera_nv12_frames, ulong, 0444);
 
@@ -544,6 +549,17 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, 
 	mmask(0x3030, 0x38cfe0f, 0x605);
 	mmask(0x3258, 0x77f003f, 0);
 	dma_wmb();
+	/* Use the MDP polyphase filter at unity sampling with a quarter-line
+	 * vertical phase (Q15). The DMA extents are unchanged. */
+	if (filter_frame) {
+		const struct image_reg *r = filters[3];
+
+		mmask(0x8000, 1, 1);
+		for (; r->reg; r++)
+			mmask(r->reg, r->mask, r->value);
+		mw(0x8018, BIT(15));
+		mw(0x801c, BIT(15));
+	}
 	for (u32 i = 0; i < span; i += w) {
 		struct strip s = {
 			.rot_in = wh, .rot_out = wh, .buf = w << 16 | 0x4000,
@@ -554,6 +570,8 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, 
 			.offset = 2 * (crop + i), .fetch = wh, .roi = wh,
 		};
 
+		if (filter_frame)
+			s.phase[3] = BIT(13);
 		/* MT6853 TDSHP ADL uses 17 weighted luma bins per strip.
 		 * Reset the write bank only while the engine is idle. */
 		if (hist) {
@@ -621,6 +639,7 @@ int cannon_camera_hist(struct device *dev, struct vb2_buffer *vb,
 		goto unmap;
 	}
 	b.dst = aux ? intermediate : wr.addr;
+	filter_frame = READ_ONCE(camera_nr);
 	ret = run(ctx, &b);
 	if (!ret && aux) {
 		/* Scale the assembled frame once so all six tiles share
@@ -648,8 +667,11 @@ unmap:
 	mdp_close();
 	if (!ret && memchr_inv(vb2_plane_vaddr(vb, 0) + bytes, 0xa5, SZ_64K))
 		ret = -EOVERFLOW;
-	if (!ret)
+	if (!ret) {
 		camera_nv12_frames++;
+		if (filter_frame)
+			filtered_frames++;
+	}
 	return ret;
 }
 EXPORT_SYMBOL_GPL(cannon_camera_hist);

@@ -34,6 +34,17 @@ static int check_msg(struct cam_bus *b, struct i2c_msg *m, int n)
 			return 0;
 		return -EOPNOTSUPP;
 	}
+	/* Only OFILM shading records may use multi-byte FIFO reads. */
+	if (n == 2 && !b->power && m[0].len == 2 &&
+	    (m[0].addr == 0x50 || m[0].addr == 0x51) &&
+	    (!b->samsung || m[0].addr == (b->samsung == 0x10 ? 0x50 : 0x51))) {
+		u32 offset = (m[0].buf[0] << 8) | m[0].buf[1];
+
+		if (offset >= 0x82 && offset + m[1].len <= 0x82 + 1874 &&
+		    m[1].addr == m[0].addr && m[1].len && m[1].len <= 8 &&
+		    (m[1].flags & ~I2C_M_DMA_SAFE) == I2C_M_RD)
+			return 0;
+	}
 	if (n == 2 && m[0].len == 2 && !m[0].buf[0] && m[0].buf[1] <= 0x76 &&
 	    ((b->samsung == 0x10 && m[0].addr == 0x50 && m[0].buf[1] >= 0x42) ||
 	     (b->samsung == 0x2d && m[0].addr == 0x51 && m[0].buf[1] >= 0x62)))
@@ -88,7 +99,7 @@ static int cam_fifo(void __iomem *io, struct i2c_msg *m, int n)
 	writew(m[0].addr << 1, io + 4);
 	writew(m[0].len, io + 20);
 	writew(n, io + 24);
-	writew(n - 1, io + 0x44);
+	writew(n == 2 ? m[1].len : 0, io + 0x44);
 	for (i = 0; i < m[0].len; i++)
 		writew(m[0].buf[i], io);
 	writew(1, io + 0x24);
@@ -102,7 +113,8 @@ static int cam_fifo(void __iomem *io, struct i2c_msg *m, int n)
 		else if ((irq & 0x12f) != 1)
 			ret = -EIO;
 		else if (n == 2)
-			m[1].buf[0] = readw(io) & 255;
+			for (i = 0; i < m[1].len; i++)
+				m[1].buf[i] = readw(io) & 255;
 	}
 	writew(1, io + 0x38);
 	writew(readw(io + 12) & 0x1ff, io + 12);
@@ -152,9 +164,9 @@ static const struct i2c_adapter_quirks cam_quirks = {
 	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
 	.max_num_msgs = 2,
 	.max_write_len = 4,
-	.max_read_len = 1,
+	.max_read_len = 8,
 	.max_comb_1st_msg_len = 2,
-	.max_comb_2nd_msg_len = 1,
+	.max_comb_2nd_msg_len = 8,
 };
 
 static int cam_probe(struct platform_device *pdev)

@@ -125,6 +125,8 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 	} else
 		cannon_pack10(dst, scratch, HD_BYTES / 5);
 ready:
+	if (active_mesh && source->pix.pixelformat == V4L2_PIX_FMT_NV12)
+		shade_luma(dst, source->pix.width, source->pix.height);
 	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
 	vb->timestamp = stamp;
 	b->vb.sequence = frame - 1;
@@ -333,6 +335,7 @@ static void hd_worker(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&camera_lock);
+	active_mesh = NULL;
 	red_q8 = blue_q8 = 256;
 	memset(bins, 0, sizeof(bins));
 	ultra_hd = standard && n->rear && !n->wide && n->pix.width == 3840;
