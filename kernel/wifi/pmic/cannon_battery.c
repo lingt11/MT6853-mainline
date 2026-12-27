@@ -15,20 +15,39 @@ static struct power_supply *bat, *usb;
 static bool publish;
 module_param(publish, bool, 0400);
 
+/* Serialized by lock after probe. Only drain our own timed-out SWINF2 read. */
+static bool pending_read;
+
 static int idle(void)
 {
 	u32 v;
+	int ret;
+
+	if (pending_read) {
+		ret = readl_poll_timeout(pm+0xca8, v,
+					 (v & 14) == 12 || (v & 0x800e) == 0x8000,
+					 10, 2000);
+		if (ret)
+			return ret;
+		if ((v & 14) == 12)
+			writel(1, pm+0xca4);
+		pending_read = false;
+	}
 	return readl_poll_timeout(pm+0xca8, v, (v & 0x800e) == 0x8000, 10, 2000);
 }
 
 static int rd(u16 reg)
 {
 	u32 v;
-	if (idle())
-		return -EBUSY;
+	int ret = idle();
+
+	if (ret)
+		return ret;
 	writel(reg, pm+0xc80);
-	if (readl_poll_timeout(pm+0xca8, v, (v & 14) == 12, 10, 2000))
+	if (readl_poll_timeout(pm+0xca8, v, (v & 14) == 12, 10, 2000)) {
+		pending_read = true;
 		return -ETIMEDOUT;
+	}
 	v = readl(pm+0xc94) & 0xffff;
 	writel(1, pm+0xca4);
 	return v;

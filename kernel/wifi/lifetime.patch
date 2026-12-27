@@ -1,0 +1,408 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+@@ -1322,7 +1322,7 @@
+ 	/* Allow to receive all multicast for WOW */
+ 	DBGLOG(INIT, TRACE, "flags: 0x%x\n", prDev->flags);
+ 	prDev->flags |= (IFF_MULTICAST | IFF_ALLMULTI);
+-	gPrDev = prDev;
++	WRITE_ONCE(gPrDev, prDev);
+ 	queue_delayed_work(system_power_efficient_wq, &workq, 0);
+ }
+ 
+@@ -1338,12 +1338,8 @@
+ 	struct GLUE_INFO *prGlueInfo = NULL;
+ 	uint32_t u4PacketFilter = 0;
+ 	uint32_t u4SetInfoLen;
+-	struct net_device *prDev = gPrDev;
+-	uint8_t ucBssIndex = 0;
+-
+-	ucBssIndex = wlanGetBssIdx(prDev);
+-	if (!IS_BSS_INDEX_VALID(ucBssIndex))
+-		return;
++	struct net_device *prDev;
++	uint8_t ucBssIndex;
+ 
+ 	down(&g_halt_sem);
+ 	if (g_u4HaltFlag) {
+@@ -1351,6 +1347,7 @@
+ 		return;
+ 	}
+ 
++	prDev = READ_ONCE(gPrDev);
+ 	prGlueInfo = (prDev != NULL) ? *((struct GLUE_INFO **)
+ 					 netdev_priv(prDev)) : NULL;
+ 	ASSERT(prDev);
+@@ -1369,6 +1366,12 @@
+ 		return;
+ 	}
+ 
++	ucBssIndex = wlanGetBssIdx(prDev);
++	if (!IS_BSS_INDEX_VALID(ucBssIndex)) {
++		up(&g_halt_sem);
++		return;
++	}
++
+ 	DBGLOG(INIT, TRACE,
+ 	       "wlanSetMulticastListWorkQueue prDev->flags:0x%x\n",
+ 	       prDev->flags);
+@@ -4071,6 +4074,19 @@
+ 	prGlueInfo->rx_thread = kthread_run(rx_thread,
+ 			prGlueInfo->prDevHandler, "rx_thread");
+ #endif
++	if (IS_ERR(prGlueInfo->main_thread))
++		prGlueInfo->main_thread = NULL;
++#if CFG_SUPPORT_MULTITHREAD
++	if (IS_ERR(prGlueInfo->hif_thread))
++		prGlueInfo->hif_thread = NULL;
++	if (IS_ERR(prGlueInfo->rx_thread))
++		prGlueInfo->rx_thread = NULL;
++	if (!prGlueInfo->hif_thread || !prGlueInfo->rx_thread)
++		return -ECHILD;
++#endif
++	if (!prGlueInfo->main_thread)
++		return -ECHILD;
++
+ 	/* TODO the change schedule API shall be provided by OS glue
+ 	 * layer
+ 	 */
+@@ -4377,6 +4393,15 @@
+ 	return 0;
+ }
+ 
++/* Called only after thread shutdown and IRQ removal. */
++static void wlanDrainDeferredIo(struct GLUE_INFO *prGlueInfo)
++{
++	tasklet_kill(&prGlueInfo->rTxCompleteTask);
++	tasklet_kill(&prGlueInfo->rRxTask);
++	flush_work(&prGlueInfo->rTxMsduFreeWork);
++	cancel_delayed_work_sync(&prGlueInfo->rRxPktDeAggWork);
++}
++
+ void wlanOffStopWlanThreads(IN struct GLUE_INFO *prGlueInfo)
+ {
+ 	DBGLOG(INIT, TRACE, "start.\n");
+@@ -4389,18 +4414,20 @@
+ 		return;
+ 	}
+ 
++	/* Wake all producers before joining any of them. */
+ #if CFG_SUPPORT_MULTITHREAD
+ 	wake_up_interruptible(&prGlueInfo->waitq_hif);
+-	wait_for_completion_interruptible(
+-		&prGlueInfo->rHifHaltComp);
+ 	wake_up_interruptible(&prGlueInfo->waitq_rx);
+-	wait_for_completion_interruptible(&prGlueInfo->rRxHaltComp);
+ #endif
+-
+-	/* wake up main thread */
+ 	wake_up_interruptible(&prGlueInfo->waitq);
+-	/* wait main thread stops */
+-	wait_for_completion_interruptible(&prGlueInfo->rHaltComp);
++#if CFG_SUPPORT_MULTITHREAD
++	if (!IS_ERR_OR_NULL(prGlueInfo->hif_thread))
++		wait_for_completion(&prGlueInfo->rHifHaltComp);
++	if (!IS_ERR_OR_NULL(prGlueInfo->rx_thread))
++		wait_for_completion(&prGlueInfo->rRxHaltComp);
++#endif
++	if (!IS_ERR_OR_NULL(prGlueInfo->main_thread))
++		wait_for_completion(&prGlueInfo->rHaltComp);
+ 
+ 	DBGLOG(INIT, INFO, "wlan thread stopped\n");
+ 
+@@ -4498,6 +4525,7 @@
+ 
+ 	/* 4 <x> Stopping handling interrupt and free IRQ */
+ 	glBusFreeIrq(prDev, prGlueInfo);
++	wlanDrainDeferredIo(prGlueInfo);
+ 
+ #if (CFG_SUPPORT_TRACE_TC4 == 1)
+ 	wlanDebugTC4Uninit();
+@@ -4600,10 +4628,14 @@
+ 			break;
+ 		}
+ 
+-		wlanOnPreNetRegister(prGlueInfo, prAdapter,
++		if (wlanOnPreNetRegister(prGlueInfo, prAdapter,
+ 			prAdapter->chip_info,
+ 			&prAdapter->rWifiVar,
+-			TRUE);
++			TRUE) < 0) {
++			rStatus = WLAN_STATUS_FAILURE;
++			eFailReason = NET_REGISTER_FAIL;
++			break;
++		}
+ 
+ 		/* Resend schedule scan */
+ 		prAdapter->rWifiVar.rScanInfo.fgSchedScanning = FALSE;
+@@ -4824,8 +4856,12 @@
+ 			break;
+ 		}
+ 
+-		wlanOnPreNetRegister(prGlueInfo, prAdapter, prChipInfo,
+-			prWifiVar, FALSE);
++		if (wlanOnPreNetRegister(prGlueInfo, prAdapter, prChipInfo,
++			prWifiVar, FALSE) < 0) {
++			i4Status = -ECHILD;
++			eFailReason = NET_REGISTER_FAIL;
++			break;
++		}
+ 
+ 		/* 4 <3> Register the card */
+ 		i4DevIdx = wlanNetRegister(prWdev);
+@@ -4937,27 +4973,18 @@
+ 			wlanNetUnregister(prWdev);
+ 		case NET_REGISTER_FAIL:
+ 			set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag);
+-#if CFG_SUPPORT_MULTITHREAD
+-			wake_up_interruptible(&prGlueInfo->waitq_hif);
+-			wait_for_completion_interruptible(
+-				&prGlueInfo->rHifHaltComp);
+-			wake_up_interruptible(&prGlueInfo->waitq_rx);
+-			wait_for_completion_interruptible(
+-				&prGlueInfo->rRxHaltComp);
+-#endif
+-			/* wake up main thread */
+-			wake_up_interruptible(&prGlueInfo->waitq);
+-			/* wait main thread stops */
+-			wait_for_completion_interruptible(
+-							&prGlueInfo->rHaltComp);
++			wlanOffStopWlanThreads(prGlueInfo);
+ 			wlanAdapterStop(prAdapter, FALSE);
+-		/* fallthrough */
++			glBusFreeIrq(prWdev->netdev, prGlueInfo);
++			wlanDrainDeferredIo(prGlueInfo);
++			goto release_wake_lock;
+ 		case ADAPTER_START_FAIL:
+-			glBusFreeIrq(prWdev->netdev,
+-				*((struct GLUE_INFO **)
+-						netdev_priv(prWdev->netdev)));
+-		/* fallthrough */
++			glBusFreeIrq(prWdev->netdev, prGlueInfo);
++			tasklet_kill(&prGlueInfo->rTxCompleteTask);
++			tasklet_kill(&prGlueInfo->rRxTask);
++			fallthrough;
+ 		case BUS_SET_IRQ_FAIL:
++release_wake_lock:
+ 			wlanWakeLockUninit(prGlueInfo);
+ 			wlanNetDestroy(prWdev);
+ 			/* prGlueInfo->prAdapter is released in
+@@ -5201,6 +5228,7 @@
+ 
+ 	/* 4 <x> Stopping handling interrupt and free IRQ */
+ 	glBusFreeIrq(prDev, prGlueInfo);
++	wlanDrainDeferredIo(prGlueInfo);
+ 
+ 	/* 4 <5> Release the Bus */
+ 	glBusRelease(prDev);
+@@ -5216,15 +5244,13 @@
+ 	/* 4 <6> Unregister the card */
+ 	wlanNetUnregister(prDev->ieee80211_ptr);
+ 
+-	flush_delayed_work(&workq);
++	cancel_delayed_work_sync(&workq);
++	cancel_delayed_work_sync(&sched_workq);
+ 
+ 	/* 4 <7> Destroy the device */
+ 	wlanNetDestroy(prDev->ieee80211_ptr);
+ 	prDev = NULL;
+ 
+-	tasklet_kill(&prGlueInfo->rTxCompleteTask);
+-	tasklet_kill(&prGlueInfo->rRxTask);
+-
+ 	/* 4 <8> Unregister early suspend callback */
+ #if CFG_ENABLE_EARLY_SUSPEND
+ 	glUnregisterEarlySuspend(&wlan_early_suspend_desc);
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_kal.c
+@@ -3979,7 +3979,6 @@
+ 		kalTraceEnd(); /* hif_thread */
+ 	}
+ 
+-	complete(&prGlueInfo->rHifHaltComp);
+ #if defined(CONFIG_ANDROID) && (CFG_ENABLE_WAKE_LOCK)
+ 	if (KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
+ 				 prHifThreadWakeLock))
+@@ -3991,6 +3990,7 @@
+ 	DBGLOG(INIT, TRACE, "%s:%u stopped!\n",
+ 	       KAL_GET_CURRENT_THREAD_NAME(), KAL_GET_CURRENT_THREAD_ID());
+ 
++	complete(&prGlueInfo->rHifHaltComp);
+ #if CFG_CHIP_RESET_HANG
+ 	while (fgIsResetHangState == SER_L0_HANG_RST_HANG) {
+ 		kalMsleep(SER_L0_HANG_LOG_TIME_INTERVAL);
+@@ -4107,7 +4107,6 @@
+ 		kalTraceEnd(); /* rx_thread*/
+ 	}
+ 
+-	complete(&prGlueInfo->rRxHaltComp);
+ #if defined(CONFIG_ANDROID) && (CFG_ENABLE_WAKE_LOCK)
+ 	if (KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
+ 				 prRxThreadWakeLock))
+@@ -4119,6 +4118,7 @@
+ 	DBGLOG(INIT, TRACE, "%s:%u stopped!\n",
+ 	       KAL_GET_CURRENT_THREAD_NAME(), KAL_GET_CURRENT_THREAD_ID());
+ 
++	complete(&prGlueInfo->rRxHaltComp);
+ #if CFG_CHIP_RESET_HANG
+ 	while (fgIsResetHangState == SER_L0_HANG_RST_HANG) {
+ 		kalMsleep(SER_L0_HANG_LOG_TIME_INTERVAL);
+@@ -4467,7 +4467,6 @@
+ 	/* remove pending oid */
+ 	wlanReleasePendingOid(prGlueInfo->prAdapter, 0);
+ 
+-	complete(&prGlueInfo->rHaltComp);
+ #if defined(CONFIG_ANDROID) && (CFG_ENABLE_WAKE_LOCK)
+ 	if (KAL_WAKE_LOCK_ACTIVE(prGlueInfo->prAdapter,
+ 				 prTxThreadWakeLock))
+@@ -4479,6 +4478,7 @@
+ 	DBGLOG(INIT, TRACE, "%s:%u stopped!\n",
+ 	       KAL_GET_CURRENT_THREAD_NAME(), KAL_GET_CURRENT_THREAD_ID());
+ 
++	complete(&prGlueInfo->rHaltComp);
+ #if CFG_CHIP_RESET_HANG
+ 	while (fgIsResetHangState == SER_L0_HANG_RST_HANG) {
+ 		kalMsleep(SER_L0_HANG_LOG_TIME_INTERVAL);
+@@ -6144,42 +6144,28 @@
+ 		  IN uint32_t u4MaxNumOfAddr, OUT uint8_t *pucIpv4Addrs,
+ 		  OUT uint32_t *pu4NumOfIpv4Addr)
+ {
+-	uint32_t u4NumIPv4 = 0;
+-	uint32_t u4AddrLen = IPV4_ADDR_LEN;
+-	struct in_ifaddr *prIfa;
+-
+-	/* 4 <1> Sanity check of netDevice */
+-	if (!prDev || !(prDev->ip_ptr)
+-	    || !((struct in_device *)(prDev->ip_ptr))->ifa_list) {
+-		DBGLOG(INIT, INFO,
+-		       "IPv4 address is not available for dev(0x%p)\n", prDev);
+-
+-		*pu4NumOfIpv4Addr = 0;
+-		return FALSE;
+-	}
+-
+-	prIfa = ((struct in_device *)(prDev->ip_ptr))->ifa_list;
+-
+-	/* 4 <2> copy the IPv4 address */
+-	while ((u4NumIPv4 < u4MaxNumOfAddr) && prIfa) {
+-		kalMemCopy(&pucIpv4Addrs[u4NumIPv4 * u4AddrLen],
+-			&prIfa->ifa_local, u4AddrLen);
+-		kalMemCopy(&pucIpv4Addrs[(u4NumIPv4+1) * u4AddrLen],
+-			&prIfa->ifa_mask, u4AddrLen);
+-		prIfa = prIfa->ifa_next;
+-
+-		DBGLOG(INIT, INFO,
+-			"IPv4 addr [%u][" IPV4STR "] mask [" IPV4STR "]\n",
+-			u4NumIPv4,
+-			IPV4TOSTR(&pucIpv4Addrs[u4NumIPv4*u4AddrLen]),
+-			IPV4TOSTR(&pucIpv4Addrs[(u4NumIPv4+1)*u4AddrLen]));
++	struct in_device *idev;
++	struct in_ifaddr *ifa;
++	uint32_t n = 0;
++
++	rcu_read_lock();
++	idev = prDev ? __in_dev_get_rcu(prDev) : NULL;
++	if (idev) {
++		in_dev_for_each_ifa_rcu(ifa, idev) {
++			uint8_t *dst;
+ 
+-		u4NumIPv4++;
++			if (n >= u4MaxNumOfAddr)
++				break;
++			dst = pucIpv4Addrs + 2 * n * IPV4_ADDR_LEN;
++			kalMemCopy(dst, &ifa->ifa_local, IPV4_ADDR_LEN);
++			kalMemCopy(dst + IPV4_ADDR_LEN, &ifa->ifa_mask,
++				   IPV4_ADDR_LEN);
++			n++;
++		}
+ 	}
+-
+-	*pu4NumOfIpv4Addr = u4NumIPv4;
+-
+-	return TRUE;
++	rcu_read_unlock();
++	*pu4NumOfIpv4Addr = n;
++	return n != 0;
+ }
+ 
+ #if IS_ENABLED(CONFIG_IPV6)
+@@ -6188,37 +6174,26 @@
+ 		  IN uint32_t u4MaxNumOfAddr, OUT uint8_t *pucIpv6Addrs,
+ 		  OUT uint32_t *pu4NumOfIpv6Addr)
+ {
+-	uint32_t u4NumIPv6 = 0;
+-	uint32_t u4AddrLen = IPV6_ADDR_LEN;
+-	struct inet6_ifaddr *prIfa;
+-
+-	/* 4 <1> Sanity check of netDevice */
+-	if (!prDev || !(prDev->ip6_ptr)) {
+-		DBGLOG(INIT, INFO,
+-		       "IPv6 address is not available for dev(0x%p)\n", prDev);
+-
+-		*pu4NumOfIpv6Addr = 0;
+-		return FALSE;
+-	}
+-
+-
+-	/* 4 <2> copy the IPv6 address */
+-	LIST_FOR_EACH_IPV6_ADDR(prIfa, prDev->ip6_ptr) {
+-		kalMemCopy(&pucIpv6Addrs[u4NumIPv6 * u4AddrLen],
+-			   &prIfa->addr, u4AddrLen);
+-
+-		DBGLOG(INIT, INFO,
+-		       "IPv6 addr [%u][" IPV6STR "]\n", u4NumIPv6,
+-		       IPV6TOSTR(&pucIpv6Addrs[u4NumIPv6 * u4AddrLen]));
+-
+-		if ((u4NumIPv6 + 1) >= u4MaxNumOfAddr)
+-			break;
+-		u4NumIPv6++;
+-	}
+-
+-	*pu4NumOfIpv6Addr = u4NumIPv6;
+-
+-	return TRUE;
++	struct inet6_dev *idev;
++	struct inet6_ifaddr *ifa;
++	uint32_t n = 0;
++
++	rcu_read_lock();
++	idev = prDev ? rcu_dereference(prDev->ip6_ptr) : NULL;
++	if (idev) {
++		read_lock_bh(&idev->lock);
++		list_for_each_entry(ifa, &idev->addr_list, if_list) {
++			if (n >= u4MaxNumOfAddr)
++				break;
++			kalMemCopy(pucIpv6Addrs + n * IPV6_ADDR_LEN,
++				   &ifa->addr, IPV6_ADDR_LEN);
++			n++;
++		}
++		read_unlock_bh(&idev->lock);
++	}
++	rcu_read_unlock();
++	*pu4NumOfIpv6Addr = n;
++	return n != 0;
+ }
+ #endif /* IS_ENABLED(CONFIG_IPV6) */
+ 
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/platform.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/platform.c
+@@ -197,7 +197,8 @@
+ 		return NOTIFY_DONE;
+ 	}
+ 
+-	if (prGlueInfo->fgIsInSuspendMode == FALSE) {
++	if (!READ_ONCE(prGlueInfo->u4ReadyFlag) ||
++	    !READ_ONCE(prGlueInfo->fgIsInSuspendMode)) {
+ 		/* DBGLOG(REQ, INFO,
+ 		 *  ("netdev_event: MEDIA_STATE_DISCONNECTED. (%d)\n",
+ 		 * prGlueInfo->eParamMediaStateIndicated));
+@@ -673,7 +674,9 @@
+ 	}
+ 
+ 	DBGLOG(REQ, TRACE, "%s's new state: %lu %s.\n",
+-			dev->name, state, apucDebugNetdevState[state]);
++			dev->name, state,
++			state < ARRAY_SIZE(apucDebugNetdevState) ?
++			(const char *)apucDebugNetdevState[state] : "unknown");
+ 
+ 	return NOTIFY_DONE;
+ }
