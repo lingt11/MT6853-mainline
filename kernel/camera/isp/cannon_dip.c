@@ -5,6 +5,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/iommu.h>
+#include <linux/scatterlist.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/of_address.h>
@@ -194,8 +195,40 @@ static void dip_free_buffer(struct cannon_dip *dip, struct dip_buffer *buf)
 	*buf = (struct dip_buffer){};
 }
 
+/* Check the whole coherent allocation, including the guard, once at
+ * allocation time. LARB traffic alone cannot identify the backing pages.
+ */
+static int dip_check_mapping(struct device *dev, const struct dip_buffer *buf)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct sg_page_iter iter;
+	struct sg_table table;
+	size_t off = 0;
+	int ret;
+
+	if (!domain || !IS_ALIGNED(buf->dma, PAGE_SIZE))
+		return -EINVAL;
+	ret = dma_get_sgtable(dev, &table, buf->cpu, buf->dma, buf->size);
+	if (ret)
+		return ret;
+
+	for_each_sgtable_page(&table, &iter, 0) {
+		if (off >= buf->size ||
+		    iommu_iova_to_phys(domain, buf->dma + off) !=
+		    page_to_phys(sg_page_iter_page(&iter))) {
+			ret = -EFAULT;
+			break;
+		}
+		off += PAGE_SIZE;
+	}
+	sg_free_table(&table);
+	return off < buf->size ? -EFAULT : ret;
+}
+
 static int dip_alloc_buffer(struct cannon_dip *dip, struct dip_buffer *buf, size_t size)
 {
+	int ret;
+
 	if (buf->cpu)
 		return -EBUSY;
 	/* Reserve a trailing overrun detector outside the visible planes. */
@@ -208,7 +241,10 @@ static int dip_alloc_buffer(struct cannon_dip *dip, struct dip_buffer *buf, size
 		dip_free_buffer(dip, buf);
 		return -ERANGE;
 	}
-	return 0;
+	ret = dip_check_mapping(dip->dev, buf);
+	if (ret)
+		dip_free_buffer(dip, buf);
+	return ret;
 }
 
 /* Validate both rows and the last accessed byte of each tile. An
