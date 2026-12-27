@@ -3,7 +3,7 @@
 仅用于已核对的 Cannon 板型。部署前先按下文准备 BMI220 固件。GPIO99/100 原为 SCP I²C0。当前系统没有启动 SCP，使用硬件 I²C1 接管该总线。启用 SCP 或其他总线控制器前必须移除此配置并重启，禁止两个主机同时驱动这组引脚。
 
 - 0x46 的产品 ID 为 0x51，按 STK3335 兼容器件接入 stk3310。提供 in_illuminance_raw 和 in_proximity_raw。接近值未经距离标定。驱动上电后持续开启两项测量，未配置中断。
-- 0x0c 的标识为 48 0c，使用 ak8975 驱动的 AK09918 支持。提供 in_magn_{x,y,z}_raw。使用原有常供电和默认坐标矩阵，尚未校准机身方向和磁偏差。
+- 0x0c 的标识为 48 0c，使用 ak8975 驱动的 AK09918 支持。保留原有总线名称，使用 IIO 的 `label=ak09918` 识别。三轴 `in_magn_{x,y,z}_raw` 乘对应的 `scale` 得到高斯，乘 0.15 得到微特斯拉。芯片内部已调整灵敏度，跳过 AK09912 的熔丝校正。缓冲采样连续读取至 ST2，丢弃磁场溢出样本。使用原有常供电和默认坐标矩阵，尚未校准机身方向和磁偏差。
 
 当目标内核未编入 IIO 时，使用以下外置构建方式。运行 bash kernel/sensors/build.sh /path/to/linux 从同一份已编译内核源码构建外置模块。将 kernel/sensors/build 中的 ko 放到手机对应内核的 /usr/lib/modules/$(uname -r)/extra/cannon-sensors/，运行 depmod -a。同步更新 kernel/audio/amp 下的 cannon_audio_amp.ko 到 extra 目录，再运行 depmod -a。请勿并行加载多个控制同一组引脚的覆盖层。
 

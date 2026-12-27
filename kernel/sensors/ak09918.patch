@@ -1,0 +1,70 @@
+--- ak8975.c
++++ ak8975.c
+@@ -197,4 +197,10 @@
+ 
+ /* Compatible Asahi Kasei Compass parts */
++/* AK09918 applies sensitivity adjustment internally: 0.15 uT/LSB. */
++static long ak09918_raw_to_gauss(u16 unused)
++{
++	return 1500;
++}
++
+ enum asahi_compass_chipset {
+ 	AK8975,
+@@ -379,5 +385,5 @@
+ 		 */
+ 		.type = AK09918,
+-		.raw_to_gauss = ak09912_raw_to_gauss,
++		.raw_to_gauss = ak09918_raw_to_gauss,
+ 		.range = 32752,
+ 		.ctrl_regs = {
+@@ -612,4 +618,8 @@
+ 	int ret;
+ 
++	/* AK09918 has no fuse ROM access mode or ASA registers. */
++	if (data->def->type == AK09918)
++		goto power_down;
++
+ 	/* Write the fused rom access mode. */
+ 	ret = ak8975_set_mode(data, FUSE_ROM);
+@@ -627,5 +637,5 @@
+ 		return dev_err_probe(dev, -EIO, "Error reading asa data\n");
+ 
+-	/* After reading fuse ROM data set power-down mode */
++power_down:
+ 	ret = ak8975_set_mode(data, POWER_DOWN);
+ 	if (ret < 0)
+@@ -864,5 +874,7 @@
+ 	const struct ak_def *def = data->def;
+ 	int ret;
+-	__le16 fval[3];
++	/* HXL through ST2, including the intervening TMPS byte. */
++	__le16 fval[4];
++	int bytes = def->type == AK09918 ? 8 : 6;
+ 
+ 	mutex_lock(&data->lock);
+@@ -878,10 +890,15 @@
+ 	ret = i2c_smbus_read_i2c_block_data_or_emulated(client,
+ 							def->data_regs[0],
+-							sizeof(fval),
++							bytes,
+ 							(u8 *)fval);
+ 	if (ret < 0)
+ 		goto unlock;
+-	if (ret != sizeof(fval))
++	if (ret != bytes)
+ 		goto unlock;
++	/* Reading ST2 releases the sample lock. Discard overflow samples. */
++	if (def->type == AK09918 && (((u8 *)fval)[7] & def->ctrl_masks[ST2_HOFL])) {
++		mutex_unlock(&data->lock);
++		return;
++	}
+ 
+ 	mutex_unlock(&data->lock);
+@@ -1042,4 +1059,6 @@
+ 	indio_dev->modes = INDIO_DIRECT_MODE;
+ 	indio_dev->name = name;
++	if (data->def->type == AK09918)
++		indio_dev->label = "ak09918";
+ 
+ 	ret = devm_iio_triggered_buffer_setup(dev, indio_dev, NULL,
