@@ -108,51 +108,112 @@ static const u8 aw87359_drcv_cfg[] = {
 };
 
 static DEFINE_MUTEX(amp_lock);
-static int active_mode = -1;
+static int mode;
+static bool speaker_on, receiver_on;
+module_param(speaker_on, bool, 0444);
+module_param(receiver_on, bool, 0444);
 
-int cannon_receiver_mode(int mode);
-int cannon_receiver_mode(int mode)
+extern int cannon_amp_attach(int (*set)(unsigned int, bool));
+static typeof(&cannon_amp_attach) attach;
+
+static int receiver_program(int profile)
 {
-    const u8 *cfg = mode ? aw87359_drcv_cfg : aw87359_dspk_cfg;
+    const u8 *cfg = profile ? aw87359_drcv_cfg : aw87359_dspk_cfg;
     u8 id;
-    int i, ret = 0;
+    int i;
 
     static_assert(sizeof(aw87359_drcv_cfg) == sizeof(aw87359_dspk_cfg));
-    mutex_lock(&amp_lock);
-    if (mode < 0) {
-        ret = active_mode < 0 ? -EIO : active_mode;
-        goto out;
-    }
-    if (mode == active_mode)
-        goto out;
-    if (mode > 1 || !pio) {
-        ret = -ENODEV;
-        goto out;
-    }
     for (i = 0; i < 5; i++) {
         if (!aw_read_addr(AW87359_ADDR, 0, &id) && id == 0x59)
             break;
         usleep_range(2000, 2500);
     }
-    if (i == 5) {
-        ret = -ENODEV;
-        goto out;
-    }
+    if (i == 5)
+        return -ENODEV;
     for (i = 0; i < sizeof(aw87359_dspk_cfg); i += 2) {
         if (aw_write_addr(AW87359_ADDR, cfg[i], cfg[i + 1])) {
             aw_write_addr(AW87359_ADDR, 1, 0);
-            active_mode = -1;
-            ret = -EIO;
-            goto out;
+            return -EIO;
         }
     }
-    active_mode = mode;
-    ret = 1;
-out:
+    return 0;
+}
+
+int cannon_receiver_mode(int profile);
+int cannon_receiver_mode(int profile)
+{
+    int ret = 0;
+
+    mutex_lock(&amp_lock);
+    if (profile < 0) {
+        ret = mode;
+    } else if (profile > 1) {
+        ret = -EINVAL;
+    } else if (profile != mode) {
+        if (receiver_on)
+            ret = receiver_program(profile);
+        if (!ret) {
+            mode = profile;
+            ret = 1;
+        } else {
+            receiver_on = false;
+        }
+    }
     mutex_unlock(&amp_lock);
     return ret;
 }
 EXPORT_SYMBOL_GPL(cannon_receiver_mode);
+
+static int speaker_start(void)
+{
+    u8 id;
+    int i;
+
+    set_out(PIN_RST, 0);
+    msleep(5);
+    set_out(PIN_RST, 1);
+    msleep(5);
+    if (aw_write(0x64, 0x2c))
+        goto fail;
+    msleep(2);
+    if (aw_read(0, &id) || id != 0x59)
+        goto fail;
+    for (i = 0; i < ARRAY_SIZE(aw87519_kspk_cfg); i += 2)
+        if (aw_write(aw87519_kspk_cfg[i], aw87519_kspk_cfg[i + 1]))
+            goto fail;
+    return 0;
+fail:
+    set_out(PIN_RST, 0);
+    return -EIO;
+}
+
+static int amp_power(unsigned int id, bool on)
+{
+    int ret = 0;
+
+    mutex_lock(&amp_lock);
+    if (id == 0) {
+        if (!on)
+            set_out(PIN_RST, 0);
+        else if (!speaker_on)
+            ret = speaker_start();
+        speaker_on = on && !ret;
+    } else if (id == 1) {
+        if (!on)
+            ret = aw_write_addr(AW87359_ADDR, 1, 0);
+        else if (!receiver_on)
+            ret = receiver_program(mode);
+        if (!ret)
+            receiver_on = on;
+    } else {
+        ret = -EINVAL;
+    }
+    mutex_unlock(&amp_lock);
+    if (ret)
+        pr_err_ratelimited("cannon_amp: output %u power %d failed: %d\n",
+                           id, on, ret);
+    return ret;
+}
 
 static int __init cannon_amp_init(void)
 {
@@ -161,7 +222,7 @@ static int __init cannon_amp_init(void)
     int (*pmic_r)(u16) = NULL;
     int (*pmic_w)(u16, u16) = NULL;
     int v, retw;
-    u8 id = 0;
+
 
     pmic_r = symbol_get(cannon_pmic_read16);
     pmic_w = symbol_get(cannon_pmic_write16);
@@ -169,7 +230,7 @@ static int __init cannon_amp_init(void)
         pr_info("cannon_amp: pmic id=%04x hwcid=%04x\n", pmic_r(0x0000), pmic_r(0x0008));
         v = pmic_r(VAUD18_CON0);
         pr_info("cannon_amp: VAUD18_CON0=%04x\n", v);
-        retw = pmic_w(VAUD18_CON0, (u16)((v < 0 ? 0 : v) | 1));
+        retw = v < 0 ? v : (v & 1) ? 0 : pmic_w(VAUD18_CON0, v | 1);
         v = pmic_r(VAUD18_CON0);
         pr_info("cannon_amp: VAUD18 write=%d now %04x\n", retw, v);
     }
@@ -204,40 +265,34 @@ static int __init cannon_amp_init(void)
     pin_mode(PIN_RST, 0x410, 0, 4 * (PIN_RST - 136));
     set_dir(PIN_RST, 1);
 
-    set_out(PIN_RST, 0); msleep(5);
-    set_out(PIN_RST, 1); msleep(5);
-
-    if (aw_write(0x64, 0x2c))
-        pr_err("cannon_amp: i2c wake write failed\n");
-    msleep(2);
-    if (!aw_read(0x00, &id))
-        pr_info("cannon_amp: AW87519 chip id 0x%02x\n", id);
-    else
-        pr_err("cannon_amp: AW87519 probe failed\n");
-
-    for (i = 0; i < ARRAY_SIZE(aw87519_kspk_cfg); i += 2) {
-        if (aw_write(aw87519_kspk_cfg[i], aw87519_kspk_cfg[i + 1])) {
-            pr_err("cannon_amp: write 0x%02x=0x%02x failed\n", aw87519_kspk_cfg[i], aw87519_kspk_cfg[i + 1]);
-            ret = -EIO;
-            break;
-        }
+    /* VAUD18 is shared with the jack detector. Only gate the two PAs. */
+    set_out(PIN_RST, 0);
+    ret = amp_power(1, false);
+    if (ret)
+        goto fail;
+    attach = symbol_get(cannon_amp_attach);
+    if (!attach) {
+        ret = -ENODEV;
+        goto fail;
     }
-    pr_info("cannon_amp: AW87519 speaker config %s\n", ret ? "failed" : "done");
-
-    if (cannon_receiver_mode(0) < 0)
-        pr_warn("cannon_amp: AW87359 speaker setup failed\n");
-    {
-        u8 r1 = 0, r2 = 0, r6 = 0, r9 = 0, r64 = 0, r69 = 0;
-        aw_read(0x01, &r1); aw_read(0x02, &r2); aw_read(0x06, &r6);
-        aw_read(0x09, &r9); aw_read(0x64, &r64); aw_read(0x69, &r69);
-        pr_info("cannon_amp: regs 01=%02x 02=%02x 06=%02x 09=%02x 64=%02x 69=%02x\n",
-                r1, r2, r6, r9, r64, r69);
-    }
-    return 0;
+    ret = attach(amp_power);
+    if (!ret)
+        return 0;
+    symbol_put(cannon_amp_attach);
+    amp_power(0, false);
+    amp_power(1, false);
+fail:
+    i2c_put_adapter(amp_bus);
+    iounmap(pio);
+    return ret;
 }
 
 static void __exit cannon_amp_exit(void)
 {
+    attach(NULL);
+    symbol_put(cannon_amp_attach);
+    amp_power(0, false);
+    amp_power(1, false);
     if (amp_bus)
         i2c_put_adapter(amp_bus);
     if (pio) {

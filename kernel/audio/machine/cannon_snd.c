@@ -262,10 +262,60 @@ static struct snd_soc_dai_link cannon_dai_links[] = {
     },
 };
 
+/* The card is registered before its I2C amplifiers on Cannon. Remember
+ * DAPM requests until the amplifier module is ready, including late probe.
+ */
+static DEFINE_MUTEX(route_lock);
+static bool wanted[2];
+static int (*amp_switch)(unsigned int, bool);
+
+int cannon_amp_attach(int (*set)(unsigned int, bool));
+int cannon_amp_attach(int (*set)(unsigned int, bool))
+{
+    int ret = 0;
+
+    mutex_lock(&route_lock);
+    if (set && amp_switch) {
+        ret = -EBUSY;
+        goto out;
+    }
+    amp_switch = set;
+    if (set) {
+        for (unsigned int i = 0; i < ARRAY_SIZE(wanted); i++) {
+            if (!wanted[i])
+                continue;
+            ret = set(i, true);
+            if (ret) {
+                amp_switch = NULL;
+                break;
+            }
+        }
+    }
+out:
+    mutex_unlock(&route_lock);
+    return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_amp_attach);
+
+static int amp_event(struct snd_soc_dapm_widget *w,
+                     struct snd_kcontrol *k, int event)
+{
+    unsigned int id = !strcmp(w->name, "Ext_Receiver_Amp");
+    bool on = event == SND_SOC_DAPM_POST_PMU;
+    int ret = 0;
+
+    mutex_lock(&route_lock);
+    wanted[id] = on;
+    if (amp_switch)
+        ret = amp_switch(id, on);
+    mutex_unlock(&route_lock);
+    return ret;
+}
+
 static const struct snd_soc_dapm_widget cannon_widgets[] = {
     SND_SOC_DAPM_HP("Headphone Jack", NULL),
-    SND_SOC_DAPM_SPK("Ext_Speaker_Amp", NULL),
-    SND_SOC_DAPM_SPK("Ext_Receiver_Amp", NULL),
+    SND_SOC_DAPM_SPK("Ext_Speaker_Amp", amp_event),
+    SND_SOC_DAPM_SPK("Ext_Receiver_Amp", amp_event),
 };
 
 static const struct snd_soc_dapm_route cannon_routes[] = {

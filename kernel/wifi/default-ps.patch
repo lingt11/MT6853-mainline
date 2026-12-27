@@ -1,0 +1,12 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+@@ -2383,7 +2383,8 @@
+ 	prWiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+ 	prWiphy->cipher_suites = (const u32 *)mtk_cipher_suites;
+ 	prWiphy->n_cipher_suites = ARRAY_SIZE(mtk_cipher_suites);
+-	prWiphy->flags = WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL
++	prWiphy->flags = (prWiphy->flags & WIPHY_FLAG_PS_ON_BY_DEFAULT)
++			| WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL
+ 			| u4SupportSchedScanFlag;
+ 
+ #if (CFG_SUPPORT_ROAMING == 1)
