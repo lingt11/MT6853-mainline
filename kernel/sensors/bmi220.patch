@@ -1,22 +1,64 @@
 --- bmi270_core.c
 +++ bmi270_core.c
-@@ -161,4 +161,8 @@
+@@ -161,4 +161,12 @@
  	struct mutex mutex;
  	bool steps_enabled;
++	struct delayed_work step_work;
++	bool step_events, step_stopped;
++	u16 step_last;
++	unsigned int step_interval, step_pending;
 +	struct delayed_work drain;
 +	unsigned long interval;
 +	unsigned int period_ns;
 +	s64 last_ns;
  
  	/*
-@@ -859,4 +863,6 @@
+@@ -433,5 +441,7 @@
+ 
+ 	guard(mutex)(&data->mutex);
+-	if (data->steps_enabled)
++	if (val != 0 && val != 1)
++		return -EINVAL;
++	if (data->steps_enabled == !!val)
+ 		return 0;
+ 
+@@ -443,5 +453,9 @@
+ 		return ret;
+ 
+-	data->steps_enabled = true;
++	WRITE_ONCE(data->steps_enabled, !!val);
++	if (!val && data->step_events) {
++		data->step_events = false;
++		cancel_delayed_work(&data->step_work);
++	}
+ 	return 0;
+ }
+@@ -457,7 +471,9 @@
+ 		return ret;
+ 
+-	*val = sign_extend32(le16_to_cpu(steps_count), 15);
++	*val = le16_to_cpu(steps_count);
+ 	return IIO_VAL_INT;
+ }
++
++#include "bmi220-steps.inc"
+ 
+ static int bmi270_int_map_reg(enum bmi270_irq_pin pin)
+@@ -478,4 +494,6 @@
+ 
+ 	guard(mutex)(&data->mutex);
++	if (!data->trig)
++		return step_events_set(data, state);
+ 	if (!data->steps_enabled)
+ 		return -EINVAL;
+@@ -859,4 +877,6 @@
  }
  
 +#include "bmi220-fifo.inc"
 +
  static int bmi270_get_data(struct bmi270_data *data, int chan_type, int axis,
  			   int *val)
-@@ -882,5 +888,12 @@
+@@ -882,5 +902,12 @@
  	guard(mutex)(&data->mutex);
  
 +	if (chan_type == IIO_ANGL_VEL && !data->trig) {
@@ -29,7 +71,55 @@
 +		ret = gyro_set(data, false) ?: ret;
  	if (ret)
  		return ret;
-@@ -1557,5 +1570,6 @@
+@@ -922,5 +949,5 @@
+ 		return ret ? ret : IIO_VAL_INT_PLUS_MICRO;
+ 	case IIO_CHAN_INFO_ENABLE:
+-		*val = data->steps_enabled ? 1 : 0;
++		*val = READ_ONCE(data->steps_enabled);
+ 		return IIO_VAL_INT;
+ 	default:
+@@ -952,8 +979,9 @@
+ 		return bmi270_enable_steps(data, val);
+ 	case IIO_CHAN_INFO_PROCESSED: {
++		guard(mutex)(&data->mutex);
+ 		if (val || !data->steps_enabled)
+ 			return -EINVAL;
+-
+-		guard(mutex)(&data->mutex);
++		if (data->step_events)
++			return -EBUSY;
+ 		/* Clear step counter value */
+ 		return bmi270_update_feature_reg(data, BMI270_SC_26_REG,
+@@ -1070,4 +1098,6 @@
+ 	guard(mutex)(&data->mutex);
+ 
++	if (!data->trig && chan->type == IIO_STEPS)
++		return data->step_events;
+ 	reg = bmi270_int_map_reg(data->irq_pin);
+ 	if (reg < 0)
+@@ -1133,4 +1163,12 @@
+ 
+ 	if (type == IIO_EV_TYPE_CHANGE) {
++		if (!data->trig) {
++			if (val < 1 || val > U16_MAX || val2)
++				return -EINVAL;
++			if (data->step_events)
++				return -EBUSY;
++			data->step_interval = val;
++			return 0;
++		}
+ 		if (!in_range(val, 0, BMI270_STEP_COUNTER_MAX + 1))
+ 			return -EINVAL;
+@@ -1191,4 +1229,8 @@
+ 
+ 	if (type == IIO_EV_TYPE_CHANGE) {
++		if (!data->trig) {
++			*val = data->step_interval;
++			return IIO_VAL_INT;
++		}
+ 		ret = bmi270_read_feature_reg(data, BMI270_SC_26_REG, &regval);
+ 		if (ret)
+@@ -1557,5 +1599,6 @@
  		return dev_err_probe(dev, ret, "Failed to enable accelerometer and gyroscope");
  
 -	ret = regmap_set_bits(regmap, BMI270_ACC_CONF_REG,
@@ -37,7 +127,7 @@
 +				   BMI270_ACC_CONF_ODR_MSK | BMI270_ACC_CONF_BWP_MSK,
  			      FIELD_PREP(BMI270_ACC_CONF_ODR_MSK,
  					 BMI270_ACC_CONF_ODR_100HZ) |
-@@ -1565,7 +1579,8 @@
+@@ -1565,7 +1608,8 @@
  		return dev_err_probe(dev, ret, "Failed to configure accelerometer");
  
 -	ret = regmap_set_bits(regmap, BMI270_GYR_CONF_REG,
@@ -48,12 +138,14 @@
 +					 BMI270_ACC_CONF_ODR_100HZ) |
  			      FIELD_PREP(BMI270_GYR_CONF_BWP_MSK,
  					 BMI270_GYR_CONF_BWP_NORMAL_MODE));
-@@ -1631,5 +1646,14 @@
+@@ -1631,5 +1675,16 @@
  		return ret;
  
 -	ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
 +	if (!data->trig) {
 +		indio_dev->available_scan_masks = fifo_masks;
++		data->step_interval = 1;
++		INIT_DELAYED_WORK(&data->step_work, step_poll);
 +		INIT_DELAYED_WORK(&data->drain, fifo_drain);
 +		ret = regmap_clear_bits(regmap, BMI270_PWR_CTRL_REG,
 +					BMI270_PWR_CTRL_AUX_EN_MSK | BMI270_PWR_CTRL_GYR_EN_MSK);
@@ -64,3 +156,13 @@
 +		ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
  					      iio_pollfunc_store_time,
  					      bmi270_trigger_handler, NULL);
+@@ -1637,5 +1692,8 @@
+ 		return ret;
+ 
+-	return devm_iio_device_register(dev, indio_dev);
++	ret = devm_iio_device_register(dev, indio_dev);
++	if (ret || data->trig)
++		return ret;
++	return devm_add_action_or_reset(dev, step_stop, data);
+ }
+ EXPORT_SYMBOL_NS_GPL(bmi270_core_probe, "IIO_BMI270");
