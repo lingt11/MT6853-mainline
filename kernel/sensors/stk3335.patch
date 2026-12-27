@@ -1,0 +1,146 @@
+--- stk3310.c
++++ stk3310.c
+@@ -15,6 +15,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#include <linux/workqueue.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
++#include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+@@ -135,5 +137,15 @@
+ };
+ 
++struct stk_edge {
++	u16 low, high, last;
++	unsigned int enabled;
++	bool valid;
++};
++
+ struct stk3310_data {
++	struct delayed_work poll;
++	struct stk_edge edge[2];
++	bool poll_stopped;
++	bool soft_events;
+ 	struct i2c_client *client;
+ 	struct mutex lock;
+@@ -312,4 +324,6 @@
+ }
+ 
++#include "stk-events.inc"
++
+ static int stk3310_read_event(struct iio_dev *indio_dev,
+ 			      const struct iio_chan_spec *chan,
+@@ -323,4 +337,12 @@
+ 	int ret;
+ 	struct stk3310_data *data = iio_priv(indio_dev);
++
++	if (data->soft_events) {
++		struct stk_edge *e = &data->edge[chan->type == IIO_PROXIMITY];
++
++		guard(mutex)(&data->lock);
++		*val = dir == IIO_EV_DIR_RISING ? e->high : e->low;
++		return IIO_VAL_INT;
++	}
+ 
+ 	if (info != IIO_EV_INFO_VALUE)
+@@ -361,4 +383,18 @@
+ 	struct i2c_client *client = data->client;
+ 
++	if (data->soft_events) {
++		struct stk_edge *e = &data->edge[chan->type == IIO_PROXIMITY];
++
++		guard(mutex)(&data->lock);
++		if (val < 0 || val > U16_MAX || val2)
++			return -EINVAL;
++		if (dir == IIO_EV_DIR_RISING)
++			e->high = val;
++		else
++			e->low = val;
++		e->valid = false;
++		return 0;
++	}
++
+ 	ret = regmap_field_read(data->reg_ps_gain, &index);
+ 	if (ret < 0)
+@@ -399,4 +435,11 @@
+ 	struct stk3310_data *data = iio_priv(indio_dev);
+ 
++	if (data->soft_events) {
++		struct stk_edge *e = &data->edge[chan->type == IIO_PROXIMITY];
++
++		guard(mutex)(&data->lock);
++		return !!(e->enabled & BIT(dir));
++	}
++
+ 	ret = regmap_field_read(data->reg_int_ps, &event_val);
+ 	if (ret < 0)
+@@ -415,4 +458,23 @@
+ 	struct stk3310_data *data = iio_priv(indio_dev);
+ 	struct i2c_client *client = data->client;
++
++	if (data->soft_events) {
++		struct stk_edge *e = &data->edge[chan->type == IIO_PROXIMITY];
++
++		guard(mutex)(&data->lock);
++		if (data->poll_stopped)
++			return -ENODEV;
++		if (!e->enabled)
++			e->valid = false;
++		if (state)
++			e->enabled |= BIT(dir);
++		else
++			e->enabled &= ~BIT(dir);
++		if (stk_poll_active(data))
++			queue_delayed_work(system_freezable_wq, &data->poll, 0);
++		else
++			cancel_delayed_work(&data->poll);
++		return 0;
++	}
+ 
+ 	/* Set INT_PS value */
+@@ -619,4 +681,9 @@
+ 	}
+ 
++	if (data->soft_events) {
++		data->ps_thdh = STK3310_PS_MAX_VAL;
++		return regmap_field_write(data->reg_int_ps, 0);
++	}
++
+ 	/* Enable PS interrupts */
+ 	ret = regmap_field_write(data->reg_int_ps, STK3310_PSINT_EN);
+@@ -759,4 +826,21 @@
+ 	indio_dev->num_channels = chip_info->num_channels;
+ 
++	if (client->irq <= 0 && of_device_is_compatible(dev->of_node, "sensortek,stk3335")) {
++		struct iio_chan_spec *channels;
++
++		channels = devm_kmemdup(dev, stk3310_channels,
++					sizeof(stk3310_channels), GFP_KERNEL);
++		if (!channels)
++			return -ENOMEM;
++		channels[0].event_spec = stk3310_events;
++		channels[0].num_event_specs = ARRAY_SIZE(stk3310_events);
++		indio_dev->channels = channels;
++		indio_dev->num_channels = ARRAY_SIZE(stk3310_channels);
++		indio_dev->label = "stk3335";
++		data->soft_events = true;
++		data->edge[0].high = data->edge[1].high = U16_MAX;
++		INIT_DELAYED_WORK(&data->poll, stk_poll_events);
++	}
++
+ 	ret = stk3310_init(indio_dev);
+ 	if (ret < 0)
+@@ -791,4 +875,11 @@
+ 	struct iio_dev *indio_dev = i2c_get_clientdata(client);
+ 
++	struct stk3310_data *data = iio_priv(indio_dev);
++
++	if (data->soft_events) {
++		scoped_guard(mutex, &data->lock)
++			data->poll_stopped = true;
++		cancel_delayed_work_sync(&data->poll);
++	}
+ 	iio_device_unregister(indio_dev);
+ 	stk3310_set_state(iio_priv(indio_dev), STK3310_STATE_STANDBY);

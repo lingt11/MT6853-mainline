@@ -14,6 +14,8 @@ cp "$here/bmi220-fifo.inc" .
 patch -s -p0 < "$here/bmi220.patch"
 cp "$src"/{iio_core*.h,industrialio-{core,event,buffer,trigger}.c,inkern.c,buffer/{industrialio-triggered-buffer,kfifo_buf}.c,magnetometer/ak8975.c,light/stk3310.c} .
 patch -s -p0 < "$here/ak09918.patch"
+cp "$here/stk-events.inc" .
+patch -s -p0 < "$here/stk3335.patch"
 make -s -j6 -C "$k" M="$PWD" ARCH=arm64 LLVM=1 modules
 mapfile -t modules < <(sed "s/\\.o$/.ko/" modules.order)
 sha256sum "${modules[@]}" > SHA256SUMS
