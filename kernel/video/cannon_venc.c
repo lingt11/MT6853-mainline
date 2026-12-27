@@ -943,6 +943,8 @@ static int enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 	else {
 		f->pixelformat = enc->fourcc;
 		f->flags = V4L2_FMT_FLAG_COMPRESSED;
+		if (enc->decode && (enc->hevc || enc->vp8 || enc->vp9))
+			f->flags |= V4L2_FMT_FLAG_DYN_RESOLUTION;
 	}
 	return 0;
 }
@@ -1013,6 +1015,52 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 	f->discrete.width = enc->pool.width;
 	f->discrete.height = enc->pool.height;
 	return 0;
+}
+
+static const struct v4l2_fract enc_period = { 1, 30 };
+
+static int enum_intervals(struct file *file, void *priv,
+			  struct v4l2_frmivalenum *iv)
+{
+	unsigned int i;
+
+	if (iv->index || (iv->pixel_format != V4L2_PIX_FMT_NV12 &&
+			  iv->pixel_format != V4L2_PIX_FMT_H264 &&
+			  iv->pixel_format != V4L2_PIX_FMT_HEVC))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(profiles); i++) {
+		if (profiles[i].width != iv->width || profiles[i].height != iv->height)
+			continue;
+		iv->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+		iv->discrete = enc_period;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* The converter writes tightly packed NV12 without coded-frame padding.
+ * Use the same dimensions as G_FMT, including after SOURCE_CHANGE.
+ */
+static int dec_selection(struct file *file, void *priv, struct v4l2_selection *sel)
+{
+	struct cannon_enc *enc = video_drvdata(file);
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+	switch (sel->target) {
+	case V4L2_SEL_TGT_COMPOSE:
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+	case V4L2_SEL_TGT_COMPOSE_PADDED:
+		sel->r = (struct v4l2_rect) {
+			.width = enc->pool.width,
+			.height = enc->pool.height,
+		};
+		sel->flags = 0;
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static int fmt(struct file *file, void *priv, struct v4l2_format *f)
@@ -1276,7 +1324,7 @@ static int codec_interval(struct file *file, void *priv,
 		return -EINVAL;
 	p->parm.output = (struct v4l2_outputparm){
 		.capability = V4L2_CAP_TIMEPERFRAME,
-		.timeperframe = { 1, 30 },
+		.timeperframe = enc_period,
 	};
 	return 0;
 }
@@ -1416,6 +1464,7 @@ static const struct v4l2_ioctl_ops ioctls = {
 	.vidioc_enum_fmt_vid_cap = enum_fmt,
 	.vidioc_enum_fmt_vid_out = enum_fmt,
 	.vidioc_enum_framesizes = enum_sizes,
+	.vidioc_enum_frameintervals = enum_intervals,
 	.vidioc_g_fmt_vid_cap = fmt,
 	.vidioc_g_fmt_vid_out = fmt,
 	.vidioc_try_fmt_vid_cap = try_fmt,
@@ -1621,6 +1670,8 @@ static int __init codec_init(void)
 	if (ret)
 		goto vcu;
 	dec_ioctls = ioctls;
+	dec_ioctls.vidioc_enum_frameintervals = NULL;
+	dec_ioctls.vidioc_g_selection = dec_selection;
 	dec_ioctls.vidioc_expbuf = dec_expbuf;
 	dec_ioctls.vidioc_s_parm = NULL;
 	dec_ioctls.vidioc_g_parm = NULL;
