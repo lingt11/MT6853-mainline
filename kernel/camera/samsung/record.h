@@ -169,17 +169,18 @@ static void hd_worker(struct work_struct *work)
 		gain_code = v4l2_ctrl_g_ctrl(n->gain);
 	}
 	if (n->pdev && !quarantined && standard && !n->wide &&
-	    n->pix.pixelformat == V4L2_PIX_FMT_NV12) {
-		isp_ops = symbol_get(cannon_dip_camera);
-		if (isp_ops && isp_ops->begin(n->rear)) {
-			symbol_put(cannon_dip_camera);
+	    (n->pix.pixelformat == V4L2_PIX_FMT_NV12 ||
+	     n->pix.pixelformat == V4L2_PIX_FMT_YUYV)) {
+		isp_ops = symbol_get(cannon_dip_hd);
+		if (isp_ops && isp_ops->begin(n->rear, n->pix.pixelformat == V4L2_PIX_FMT_NV12)) {
+			symbol_put(cannon_dip_hd);
 			isp_ops = NULL;
 		}
 	}
 	ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
 	if (isp_ops) {
 		isp_ops->end();
-		symbol_put(cannon_dip_camera);
+		symbol_put(cannon_dip_hd);
 		isp_ops = NULL;
 	}
 	if (n->pdev)

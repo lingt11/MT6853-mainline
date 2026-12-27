@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 static DEFINE_MUTEX(dip_lock);
 static struct cannon_dip *provider, *stream;
-static bool accelerate;
-module_param(accelerate, bool, 0400);
-MODULE_PARM_DESC(accelerate, "Allow exclusive Cannon IMGSYS1 jobs after a synthetic frame check");
+static bool stream_nv12;
 
 /* The GCE pulse targets a different block from the DIP register window. */
 static bool dip_has_imgsys(struct cannon_dip *dip)
@@ -37,7 +35,7 @@ static void dip_session_setup(struct cannon_dip *dip)
 		dip->tdr_saved[i] = readl(dip->base + 0x1060 + 4 * i);
 		dip->cq->tdr[i] = cpu_to_le32(dip_tdr_control[i]);
 	}
-	if (crzo_only) {
+	if (use_crzo()) {
 		for (int i = 0; i < ARRAY_SIZE(dip->wb_saved); i++) {
 			void __iomem *reg = dip->base + CRZO_WB_BASE + 4 * i;
 
@@ -91,7 +89,7 @@ static void dip_session_release(struct cannon_dip *dip)
 			writel(dip->pipe_saved[i][1], reg + 4);
 			writel(dip->pipe_saved[i][0], reg);
 		}
-		if (crzo_only) {
+		if (use_crzo()) {
 			for (int i = 0; i < ARRAY_SIZE(dip->wb_saved); i++)
 				writel(dip->wb_saved[i], dip->base + CRZO_WB_BASE + 4 * i);
 		}
@@ -113,6 +111,8 @@ static int dip_process(struct cannon_dip *dip)
 	if (dip->raw.size != dip->layout.input_size + SZ_64K ||
 	    dip->nv12.size != dip->layout.output_size + SZ_64K)
 		return -EINVAL;
+	if (use_crzo())
+		memset(dip->nv12.cpu + CRZO_BYTES, 0x5a, SZ_64K);
 	memset(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K);
 	ret = dip_submit(dip, dip->phase);
 	if (ret)
@@ -123,7 +123,8 @@ static int dip_process(struct cannon_dip *dip)
 		return -EBUSY;
 	}
 	dma_rmb();
-	if (memchr_inv(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K)) {
+	if ((use_crzo() && memchr_inv(dip->nv12.cpu + CRZO_BYTES, 0x5a, SZ_64K)) ||
+	    memchr_inv(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K)) {
 		dip_quarantine(dip, -EOVERFLOW);
 		return -EOVERFLOW;
 	}
@@ -150,7 +151,7 @@ static int dip_qualify_dma(struct cannon_dip *dip)
 	u32 req, beat, bytes;
 	int ret;
 
-	if (monitor_port != 0 && monitor_port != (crzo_only ? 8 : 9))
+	if (monitor_port != 0 && monitor_port != (use_crzo() ? 8 : 9))
 		return dip_process(dip);
 	if (readl(larb + DIP_MON_EN) || readl(larb + DIP_MON_PORT) ||
 	    readl(larb + DIP_MON_CON)) {
@@ -230,7 +231,7 @@ static int dip_check_output(struct cannon_dip *dip)
 			return -EIO;
 		}
 	}
-	if (crzo_only) {
+	if (use_crzo()) {
 		u8 low = 255, high = 0, cmin = 255, cmax = 0;
 		bool valid = true;
 
@@ -275,7 +276,7 @@ static int dip_check_output(struct cannon_dip *dip)
 	return 0;
 }
 
-static int dip_begin(bool rear)
+static int dip_begin(bool rear, bool nv12)
 {
 	struct cannon_dip *dip;
 	int ret = -ENODEV;
@@ -301,14 +302,14 @@ static int dip_begin(bool rear)
 	dip->phase = rear ? 2 : 1;
 	dip_session_setup(dip);
 	dip_signals(dip, true);
-	ret = dip_pack_tiles(dip->tiles, &dip->layout, dip->phase);
-	if (!ret)
-		ret = dip_check_output(dip);
+	crzo_pack((void *)dip->tiles, dip->phase);
+	ret = dip_check_output(dip);
 	if (ret) {
 		dev_err(dip->dev, "DIP frame qualification failed: %d\n", ret);
 		dip->failed = true;
 		dip_session_release(dip);
 	} else {
+		stream_nv12 = nv12;
 		stream = dip;
 	}
 out:
@@ -316,27 +317,7 @@ out:
 	return ret;
 }
 
-static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
-{
-	struct cannon_dip *dip;
-	int ret = -EINVAL;
-
-	mutex_lock(&dip_lock);
-	dip = stream;
-	if (!dip || dip->failed || dip->quarantined || !src || !dst ||
-	    bytes != dip->layout.input_size || capacity < dip->layout.output_size)
-		goto out;
-	memcpy(dip->raw.cpu, src, bytes);
-	memset(dip->nv12.cpu, 0, dip->layout.output_size);
-	ret = dip_process(dip);
-	if (!ret)
-		memcpy(dst, dip->nv12.cpu, dip->layout.output_size);
-	else
-		dip->failed = true;
-out:
-	mutex_unlock(&dip_lock);
-	return ret;
-}
+#include "dip-hd.h"
 
 static void dip_end(void)
 {
@@ -348,9 +329,9 @@ static void dip_end(void)
 	mutex_unlock(&dip_lock);
 }
 
-const struct cannon_dip_ops cannon_dip_camera = {
+const struct cannon_dip_ops cannon_dip_hd = {
 	.begin = dip_begin,
 	.convert = dip_convert,
 	.end = dip_end,
 };
-EXPORT_SYMBOL_GPL(cannon_dip_camera);
+EXPORT_SYMBOL_GPL(cannon_dip_hd);

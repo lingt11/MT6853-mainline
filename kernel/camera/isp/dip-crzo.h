@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Single-tile RAW10 to packed YUV422. Only use the synthetic frame.
- * The output fits in the original Y plane. Keep UV as an extra guard.
+/* Single-tile RAW10 to packed YUV422. Two strips per HD frame.
+ * Include 64 extra pixels at the seam to keep DM neighbours in range.
  */
 #define DIP_CRZO 0x6b0
-#define CRZO_WIDTH 640
+#define HD_HALF 640
+#define CRZO_OVERLAP 64
+#define CRZO_WIDTH (HD_HALF + CRZO_OVERLAP)
 #define CRZO_HEIGHT 720
 #define CRZO_PITCH (CRZO_WIDTH * 2)
 #define CRZO_BYTES (CRZO_PITCH * CRZO_HEIGHT)
@@ -31,6 +33,15 @@ static const u32 crzo_ccm[] = {
 static bool crzo_only;
 module_param(crzo_only, bool, 0400);
 MODULE_PARM_DESC(crzo_only, "Run one synthetic CRZO job at probe without publishing camera ops");
+
+static bool accelerate = true;
+module_param(accelerate, bool, 0400);
+MODULE_PARM_DESC(accelerate, "Use CRZO for HD camera streams after qualification");
+
+static bool use_crzo(void)
+{
+	return crzo_only || accelerate;
+}
 
 struct dip_crzo_tile {
 	__le32 ctrl[6], c42_edge;

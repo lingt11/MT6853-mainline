@@ -5,9 +5,9 @@
  * module reference and serializes the entire stream with camera_lock.
  */
 struct cannon_dip_ops {
-	int (*begin)(bool rear);
+	int (*begin)(bool rear, bool nv12);
 	int (*convert)(const u8 *src, size_t bytes, u8 *dst, size_t capacity);
 	void (*end)(void);
 };
-extern const struct cannon_dip_ops cannon_dip_camera;
+extern const struct cannon_dip_ops cannon_dip_hd;
 #endif
