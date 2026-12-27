@@ -95,13 +95,13 @@ static u32 dip_gamma(unsigned int i)
 /* MT6853 reads back bit 28 of the generic 0x100307ff preset as zero. */
 static const u32 ggm_ctrl[] = { 0x000307ff, 0 };
 
-/* G2C_D1 signed 11-bit coefficients, scale 512. */
+/* G2CX_D1 and G2C_D1 signed 11-bit coefficients, scale 512. */
 static const u32 g2c_d1[] = {
 	0x012d0099, 0x003a, 0x075607aa, 0x0100, 0x072a0100, 0x07d6,
 };
 
-/* setC42_D2, enabled path before the per-tile edge override. */
-static const u32 c42_d2[] = { 1, 15 };
+/* C42_D1 and C42_D2, enabled path before the per-tile edge override. */
+static const u32 c42_ctrl[] = { 1, 15 };
 
 struct dip_reg {
 	u32 offset;
@@ -162,6 +162,7 @@ struct dip_handshake {
 
 struct cannon_dip {
 	struct dip_handshake idle_signals[7];
+	u32 wb_saved[2];
 	u32 pipe_saved[ARRAY_SIZE(dip_pipe_groups)][3];
 	struct device *dev;
 	struct dip_queue queue;
@@ -181,7 +182,7 @@ struct cannon_dip {
 	dma_addr_t cq_dma;
 	struct dip_reg regs[ARRAY_SIZE(((struct dip_cq *)0)->crsp) +
 			    ARRAY_SIZE(((struct dip_cq *)0)->crop) +
-			    ARRAY_SIZE(dip_path) + ARRAY_SIZE(c42_d2) +
+			    ARRAY_SIZE(dip_path) + ARRAY_SIZE(c42_ctrl) +
 			    DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl) + ARRAY_SIZE(g2c_d1) +
 			    ARRAY_SIZE(dm_d1) + ARRAY_SIZE(ccm_d1) +
 			    ARRAY_SIZE(dip_fields) * ARRAY_SIZE(((struct dip_layout *)0)->plane)];
@@ -554,11 +555,17 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		reg->value = (reg->saved & ~dip_path[i].mask) | dip_path[i].value;
 		if (crzo_only) {
 			switch (reg->offset) {
+			case 0x1010:
+				reg->value = CRZO_RGB1;
+				break;
 			case 0x1018:
-				reg->value = BIT(14) | BIT(15);
+				reg->value = CRZO_YUV1;
 				break;
 			case 0x101c:
-				reg->value = BIT(9);
+				reg->value = CRZO_YUV2;
+				break;
+			case 0x1044:
+				reg->value = (reg->value & ~GENMASK(5, 4)) | CRZO_MUX_YNR;
 				break;
 			case 0x1054:
 				reg->value = 9;
@@ -597,7 +604,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 	for (int i = 0; i < ARRAY_SIZE(ccm_d1); i++, reg++) {
 		reg->offset = 0x3040 + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
-		reg->value = ccm_d1[i];
+		reg->value = crzo_only ? crzo_ccm[i] : ccm_d1[i];
 		dip->cq->ccm[i] = cpu_to_le32(reg->value);
 	}
 	for (int i = 0; i < DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl); i++, reg++) {
@@ -608,15 +615,15 @@ static int dip_apply_layout(struct cannon_dip *dip)
 		dip->cq->ggm[i] = cpu_to_le32(reg->value);
 	}
 	for (int i = 0; i < ARRAY_SIZE(g2c_d1); i++, reg++) {
-		reg->offset = 0x6180 + i * 4;
+		reg->offset = (crzo_only ? 0x4180 : 0x6180) + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
 		reg->value = g2c_d1[i];
 		dip->cq->g2c[i] = cpu_to_le32(reg->value);
 	}
-	for (int i = 0; i < ARRAY_SIZE(c42_d2); i++, reg++) {
-		reg->offset = 0x61c0 + i * 4;
+	for (int i = 0; i < ARRAY_SIZE(c42_ctrl); i++, reg++) {
+		reg->offset = (crzo_only ? 0x41c0 : 0x61c0) + i * 4;
 		reg->saved = readl(dip->base + reg->offset);
-		reg->value = c42_d2[i];
+		reg->value = c42_ctrl[i];
 		dip->cq->c42[i] = cpu_to_le32(reg->value);
 	}
 	/* setCRSP_D1 and setCRP_D1 use the full output dimensions.
@@ -813,6 +820,7 @@ put:
 	    dip->tdri > U32_MAX - (2 * sizeof(*dip->tiles) - 1))
 		return -ERANGE;
 	static_assert(sizeof(dip->cq->slot) == DIP_CQ_BYTES);
+	static_assert(ARRAY_SIZE(crzo_ccm) == ARRAY_SIZE(ccm_d1));
 	static_assert(ARRAY_SIZE(dip->cq->ccm) == ARRAY_SIZE(ccm_d1));
 	static_assert(ARRAY_SIZE(dip->cq->ggm) == DIP_GGM_ENTRIES + ARRAY_SIZE(ggm_ctrl));
 	static_assert(ARRAY_SIZE(dip->cq->g2c) == ARRAY_SIZE(g2c_d1));

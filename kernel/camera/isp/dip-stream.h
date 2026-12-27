@@ -38,8 +38,15 @@ static void dip_session_setup(struct cannon_dip *dip)
 		dip->cq->tdr[i] = cpu_to_le32(dip_tdr_control[i]);
 	}
 	if (crzo_only) {
-		dip->cq->tdr[4] = cpu_to_le32(BIT(14) | BIT(15));
-		dip->cq->tdr[5] = cpu_to_le32(BIT(9));
+		for (int i = 0; i < ARRAY_SIZE(dip->wb_saved); i++) {
+			void __iomem *reg = dip->base + CRZO_WB_BASE + 4 * i;
+
+			dip->wb_saved[i] = readl(reg);
+			writel(CRZO_WB_PAIR, reg);
+		}
+		dip->cq->tdr[2] = cpu_to_le32(CRZO_RGB1);
+		dip->cq->tdr[4] = cpu_to_le32(CRZO_YUV1);
+		dip->cq->tdr[5] = cpu_to_le32(CRZO_YUV2);
 		dip->cq->tdr[6] = cpu_to_le32(BIT(0) | BIT(5));
 		dip->cq->tdr[7] = 0;
 	}
@@ -83,6 +90,10 @@ static void dip_session_release(struct cannon_dip *dip)
 			writel(dip->pipe_saved[i][2], reg + 0x40);
 			writel(dip->pipe_saved[i][1], reg + 4);
 			writel(dip->pipe_saved[i][0], reg);
+		}
+		if (crzo_only) {
+			for (int i = 0; i < ARRAY_SIZE(dip->wb_saved); i++)
+				writel(dip->wb_saved[i], dip->base + CRZO_WB_BASE + 4 * i);
 		}
 		writel(dip->misc, dip->base + DIP_MISC_SEL);
 		writel(dip->int_en, dip->base + 0x10a0);
