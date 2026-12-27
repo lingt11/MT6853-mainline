@@ -4,7 +4,7 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
 
 MT6853 的 UFS 驱动按 Auto-Hibern8 定时器向上取整到毫秒，再加 5 毫秒设置时钟门控延迟。当前设备的链路定时器为 1 毫秒，门控延迟配置为 6 毫秒，实际执行受内核时钟节拍和工作队列调度影响。未启用自动链路休眠时保留 10 毫秒默认值。
 
