@@ -4,7 +4,9 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch) 和 [外围时钟补丁](idle-gates.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+
+MT6853 的 UFS 驱动按 Auto-Hibern8 定时器向上取整到毫秒，再加 5 毫秒设置时钟门控延迟。当前设备的链路定时器为 1 毫秒，门控延迟配置为 6 毫秒，实际执行受内核时钟节拍和工作队列调度影响。未启用自动链路休眠时保留 10 毫秒默认值。
 
 Cannon 在 USB 设备模式启动时保留 PHY 和设备侧时钟，关闭主机侧时钟。首次请求 OTG 主机模式时，内核恢复时钟并注册 xHCI。此后即使切回设备模式，主机控制器仍保留到重启，避免在外设活动期间移除控制器。
 

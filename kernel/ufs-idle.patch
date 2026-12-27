@@ -1,0 +1,34 @@
+--- a/drivers/ufs/host/ufs-mediatek.c
++++ b/drivers/ufs/host/ufs-mediatek.c
+@@ -1268,7 +1268,7 @@
+ static void ufs_mtk_setup_clk_gating(struct ufs_hba *hba)
+ {
+ 	unsigned long flags;
+-	u32 ah_ms = 10;
++	u32 delay_ms = 10;
+ 	u32 ah_scale, ah_timer;
+ 	static const u32 scale_us[] = {1, 10, 100, 1000, 10000, 100000};
+ 
+@@ -1278,12 +1278,19 @@
+ 					  hba->ahit);
+ 			ah_timer = FIELD_GET(UFSHCI_AHIBERN8_TIMER_MASK,
+ 					  hba->ahit);
+-			if (ah_scale <= 5)
+-				ah_ms = ah_timer * scale_us[ah_scale] / 1000;
++			if (ah_scale < ARRAY_SIZE(scale_us) && ah_timer) {
++				u32 us = ah_timer * scale_us[ah_scale];
++
++				/* MT6853 allows five ms after automatic link entry. */
++				if (ufs_mtk_is_mt6853(hba))
++					delay_ms = DIV_ROUND_UP(us, 1000) + 5;
++				else
++					delay_ms = max(us / 1000, 10U);
++			}
+ 		}
+ 
+ 		spin_lock_irqsave(&hba->host->host_lock, flags);
+-		hba->clk_gating.delay_ms = max(ah_ms, 10U);
++		hba->clk_gating.delay_ms = delay_ms;
+ 		spin_unlock_irqrestore(&hba->host->host_lock, flags);
+ 	}
+ }
