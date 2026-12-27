@@ -4,7 +4,9 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[显示电源管理补丁](display/runtime-pm.patch) 和 [外围时钟补丁](idle-gates.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch) 和 [外围时钟补丁](idle-gates.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+
+Cannon 在 USB 设备模式启动时保留 PHY 和设备侧时钟，关闭主机侧时钟。首次请求 OTG 主机模式时，内核恢复时钟并注册 xHCI。此后即使切回设备模式，主机控制器仍保留到重启，避免在外设活动期间移除控制器。
 
 显示电源管理补丁让 DSI、MIPI-TX 和显示互斥控制器按需持有 DISP 电源域。DRM 首次关闭显示管线时，驱动解除启动阶段的供电保持。相机、编解码器或其他消费者仍在工作时，内核会继续供电。仅将背光亮度调为零不会关闭显示管线。MT6853 多媒体门控时钟的状态查询使用内核引用计数，避免访问断电寄存器。
 
