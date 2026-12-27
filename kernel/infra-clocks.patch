@@ -1,0 +1,53 @@
+--- a/drivers/clk/mediatek/clk-mt8192.c
++++ b/drivers/clk/mediatek/clk-mt8192.c
+@@ -782,7 +782,7 @@
+  * infra_133m and infra_66m are main peripheral bus clocks of SOC.
+  * infra_device_apc and infra_device_apc_sync are for device access permission control module.
+  */
+-static const struct mtk_gate infra_clks[] = {
++static struct mtk_gate infra_clks[] __ro_after_init = {
+ 	/* INFRA0 */
+ 	GATE_INFRA0(CLK_INFRA_PMIC_TMR, "infra_pmic_tmr", "pwrap_ulposc_sel", 0),
+ 	GATE_INFRA0(CLK_INFRA_PMIC_AP, "infra_pmic_ap", "pwrap_ulposc_sel", 1),
+@@ -1114,7 +1114,40 @@
+ 	.probe = mt8192_clk_probe,
+ 	.remove = mtk_clk_simple_remove,
+ };
+-module_platform_driver(clk_mt8192_drv);
++static int __init clk_mt8192_init(void)
++{
++	/* Adjust the shared descriptor before any provider is published.
++	 * MT6853 IFRAO7[6:2] feeds the always-on peripheral fabric.
++	 * Keep its gates open without changing the DCM configuration.
++	 */
++	if (of_machine_is_compatible("xiaomi,cannon") &&
++	    of_machine_is_compatible("mediatek,mt6853")) {
++		for (int i = 0; i < ARRAY_SIZE(infra_clks); i++) {
++			struct mtk_gate *g = &infra_clks[i];
++
++			switch (g->id) {
++			case CLK_INFRA_GCE_26M:
++				g->parent_name = "clk26m";
++				break;
++			case CLK_INFRA_66M_PERI_BUS:
++			case CLK_INFRA_FREE_DCM_133M:
++			case CLK_INFRA_FREE_DCM_66M:
++			case CLK_INFRA_PERI_BUS_DCM_133M:
++			case CLK_INFRA_PERI_BUS_DCM_66M:
++				g->flags |= CLK_IS_CRITICAL;
++				break;
++			}
++		}
++	}
++	return platform_driver_register(&clk_mt8192_drv);
++}
++module_init(clk_mt8192_init);
++
++static void __exit clk_mt8192_exit(void)
++{
++	platform_driver_unregister(&clk_mt8192_drv);
++}
++module_exit(clk_mt8192_exit);
+ 
+ MODULE_DESCRIPTION("MediaTek MT8192 main clocks driver");
+ MODULE_LICENSE("GPL");

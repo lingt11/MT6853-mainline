@@ -1,6 +1,14 @@
 --- a/drivers/mailbox/mtk-cmdq-mailbox.c
 +++ b/drivers/mailbox/mtk-cmdq-mailbox.c
-@@ -93,6 +93,7 @@
+@@ -4,6 +4,7 @@
+ 
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
++#include <dt-bindings/clock/mt8192-clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/errno.h>
+@@ -93,6 +94,7 @@
  };
  
  struct gce_plat {
@@ -8,7 +16,22 @@
  	u32 thread_nr;
  	u8 shift;
  	dma_addr_t mminfra_offset;
-@@ -218,8 +219,10 @@
+@@ -208,19 +210,24 @@
+ 	writel(CMDQ_THR_RESUME, thread->base + CMDQ_THR_SUSPEND_TASK);
+ }
+ 
+-static void cmdq_init(struct cmdq *cmdq)
++static int cmdq_init(struct cmdq *cmdq)
+ {
+-	int i;
++	int i, ret;
+ 
+-	WARN_ON(clk_bulk_enable(cmdq->pdata->gce_num, cmdq->clocks));
++	ret = clk_bulk_enable(cmdq->pdata->gce_num, cmdq->clocks);
++	if (ret)
++		return ret;
+ 
+ 	cmdq_vm_init(cmdq);
  	cmdq_gctl_value_toggle(cmdq, true);
  
  	writel(CMDQ_THR_ACTIVE_SLOT_CYCLES, cmdq->base + CMDQ_THR_SLOT_CYCLES);
@@ -19,9 +42,30 @@
 +			writel(i, cmdq->base + CMDQ_SYNC_TOKEN_UPDATE);
 +	}
  	clk_bulk_disable(cmdq->pdata->gce_num, cmdq->clocks);
++	return 0;
  }
  
-@@ -369,6 +372,8 @@
+ static int cmdq_thread_reset(struct cmdq *cmdq, struct cmdq_thread *thread)
+@@ -361,20 +368,35 @@
+ 	struct cmdq *cmdq = dev;
+ 	unsigned long irq_status, flags = 0L;
+ 	int bit;
++	bool guard = IS_ENABLED(CONFIG_PM) && cmdq->pdata->preserve_events;
++
++	/* A different user of the shared IRQ may interrupt while the GCE
++	 * bus is gated. Never resume a suspended mailbox from hard IRQ.
++	 */
++	if (guard && pm_runtime_get_if_active(cmdq->mbox.dev) <= 0)
++		return IRQ_NONE;
+ 
+ 	irq_status = readl(cmdq->base + CMDQ_CURR_IRQ_STATUS) & cmdq->irq_mask;
+-	if (!(irq_status ^ cmdq->irq_mask))
++	if (!(irq_status ^ cmdq->irq_mask)) {
++		if (guard)
++			__pm_runtime_put_autosuspend(cmdq->mbox.dev);
+ 		return IRQ_NONE;
++	}
+ 
  	for_each_clear_bit(bit, &irq_status, cmdq->pdata->thread_nr) {
  		struct cmdq_thread *thread = &cmdq->thread[bit];
  
@@ -30,7 +74,17 @@
  		spin_lock_irqsave(&thread->chan->lock, flags);
  		cmdq_thread_irq_handler(cmdq, thread);
  		spin_unlock_irqrestore(&thread->chan->lock, flags);
-@@ -434,14 +439,18 @@
+ 	}
+ 
+-	pm_runtime_mark_last_busy(cmdq->mbox.dev);
++	if (guard)
++		pm_runtime_put_autosuspend(cmdq->mbox.dev);
++	else
++		pm_runtime_mark_last_busy(cmdq->mbox.dev);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -434,14 +456,18 @@
  	return 0;
  }
  
@@ -52,7 +106,74 @@
  }
  
  static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
-@@ -751,7 +760,12 @@
+@@ -520,7 +546,10 @@
+ 	struct cmdq_task *task, *tmp;
+ 	unsigned long flags;
+ 
+-	WARN_ON(pm_runtime_get_sync(cmdq->mbox.dev) < 0);
++	if (pm_runtime_resume_and_get(cmdq->mbox.dev) < 0) {
++		dev_err(cmdq->mbox.dev, "cannot resume GCE during shutdown\n");
++		return;
++	}
+ 
+ 	spin_lock_irqsave(&thread->chan->lock, flags);
+ 	if (list_empty(&thread->task_busy_list))
+@@ -638,6 +667,42 @@
+ 	return &mbox->chans[ind];
+ }
+ 
++static void cmdq_put_ref(void *data)
++{
++	clk_disable_unprepare(data);
++	clk_put(data);
++}
++
++/* The existing Cannon overlay lists only the AXI clock. Resolve the
++ * shared timer reference through that same INFRACFG provider.
++ */
++static int cmdq_hold_ref(struct device *dev)
++{
++	struct of_phandle_args spec;
++	struct clk *clk;
++	int ret;
++
++	ret = of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells", 0, &spec);
++	if (ret)
++		return ret;
++	if (spec.args_count != 1 || spec.args[0] != CLK_INFRA_GCE ||
++	    !of_device_is_compatible(spec.np, "mediatek,mt8192-infracfg")) {
++		of_node_put(spec.np);
++		return -EINVAL;
++	}
++	spec.args[0] = CLK_INFRA_GCE_26M;
++	clk = of_clk_get_from_provider(&spec);
++	of_node_put(spec.np);
++	if (IS_ERR(clk))
++		return PTR_ERR(clk);
++	ret = clk_prepare_enable(clk);
++	if (ret) {
++		clk_put(clk);
++		return ret;
++	}
++	return devm_add_action_or_reset(dev, cmdq_put_ref, clk);
++}
++
+ static int cmdq_get_clocks(struct device *dev, struct cmdq *cmdq)
+ {
+ 	static const char * const gce_name = "gce";
+@@ -716,6 +781,11 @@
+ 	dev_dbg(dev, "cmdq device: addr:0x%p, va:0x%p, irq:%d\n",
+ 		dev, cmdq->base, cmdq->irq);
+ 
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-gce")) {
++		err = cmdq_hold_ref(dev);
++		if (err)
++			return dev_err_probe(dev, err, "GCE reference unavailable\n");
++	}
+ 	err = cmdq_get_clocks(dev, cmdq);
+ 	if (err)
+ 		return err;
+@@ -751,9 +821,16 @@
  
  	platform_set_drvdata(pdev, cmdq);
  
@@ -64,14 +185,17 @@
 +	if (err)
 +		return err;
  
- 	cmdq_init(cmdq);
+-	cmdq_init(cmdq);
++	err = cmdq_init(cmdq);
++	if (err)
++		return err;
  
-@@ -797,6 +811,15 @@
- 	.shift = 3,
- 	.control_by_sw = false,
+ 	err = devm_request_irq(dev, cmdq->irq, cmdq_irq_handler, IRQF_SHARED,
+ 			       "mtk_cmdq", cmdq);
+@@ -799,6 +876,15 @@
  	.gce_num = 1
-+};
-+
+ };
+ 
 +static const struct gce_plat gce_plat_mt6853 = {
 +	.thread_nr = 24,
 +	.shift = 3,
@@ -79,10 +203,12 @@
 +	.sw_ddr_en = true,
 +	.gce_num = 1,
 +	.preserve_events = true,
- };
- 
++};
++
  static const struct gce_plat gce_plat_mt8173 = {
-@@ -854,6 +877,7 @@
+ 	.thread_nr = 16,
+ 	.shift = 0,
+@@ -854,6 +940,7 @@
  
  static const struct of_device_id cmdq_of_ids[] = {
  	{.compatible = "mediatek,mt6779-gce", .data = (void *)&gce_plat_mt6779},
