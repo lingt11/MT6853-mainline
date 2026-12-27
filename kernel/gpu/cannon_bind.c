@@ -20,6 +20,10 @@
  *    GPU clock mux is parked on the reference clock.
  */
 #include <linux/bits.h>
+#include <linux/clk.h>
+#include <linux/reboot.h>
+#include <linux/workqueue.h>
+#include <dt-bindings/clock/mt8192-clk.h>
 #include <linux/clk-provider.h>
 #include <linux/clkdev.h>
 #include <linux/delay.h>
@@ -105,6 +109,7 @@ static const struct cannon_gpu_opp gpu_opps[] = {
 #define NUM_GPU_OPP ARRAY_SIZE(gpu_opps)
 
 static DEFINE_MUTEX(gpu_clk_lock);
+static bool parked;
 static void __iomem *apmixed, *topckg, *spm, *mfgcfg, *fhctl, *infra, *aux10215;
 static int overlay;
 static struct clk_lookup *lookup;
@@ -281,6 +286,10 @@ static int mfg_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	int ret = 0;
 
 	mutex_lock(&gpu_clk_lock);
+	if (parked) {
+		mutex_unlock(&gpu_clk_lock);
+		return -EBUSY;
+	}
 	cur_hz = mfg_read_hz();
 	if (cur_hz < o->khz * 1000UL) {
 		ret = mfg_set_volt(o->vgpu, o->vsram);
@@ -491,9 +500,14 @@ static int mfg_pd_power_off_raw(struct generic_pm_domain *pd)
 	return 0;
 }
 
+#include "idle.h"
+
 static int mfg_pd_power_on(struct generic_pm_domain *pd)
 {
-	int ret = mfg_pd_power_on_raw(pd);
+	int ret = wake_resources();
+
+	if (!ret)
+		ret = mfg_pd_power_on_raw(pd);
 
 	if (!ret)
 		WRITE_ONCE(power_ups, power_ups + 1);
@@ -512,6 +526,8 @@ static int mfg_pd_power_off(struct generic_pm_domain *pd)
 	ret = mfg_pd_power_off_raw(pd);
 	if (!ret) {
 		WRITE_ONCE(power_downs, power_downs + 1);
+		if (READ_ONCE(mfgpll))
+			mod_delayed_work(system_dfl_wq, &park_work, HZ);
 		return 0;
 	}
 
@@ -613,9 +629,6 @@ static int __init bind_gpu(void)
 		err = -ETIMEDOUT;
 		goto err_sym;
 	}
-	if (readl(apmixed + MFGPLL_CON0) & 1) {
-		/* MFGPLL stays enabled; nothing else to do */
-	}
 	pr_info("cannon-mfg: MFGPLL now %lu Hz\n", mfg_read_hz());
 
 	/*
@@ -691,6 +704,8 @@ static int __init bind_gpu(void)
 			return 0;
 		clkdev_drop(lookup);
 		clk_hw_unregister(&mfg_clk_hw);
+	} else {
+		init_resources();
 	}
 	return err;
 

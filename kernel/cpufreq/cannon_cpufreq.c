@@ -4,8 +4,8 @@
  * "B24G" tables from the vendor 4.14 cpufreq driver).
  *
  * Two clusters:
- *   LL (cpus 0..5,  Cortex-A55): ARMPLL1, VPROC1 / VSRAM_PROC1
- *   L  (cpus 6..7,  Cortex-A76): ARMPLL2, VPROC2 / VSRAM_PROC2
+ *   LL (cpus 0..5,  Cortex-A55): ARMPLL1, VPROC2 / VSRAM_PROC2
+ *   L  (cpus 6..7,  Cortex-A76): ARMPLL2, VGPU11 / VSRAM_PROC1
  *
  * Clock: APMIXED ARM PLL CON1 (bits 21:0 PCW, 26:24 post-divider, 31 CHG)
  *        MCUCFG CKDIV1 (bits 21:17 clkdiv, 10:9 source mux)
