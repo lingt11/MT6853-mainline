@@ -15,6 +15,8 @@
  *  - After firmware starts, touch reports are read with a DATA_PACKAGE
  *    (0x3F) transfer of 90 bytes + 2 CRC bytes (CRC16/Kermit).
  */
+#include <dt-bindings/clock/mt8192-clk.h>
+#include <linux/clk.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -29,8 +31,7 @@
 #include <linux/workqueue.h>
 #include "focaltech_fw.inc"
 
-#define TOP_BASE	0x10000000
-#define INFRA_BASE	0x10001000
+#define TOUCH_SCK_HZ 3250000UL
 #define GPIO_BASE	0x10005000
 #define IOCFG_LM	0x11e20000
 #define IOCFG_TL	0x11f30000
@@ -68,7 +69,8 @@
 #define TOUCH_DATA_LEN	90	/* 10 points * 6 + 2 header + 28 gesture */
 #define TOUCH_RX_LEN	(TOUCH_DATA_LEN + 2)
 
-static void __iomem *top, *infra, *gpio, *cfg_lm, *cfg_tl, *spi;
+static struct clk *spi4_clk;
+static void __iomem *gpio, *cfg_lm, *cfg_tl, *spi;
 static struct input_dev *touch_input;
 static DEFINE_MUTEX(touch_spi_lock);
 static int fw_running;
@@ -106,11 +108,18 @@ static int crc16_kermit(const u8 *data, int len)
 
 static int spi_frame(const u8 *tx, u8 *rx, int len, bool quiet)
 {
-	u32 v, st0;
+	unsigned long rate = clk_get_rate(spi4_clk);
+	u32 v, st0, half, cs;
 	int i, words = (len + 3) / 4;
 	u8 tmp[32] = { 0 };
 
-	if (len > 32)
+	if (!rate)
+		return -EIO;
+	half = DIV_ROUND_UP(rate, 2 * TOUCH_SCK_HZ);
+	if (half > 128)
+		return -ERANGE;
+	cs = 2 * half - 1;
+	if (len <= 0 || len > 32)
 		return -EINVAL;
 	if (tx)
 		memcpy(tmp, tx, len);
@@ -132,16 +141,14 @@ static int spi_frame(const u8 *tx, u8 *rx, int len, bool quiet)
 	writel(0, spi + SPI_PAD_SEL);
 	regmod(spi, SPI_CFG1, GENMASK(31, 29), 0);
 
-	/* 26MHz parent, sck_time=4 -> 3.25MHz */
-	v = readl(spi + SPI_CFG2);
-	v &= ~(0xffff | (0xffffu << 16));
-	v |= 3 | (3u << 16);
-	writel(v, spi + SPI_CFG2);
-	writel(7 | (7u << 16), spi + SPI_CFG0);
+	/* SPI2 can reparent spi_sel after FT8719 firmware download. */
+	v = half - 1;
+	writel(v | (v << 16), spi + SPI_CFG2);
+	writel(cs | (cs << 16), spi + SPI_CFG0);
 
 	v = readl(spi + SPI_CFG1);
 	v &= ~((0x3ffu << 16) | (0xffu << 8) | 0xffu);
-	v |= ((len - 1) << 16) | 7;
+	v |= ((len - 1) << 16) | cs;
 	writel(v, spi + SPI_CFG1);
 
 	for (i = 0; i < words; i++) {
@@ -526,24 +533,47 @@ static void touch_hw_unmap(void)
 		iounmap(cfg_lm);
 	if (gpio)
 		iounmap(gpio);
-	if (infra)
-		iounmap(infra);
-	if (top)
-		iounmap(top);
-	spi = cfg_tl = cfg_lm = gpio = infra = top = NULL;
+	spi = cfg_tl = cfg_lm = gpio = NULL;
+	if (spi4_clk) {
+		clk_disable_unprepare(spi4_clk);
+		clk_put(spi4_clk);
+		spi4_clk = NULL;
+	}
 }
 
 static int touch_hw_setup(void)
 {
+	struct of_phandle_args spec = {
+		.args_count = 1, .args = { CLK_INFRA_SPI4 },
+	};
+	struct clk *clk;
+	int ret;
 	u32 v;
 
-	top = ioremap(TOP_BASE, 0x1000);
-	infra = ioremap(INFRA_BASE, 0x1000);
+	/* Keep the controller and its shared parent running from the first
+	 * reset until the IRQ and polling worker have both stopped.
+	 */
+	spec.np = of_find_compatible_node(NULL, NULL, "mediatek,mt8192-infracfg");
+	if (!spec.np)
+		return -ENODEV;
+	clk = of_clk_get_from_provider(&spec);
+	of_node_put(spec.np);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	ret = clk_prepare_enable(clk);
+	if (ret) {
+		clk_put(clk);
+		return ret;
+	}
+	spi4_clk = clk;
+	if (!clk_get_rate(clk))
+		return -EIO;
+
 	gpio = ioremap(GPIO_BASE, 0x1000);
 	cfg_lm = ioremap(IOCFG_LM, 0x1000);
 	cfg_tl = ioremap(IOCFG_TL, 0x1000);
 	spi = ioremap(SPI4_BASE, 0x100);
-	if (!top || !infra || !gpio || !cfg_lm || !cfg_tl || !spi)
+	if (!gpio || !cfg_lm || !cfg_tl || !spi)
 		return -ENOMEM;
 
 	/* pinmux: GPIO12/13/97 = SPI4, GPIO98 = manual CS, 14/15 GPIO */
@@ -565,14 +595,6 @@ static int touch_hw_setup(void)
 	regmod(cfg_tl, 0x40, BIT(2) | BIT(3), BIT(2) | BIT(3));
 	regmod(cfg_tl, 0x50, BIT(2) | BIT(3), 0);
 	regmod(cfg_tl, 0x70, BIT(2) | BIT(3), BIT(2) | BIT(3));
-	/* TOP SPI mux -> 26MHz (index 0), update bit 26 */
-	writel(GENMASK(17, 16), top + 0x78);
-	writel(BIT(26), top + 0x04);
-	usleep_range(100, 200);
-	/* enable SPI4 gate */
-	writel(BIT(25), infra + 0xa8);
-	usleep_range(100, 200);
-
 	/* controller static reset/config */
 	writel(readl(spi + SPI_CMD) | SPI_CMD_RST, spi + SPI_CMD);
 	udelay(2);
