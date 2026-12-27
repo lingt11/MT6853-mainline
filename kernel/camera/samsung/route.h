@@ -69,10 +69,11 @@ static int tg_capture(struct device *dev, struct link_ctx *ctx, u32 expected)
 	{
 		const struct shot_mode mode = {
 			.width = expected & 65535, .height = expected >> 16,
-			.pitch = hd_frames ? 1600 : ctx->port == 1 ? 5056 : 5312, .stride_flags = 0x08030000,
+			.pitch = full_hd ? 2400 : hd_frames ? 1600 : ctx->port == 1 ? 5056 : 5312, .stride_flags = 0x08030000,
 			.addr = ctx->addr, .dual = true,
 			.deliver = hd_frames ? queue_hd : deliver_frame,
 			.count = hd_frames,
+			.drop_late = full_hd,
 			.meter = hd_frames ? meter_hd : NULL,
 			.publish = hd_frames ? publish_hd : NULL,
 			.quarantined = &quarantined,
@@ -154,7 +155,8 @@ static int samsung_route(struct device *dev, struct link_ctx *ctx)
 {
 	void __iomem *r = ctx->top;
 	void __iomem *m = r + 0xd00;
-	const u32 expected = hd_frames ? (720U << 16) | 1280 :
+	const u32 expected = full_hd ? (1080U << 16) | 1920 :
+			     hd_frames ? (720U << 16) | 1280 :
 		ctx->port == 1 ? (3000U << 16) | 4000 : (3120U << 16) | 4208;
 	u32 top = readl(r + 0x10), ctl = readl(m), src = readl(m + 4);
 	u32 pol = readl(m + 8), old = readl(m + 0x20);

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-#define HD_BYTES (1600U * 720)
+#define HD_BYTES (full_hd ? 2400U * 1080 : 1600U * 720)
 struct hd_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head link;
@@ -43,7 +43,7 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 		}
 		return 0;
 	}
-	if (pitch != 1600 || bytes != 1600 || rows != 720)
+	if (pitch != (full_hd ? 2400 : 1600) || bytes != pitch || rows != source->pix.height)
 		return -EINVAL;
 	/* No user-visible data until the capture path checks the next SOF. */
 	memcpy(scratch, src, HD_BYTES);
@@ -91,7 +91,7 @@ static int publish_hd(u32 frame, u64 stamp)
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
 	const u8 *p = scratch;
-	const u32 step = source->rear ? 1959 : 980;
+	const u32 step = source->rear ? (full_hd ? 1919 : 1959) : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
 	u16 histogram[64] = {};
 	int ret = 0;
@@ -108,9 +108,9 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 	}
 	if ((frame - 1) % 6)
 		return 0;
-	for (u32 y = 0; y < 720; y += 12)
-		for (u32 x = 0; x < 1600; x += 20) {
-			const u8 *q = p + y * 1600 + x;
+	for (u32 y = 0; y < source->pix.height; y += full_hd ? 18 : 12)
+		for (u32 x = 0; x < (full_hd ? 2400 : 1600); x += full_hd ? 30 : 20) {
+			const u8 *q = p + y * (full_hd ? 2400 : 1600) + x;
 			u32 v = q[0] | ((q[1] & 3) << 8);
 
 			histogram[v >> 4]++;
@@ -145,6 +145,8 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 		lines = lines / step * step;
 	gain = clamp(DIV_ROUND_CLOSEST(goal, lines), 32U, 512U);
 apply:
+	if (full_hd && source->rear)
+		lines = min(lines, 6380U);
 	if (lines == line_count && gain == gain_code)
 		return 0;
 	if (lines != line_count)
@@ -164,8 +166,11 @@ static void hd_worker(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&camera_lock);
+	full_hd = standard && !n->wide && n->pix.width == 1920;
 	if (scene) {
 		line_count = v4l2_ctrl_g_ctrl(n->exposure);
+		if (full_hd && n->rear)
+			line_count = min_t(u32, line_count, 6380);
 		gain_code = v4l2_ctrl_g_ctrl(n->gain);
 	}
 	if (n->pdev && !quarantined && standard && !n->wide &&
@@ -185,6 +190,7 @@ static void hd_worker(struct work_struct *work)
 	}
 	if (n->pdev)
 		dev_info(&n->pdev->dev, "HD end exposure=%u gain=%u\n", line_count, gain_code);
+	full_hd = false;
 	mutex_unlock(&camera_lock);
 	if (pending) {
 		vb2_buffer_done(&pending->vb.vb2_buf,
@@ -241,7 +247,7 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -EBUSY;
 	}
-	scratch = vzalloc(n->wide ? 720U * 2048 : HD_BYTES);
+	scratch = vzalloc(n->wide ? 720U * 2048 : n->pix.width * n->pix.height * 5 / 4);
 	if (!scratch) {
 		mutex_unlock(&stream_lock);
 		hd_return(n, VB2_BUF_STATE_QUEUED);
@@ -253,7 +259,7 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 	mutex_unlock(&stream_lock);
 	n->reads = 0;
 	cancelled = false;
-	if (n->wide && cpu_online(6))
+	if ((n->wide || n->pix.width == 1920) && cpu_online(6))
 		queue_work_on(6, system_highpri_wq, &record_work);
 	else
 		queue_work(system_highpri_wq, &record_work);
@@ -317,7 +323,8 @@ static int hd_interval(struct file *file, void *priv, struct v4l2_frmivalenum *v
 {
 	struct cannon_node *n = video_drvdata(file);
 
-	if (v->index || v->width != 1280 || v->height != 720 ||
+	if (v->index || !((v->width == 1280 && v->height == 720) ||
+			 (!n->wide && standard && v->width == 1920 && v->height == 1080)) ||
 	    !supported_pix(n, v->pixel_format))
 		return -EINVAL;
 	v->type = V4L2_FRMIVAL_TYPE_DISCRETE;

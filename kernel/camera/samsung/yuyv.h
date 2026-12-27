@@ -13,7 +13,7 @@ static void init_curve(void)
 	}
 }
 
-static inline void yuv_cell(u8 *dst, u8 *uv, int g0, int a, int b, int g1, bool rear)
+static inline void yuv_cell(u8 *dst, u8 *uv, int g0, int a, int b, int g1, bool rear, unsigned int stride)
 {
 	int r = curve[0][rear ? a : b], blue = curve[2][rear ? b : a];
 	int x = curve[1][g0], y = curve[1][g1], g = (x + y + 1) / 2;
@@ -24,44 +24,45 @@ static inline void yuv_cell(u8 *dst, u8 *uv, int g0, int a, int b, int g1, bool 
 
 	dst[0] = (base + 129 * x) >> 8;
 	if (uv) {
-		dst[1] = dst[1280] = luma;
-		dst[1281] = (base + 129 * y) >> 8;
+		dst[1] = dst[stride] = luma;
+		dst[stride + 1] = (base + 129 * y) >> 8;
 		uv[0] = u;
 		uv[1] = v;
 		return;
 	}
 	dst[2] = luma;
-	dst[2560] = luma;
-	dst[2562] = (base + 129 * y) >> 8;
-	dst[1] = dst[2561] = u;
-	dst[3] = dst[2563] = v;
+	dst[stride] = luma;
+	dst[stride + 2] = (base + 129 * y) >> 8;
+	dst[1] = dst[stride + 1] = u;
+	dst[3] = dst[stride + 3] = v;
 }
 
 static void make_yuv(u8 *dst, const u8 *src, bool rear, bool nv12)
 {
-	u8 *uv = nv12 ? dst + 1280 * 720 : NULL;
-	int stride = nv12 ? 1280 : 2560;
+	int w = full_hd ? 1920 : 1280, h = full_hd ? 1080 : 720;
+	u8 *uv = nv12 ? dst + w * h : NULL;
+	int stride = nv12 ? w : w * 2;
 
-	for (int y = 0; y < 720; y += 2) {
-		for (int x = 0; x < 1280; x += 4) {
-			const u8 *p = src + 1600;
+	for (int y = 0; y < h; y += 2) {
+		for (int x = 0; x < w; x += 4) {
+			const u8 *p = src + w * 5 / 4;
 
 			yuv_cell(dst, uv, src[0] | ((src[1] & 3) << 8),
 				  (src[1] >> 2) | ((src[2] & 15) << 6),
 				  p[0] | ((p[1] & 3) << 8),
-				  (p[1] >> 2) | ((p[2] & 15) << 6), rear);
+				  (p[1] >> 2) | ((p[2] & 15) << 6), rear, stride);
 			yuv_cell(dst + (nv12 ? 2 : 4), uv ? uv + 2 : NULL,
 				  (src[2] >> 4) | ((src[3] & 63) << 4),
 				  (src[3] >> 6) | (src[4] << 2),
 				  (p[2] >> 4) | ((p[3] & 63) << 4),
-				  (p[3] >> 6) | (p[4] << 2), rear);
+				  (p[3] >> 6) | (p[4] << 2), rear, stride);
 			src += 5;
 			dst += nv12 ? 4 : 8;
 			if (uv)
 				uv += 4;
 		}
 		dst += stride;
-		src += 1600;
+		src += w * 5 / 4;
 	}
 }
 
@@ -89,7 +90,7 @@ static void make_wide_yuv(u8 *dst, const u8 *src, bool macro, bool nv12)
 			unsigned int sx = macro ? 2 * ((x * 5 + 2) / 4) : 2 * ((x * 51 + 25) / 40);
 
 			yuv_cell(dst, uv, wide_sample(a, sx), wide_sample(a, sx + 1),
-				 wide_sample(b, sx), wide_sample(b, sx + 1), true);
+				 wide_sample(b, sx), wide_sample(b, sx + 1), true, stride);
 			dst += nv12 ? 2 : 4;
 			if (uv)
 				uv += 2;

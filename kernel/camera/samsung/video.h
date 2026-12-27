@@ -57,12 +57,16 @@ static int cannon_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct cannon_node *n = video_drvdata(file);
 	bool nv12 = f->fmt.pix.pixelformat == V4L2_PIX_FMT_NV12;
+	bool fhd = !n->wide && f->fmt.pix.width >= 1920 && f->fmt.pix.height >= 1080;
+	u32 w = fhd ? 1920 : 1280, h = fhd ? 1080 : 720;
 
 	f->fmt.pix = n->pix;
 	if (standard) {
 		f->fmt.pix.pixelformat = nv12 ? V4L2_PIX_FMT_NV12 : V4L2_PIX_FMT_YUYV;
-		f->fmt.pix.bytesperline = nv12 ? 1280 : 2560;
-		f->fmt.pix.sizeimage = nv12 ? 1280 * 720 * 3 / 2 : 2560 * 720;
+		f->fmt.pix.width = w;
+		f->fmt.pix.height = h;
+		f->fmt.pix.bytesperline = nv12 ? w : 2 * w;
+		f->fmt.pix.sizeimage = nv12 ? w * h * 3 / 2 : 2 * w * h;
 	}
 	return 0;
 }
@@ -89,6 +93,9 @@ static int cannon_set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	if (!mutex_trylock(&n->read_lock))
 		return -EBUSY;
 	cannon_try_fmt(file, priv, f);
+	if (n->rear && !n->wide)
+		v4l2_ctrl_modify_range(n->exposure, 4,
+				       f->fmt.pix.width == 1920 ? 6380 : 6513, 1, 5877);
 	n->pix = f->fmt.pix;
 	mutex_unlock(&n->read_lock);
 	return 0;
@@ -98,11 +105,11 @@ static int cannon_size(struct file *file, void *priv, struct v4l2_frmsizeenum *s
 {
 	struct cannon_node *n = video_drvdata(file);
 
-	if (s->index || !supported_pix(n, s->pixel_format))
+	if (s->index > (standard && !n->wide ? 1 : 0) || !supported_pix(n, s->pixel_format))
 		return -EINVAL;
 	s->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	s->discrete.width = n->pix.width;
-	s->discrete.height = n->pix.height;
+	s->discrete.width = !standard ? n->pix.width : s->index ? 1920 : 1280;
+	s->discrete.height = !standard ? n->pix.height : s->index ? 1080 : 720;
 	return 0;
 }
 

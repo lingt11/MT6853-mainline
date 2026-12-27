@@ -19,10 +19,10 @@
 /* Read just the retained pixels from the two cached rows. Write each
  * half directly into its final vb2 rows, skipping the overlap on input.
  */
-static inline void crzo_neon_pair(const u8 *src, u8 *top, u8 *uv, bool nv12)
+static inline void crzo_neon_pair(const u8 *src, u8 *top, u8 *uv, bool nv12, u32 width)
 {
 	const u8 *next = src + CRZO_PITCH;
-	u8 *bottom = top + (nv12 ? HD_Y_STRIDE : 2 * HD_Y_STRIDE);
+	u8 *bottom = top + (nv12 ? width : 2 * width);
 	unsigned int left = HD_HALF;
 
 	BUILD_BUG_ON(HD_HALF % 16);

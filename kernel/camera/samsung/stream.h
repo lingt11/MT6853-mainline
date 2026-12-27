@@ -43,6 +43,7 @@ static int samsung_start(struct device *dev, struct i2c_adapter *ad, u16 addr)
 	};
 	bool main = addr == 0x10;
 	int ret, w, h, pat;
+	u16 frame_lines = main ? (full_hd ? 6396 : 6529) : 3268;
 
 	if (read_byte(ad, addr, 0x100) != 0)
 		return -EBUSY;
@@ -51,13 +52,18 @@ static int samsung_start(struct device *dev, struct i2c_adapter *ad, u16 addr)
 		return ret;
 	msleep(7);
 	ret = main ? TABLE(reg_init) : TABLE(reg_init_3l6);
-	if (!ret)
-		ret = main ? (hd_frames ? TABLE(reg_slim_video) : TABLE(reg_preview)) :
-			(hd_frames ? TABLE(reg_hs_video) : TABLE(reg_cap_3l6));
-	/* GM1ST 492 MHz / 2512 / 6529, 3L6 480 MHz / 4896 / 3268 = 30 fps (nominal). */
+	if (!ret) {
+		if (full_hd)
+			ret = main ? TABLE(reg_fhd_s5kgm1stofilm) : TABLE(reg_fhd_s5k3l6ofilm);
+		else if (hd_frames)
+			ret = main ? TABLE(reg_slim_video) : TABLE(reg_hs_video);
+		else
+			ret = main ? TABLE(reg_preview) : TABLE(reg_cap_3l6);
+	}
+	/* GM1ST 482/492 MHz (1080p/720p), 3L6 480 MHz. Target 30 fps. */
 	if (!ret && hd_frames)
-		ret = send_reg(ad, addr, 0x340, main ? 6529 : 3268, false);
-	if (!ret && hd_frames && (get_id(ad, addr, 0x340) != (main ? 6529 : 3268) ||
+		ret = send_reg(ad, addr, 0x340, frame_lines, false);
+	if (!ret && hd_frames && (get_id(ad, addr, 0x340) != frame_lines ||
 				    get_id(ad, addr, 0x342) != (main ? 2512 : 4896)))
 		return -EIO;
 	if (!ret && main)
@@ -77,7 +83,8 @@ static int samsung_start(struct device *dev, struct i2c_adapter *ad, u16 addr)
 	h = get_id(ad, addr, 0x34e);
 	pat = get_id(ad, addr, 0x600);
 	dev_dbg(dev, "Samsung sensor %dx%d\n", w, h);
-	if (pat != 0 || w != (hd_frames ? 1280 : main ? 4000 : 4208) || h != (hd_frames ? 720 : main ? 3000 : 3120) ||
+	if (pat != 0 || w != (full_hd ? 1920 : hd_frames ? 1280 : main ? 4000 : 4208) ||
+	    h != (full_hd ? 1080 : hd_frames ? 720 : main ? 3000 : 3120) ||
 	    read_byte(ad, addr, 0x100) != 0)
 		return -EINVAL;
 	return open_link(dev, ad, addr);

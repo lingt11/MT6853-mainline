@@ -23,37 +23,38 @@ static inline u8 limited_c(unsigned int c)
 /* CRZO delivers full-range YUYV. Both V4L2 formats advertise limited
  * BT.601. NV12 shares each pair of chroma samples across two rows.
  */
-static void crzo_store(struct cannon_dip *dip, u8 *dst, unsigned int x, bool nv12)
+static void crzo_store(struct cannon_dip *dip, u8 *dst, u32 x, bool nv12,
+		       u32 width, u32 height, u32 top, u32 rows, u32 skip, u32 crop)
 {
 #ifdef CONFIG_KERNEL_MODE_NEON
 	if (may_use_simd()) {
-		const u8 *src = dip->strip_cache + (x ? 2 * CRZO_OVERLAP : 0);
+		const u8 *src = dip->strip_cache + 2 * crop;
 
 		scoped_ksimd() {
-			for (unsigned int y = 0; y < CRZO_HEIGHT; y += 2) {
-				unsigned int pos = y * HD_Y_STRIDE + x;
-				u8 *uv = dst + HD_Y_SIZE + y / 2 * HD_Y_STRIDE + x;
+			for (unsigned int y = 0; y < rows; y += 2) {
+				unsigned int pos = (top + y) * width + x;
+				u8 *uv = dst + (width * height) + (top + y) / 2 * width + x;
 
-				memcpy(dip->strip_cache, dip->nv12.cpu + y * CRZO_PITCH,
+				memcpy(dip->strip_cache, dip->nv12.cpu + (skip + y) * CRZO_PITCH,
 					       2 * CRZO_PITCH);
 				crzo_neon_pair(src,
-					       dst + (nv12 ? pos : 2 * pos), uv, nv12);
+					       dst + (nv12 ? pos : 2 * pos), uv, nv12, width);
 			}
 		}
 		return;
 	}
 #endif
-	for (unsigned int y = 0; y < CRZO_HEIGHT; y += 2) {
-		u8 *a = dip->strip_cache + (x ? 2 * CRZO_OVERLAP : 0);
+	for (unsigned int y = 0; y < rows; y += 2) {
+		u8 *a = dip->strip_cache + 2 * crop;
 		const u8 *b = a + CRZO_PITCH;
-		unsigned int pos = y * HD_Y_STRIDE + x;
-		u8 *uv = dst + HD_Y_SIZE + y / 2 * HD_Y_STRIDE + x;
+		unsigned int pos = (top + y) * width + x;
+		u8 *uv = dst + (width * height) + (top + y) / 2 * width + x;
 
-		memcpy(dip->strip_cache, dip->nv12.cpu + y * CRZO_PITCH, 2 * CRZO_PITCH);
+		memcpy(dip->strip_cache, dip->nv12.cpu + (skip + y) * CRZO_PITCH, 2 * CRZO_PITCH);
 		if (nv12) {
 			for (unsigned int i = 0; i < HD_HALF; i++) {
 				dst[pos + i] = limited_y(a[2 * i]);
-				dst[pos + HD_Y_STRIDE + i] = limited_y(b[2 * i]);
+				dst[pos + width + i] = limited_y(b[2 * i]);
 				uv[i] = limited_c((a[2 * i + 1] + b[2 * i + 1] + 1) / 2);
 			}
 		} else {
@@ -62,11 +63,44 @@ static void crzo_store(struct cannon_dip *dip, u8 *dst, unsigned int x, bool nv1
 
 				dst[off] = limited_y(a[i]);
 				dst[off + 1] = limited_c(a[i + 1]);
-				dst[off + 2 * HD_Y_STRIDE] = limited_y(b[i]);
-				dst[off + 2 * HD_Y_STRIDE + 1] = limited_c(b[i + 1]);
+				dst[off + 2 * width] = limited_y(b[i]);
+				dst[off + 2 * width + 1] = limited_c(b[i + 1]);
 			}
 		}
 	}
+}
+
+/* Reuse the qualified 704x720 pipeline for three columns and two
+ * bands. Each inner edge has at least 32 pixels of Bayer context.
+ * Only the dedicated IMGI buffer is visible to DIP.
+ */
+static int dip_fhd(struct cannon_dip *dip, const u8 *src, u8 *dst)
+{
+	struct dip_crzo_tile *tile = (void *)dip->tiles;
+	const u32 pitch = HD_RAW_STRIDE;
+	const u32 bytes = CRZO_WIDTH * 5 / 4;
+	int ret;
+
+	tile->raw_offset = 0;
+	for (u32 top = 0; top < 1080; top += 540) {
+		u32 first = top ? 1080 - CRZO_HEIGHT : 0;
+
+		for (u32 x = 0; x < 1920; x += HD_HALF) {
+			u32 crop = x / HD_HALF * (CRZO_OVERLAP / 2);
+			const u8 *row = src + first * 2400 + (x - crop) * 5 / 4;
+
+			for (u32 y = 0; y < CRZO_HEIGHT; y++)
+				memcpy(dip->raw.cpu + y * pitch, row + y * 2400, bytes);
+			ret = dip_process(dip);
+			if (ret) {
+				dip->failed = true;
+				return ret;
+			}
+			crzo_store(dip, dst, x, stream_nv12, 1920, 1080,
+				   top, 540, top - first, crop);
+		}
+	}
+	return 0;
 }
 
 static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
@@ -76,9 +110,7 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 
 	mutex_lock(&dip_lock);
 	dip = stream;
-	if (!dip || dip->failed || dip->quarantined || !src || !dst ||
-	    bytes != HD_RAW_STRIDE * CRZO_HEIGHT ||
-	    capacity < (stream_nv12 ? HD_Y_SIZE * 3 / 2 : HD_Y_SIZE * 2))
+	if (!dip || dip->failed || dip->quarantined || !src || !dst)
 		goto out;
 
 	/* One private frame, two overlapping IMGI windows. dip_process()
@@ -86,7 +118,15 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 	 * before the next descriptor update.
 	 */
 	if (dip->layout.plane[0].pitch != HD_RAW_STRIDE ||
-	    dip->layout.input_size != bytes)
+	    dip->layout.input_size != HD_RAW_STRIDE * CRZO_HEIGHT)
+		goto out;
+	if (bytes == 2400U * 1080) {
+		if (capacity >= 1920U * 1080 * (stream_nv12 ? 3 : 4) / 2)
+			ret = dip_fhd(dip, src, dst);
+		goto out;
+	}
+	if (bytes != dip->layout.input_size ||
+	    capacity < (stream_nv12 ? HD_Y_SIZE * 3 / 2 : HD_Y_SIZE * 2))
 		goto out;
 	memcpy(dip->raw.cpu, src, bytes);
 	for (unsigned int x = 0; x < HD_Y_STRIDE; x += HD_HALF) {
@@ -103,7 +143,8 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 			dip->failed = true;
 			break;
 		}
-		crzo_store(dip, dst, x, stream_nv12);
+		crzo_store(dip, dst, x, stream_nv12, HD_Y_STRIDE, CRZO_HEIGHT,
+			   0, CRZO_HEIGHT, 0, x ? CRZO_OVERLAP : 0);
 	}
 out:
 	mutex_unlock(&dip_lock);

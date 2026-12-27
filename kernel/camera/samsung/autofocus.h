@@ -2,14 +2,15 @@
 /* Contrast on the central green sites, normalized for illumination. */
 static u32 lens_score(void)
 {
+	unsigned int pitch = full_hd ? 2400 : 1600;
 	u32 energy = 0, light = 0;
 
 	for (int y = 180; y < 540; y += 4)
 		for (int x = 400; x < 1200; x += 5) {
-			const u8 *p = scratch + y * 1600 + x;
+			const u8 *p = scratch + (y + (full_hd ? 180 : 0)) * pitch + x + (full_hd ? 400 : 0);
 			int v = p[0] | ((p[1] & 3) << 8);
 			int h = p[5] | ((p[6] & 3) << 8);
-			int b = p[6400] | ((p[6401] & 3) << 8);
+			int b = p[4 * pitch] | ((p[4 * pitch + 1] & 3) << 8);
 
 			energy += abs(v - h) + abs(v - b);
 			light += max(8, v - 64);
