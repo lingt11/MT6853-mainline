@@ -2,6 +2,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
@@ -61,19 +62,47 @@ static int enum_fmt(struct file *f, void *p, struct v4l2_fmtdesc *d)
 	}
 	return 0;
 }
+
+#define IMAGE_MIN_SIDE 64U
+#define IMAGE_MAX_SIDE 4096U
+#define IMAGE_MAX_ROWS 3072U
+#define IMAGE_SRC_ALIGN 16U
+
+/* ENUM_FRAMESIZES has neither a queue direction nor a pixel budget.
+ * Report the common input/output rectangle. TRY_FMT additionally accepts
+ * tall frames within the area limit and finer MDP output alignment.
+ */
+static int image_sizes(struct file *f, void *priv, struct v4l2_frmsizeenum *s)
+{
+	struct image_node *n = video_drvdata(f);
+
+	if (s->index || (s->pixel_format != V4L2_PIX_FMT_NV12 &&
+			 s->pixel_format != V4L2_PIX_FMT_NV21 &&
+			 !(n->jpeg && s->pixel_format == V4L2_PIX_FMT_JPEG)))
+		return -EINVAL;
+	s->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+	s->stepwise = (struct v4l2_frmsize_stepwise) {
+		.min_width = IMAGE_MIN_SIDE, .max_width = IMAGE_MAX_SIDE,
+		.step_width = IMAGE_SRC_ALIGN,
+		.min_height = IMAGE_MIN_SIDE, .max_height = IMAGE_MAX_ROWS,
+		.step_height = 2,
+	};
+	return 0;
+}
+
 static int try_fmt(struct file *f, void *p, struct v4l2_format *fmt)
 {
 	struct image_ctx *c = ctx(file_to_v4l2_fh(f));
 	struct v4l2_pix_format *a = &fmt->fmt.pix;
 	bool jpg = is_jpeg(c, fmt->type);
-	u32 w = clamp_t(u32, a->width, 64, 4096) &
-		(V4L2_TYPE_IS_OUTPUT(fmt->type) ? ~15U : ~1U),
-	    h = clamp_t(u32, a->height, 64, 4096) & ~1U;
+	u32 w = clamp_t(u32, a->width, IMAGE_MIN_SIDE, IMAGE_MAX_SIDE) &
+		(V4L2_TYPE_IS_OUTPUT(fmt->type) ? ~(IMAGE_SRC_ALIGN - 1) : ~1U),
+	    h = clamp_t(u32, a->height, IMAGE_MIN_SIDE, IMAGE_MAX_SIDE) & ~1U;
 	if (jpg) {
 		w = c->t.src.width;
 		h = c->t.src.height;
 	}
-	if (w * h > 4096 * 3072)
+	if (w * h > IMAGE_MAX_SIDE * IMAGE_MAX_ROWS)
 		return -EINVAL;
 	*a = (struct v4l2_pix_format){
 		.width = w,
@@ -120,7 +149,22 @@ static int set_fmt(struct file *f, void *p, struct v4l2_format *fmt)
 static int get_selection(struct file *f, void *p, struct v4l2_selection *s)
 {
 	struct image_ctx *c = ctx(file_to_v4l2_fh(f));
-	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || c->node->jpeg)
+	s->flags = 0;
+	if (s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE && !c->node->jpeg) {
+		switch (s->target) {
+		case V4L2_SEL_TGT_COMPOSE:
+		case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+		case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+		case V4L2_SEL_TGT_COMPOSE_PADDED:
+			s->r = (struct v4l2_rect) {
+				.width = c->t.dst.width, .height = c->t.dst.height,
+			};
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
 	if (s->target == V4L2_SEL_TGT_CROP)
 		s->r = c->t.crop;
@@ -150,6 +194,9 @@ static int set_selection(struct file *f, void *p, struct v4l2_selection *s)
 }
 static const struct v4l2_ioctl_ops io = {
 	.vidioc_querycap = query,
+	.vidioc_enum_framesizes = image_sizes,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 	.vidioc_enum_fmt_vid_cap = enum_fmt,
 	.vidioc_enum_fmt_vid_out = enum_fmt,
 	.vidioc_try_fmt_vid_cap = try_fmt,

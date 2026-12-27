@@ -54,6 +54,8 @@ HEVC、VP8、VP9、MPEG-2、MPEG-4 和 H.263 解码在驱动内完成。H.264 �
 
 ### DMA-BUF 共享
 
+MDP 和 JPEG 通过 `VIDIOC_ENUM_FRAMESIZES` 枚举共用范围 64×64 至 4096×3072，宽度步长 16、高度步长 2。竖图高度可达 4096，总像素不超过 4096×3072。MDP 输出宽度也可按 2 对齐，具体尺寸用 `TRY_FMT` 查询。JPEG 输入裁剪区域固定为整帧，MDP 可查询输出合成区域。旋转和 JPEG 质量支持 V4L2 控件事件。
+
 MDP 和 JPEG 的 OUTPUT 可使用单平面 `V4L2_MEMORY_DMABUF` 导入可 vmap 的线性 NV12/NV21，要求无额外行填充，数据从偏移 0 开始。CAPTURE 使用 MMAP，可用 `VIDIOC_EXPBUF` 导出。按 QUERYBUF 的长度映射，按 DQBUF 的 bytesused 读取有效数据。
 
 例如将 MDP 的 NV12 输出交给 JPEG 时，等待 MDP 出队，用导出的 fd 在 JPEG 的 OUTPUT 入队。等 JPEG 完成并归还输入后才能复用 MDP 缓冲区。应用负责跨设备同步，提交期间不能并发读写。不支持同一缓冲区原地处理。
