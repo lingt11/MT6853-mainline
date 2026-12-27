@@ -9,6 +9,9 @@
 #include <linux/delay.h>
 #include <linux/input.h>
 #include <linux/io.h>
+#include <linux/interrupt.h>
+#include <linux/irqdomain.h>
+#include <linux/mfd/mt6359/registers.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -24,6 +27,7 @@ struct key_mon {
 	bool stable;
 	bool cand;
 	int count;
+	unsigned long next_sample;
 	int code;
 	const char *name;
 };
@@ -68,7 +72,7 @@ static int key_pm(struct notifier_block *nb, unsigned long event, void *unused)
 		/* Polling and delayed work are not wake sources for suspend-to-RAM. */
 		if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 			return notifier_from_errno(-EOPNOTSUPP);
-		v = pmic_read16(0x2a);
+		v = pmic_read16(MT6359_TOPSTATUS);
 		if (v < 0 || !(v & BIT(1)))
 			return NOTIFY_BAD;
 		WRITE_ONCE(sleeping, true);
@@ -105,9 +109,13 @@ static void key_mon_update(struct key_mon *k, bool raw)
 	}
 	if (k->count == 0 || raw != k->cand) {
 		k->cand = raw;
+		k->next_sample = jiffies + msecs_to_jiffies(10);
 		k->count = 1;
 		return;
 	}
+	if (time_before(jiffies, k->next_sample))
+		return;
+	k->next_sample = jiffies + msecs_to_jiffies(10);
 	if (++k->count < 3)
 		return;
 	k->stable = raw;
@@ -122,9 +130,54 @@ static void key_mon_update(struct key_mon *k, bool raw)
 		pr_info("%s %s\n", k->name, raw ? "pressed" : "released");
 }
 
+static void key_poll_work(struct work_struct *w);
+static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
+
+/* Stock Cannon wiring: the keypad has its own SPI, while EINT118
+ * carries all MT6359P events. Never drain another PMIC function. */
+#define POWER_BITS (BIT(0) | BIT(2))
+#define VOL_EVENT BIT(0)
+#define PWR_EVENT BIT(1)
+static unsigned int vol_irq, pwr_irq, confirmed;
+static unsigned long events;
+static bool key_irqs = true;
+static bool pwr_blocked;
+static u16 added_bits;
+extern int cannon_pmic_write16(u16 addr, u16 data);
+static typeof(&cannon_pmic_write16) pmic_write16;
+module_param(key_irqs, bool, 0444);
+module_param(confirmed, uint, 0444);
+MODULE_PARM_DESC(confirmed, "Observed key sources: bit 0 keypad, bit 1 PMIC");
+
+static irqreturn_t volume_event(int irq, void *data)
+{
+	set_bit(0, &events);
+	mod_delayed_work(system_wq, &key_poll_dw, 0);
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t power_event(int irq, void *data)
+{
+	int status = pmic_read16(MT6359_PSC_TOP_INT_STATUS0);
+
+	if (status >= 0 && (status & POWER_BITS) &&
+	    !pmic_write16(MT6359_PSC_TOP_INT_STATUS0, status & POWER_BITS)) {
+		set_bit(1, &events);
+		if (pmic_read16(MT6359_TOP_INT_STATUS0) == 0)
+			goto sample;
+	}
+	/* Unrelated level or bus fault: do not retrigger indefinitely. */
+	disable_irq_nosync(irq);
+	WRITE_ONCE(pwr_blocked, true);
+sample:
+	mod_delayed_work(system_wq, &key_poll_dw, 0);
+	return IRQ_HANDLED;
+}
+
 static void key_poll_work(struct work_struct *w)
 {
 	bool suspended = READ_ONCE(sleeping);
+	unsigned long pending = xchg(&events, 0);
 	u16 mem1 = suspended ? 0x3 : readw(kp + KP_MEM1);
 	bool volup = !(mem1 & BIT(0));
 	bool voldn = !(mem1 & BIT(1));
@@ -132,17 +185,32 @@ static void key_poll_work(struct work_struct *w)
 	int v;
 
 	polls++;
-	v = pmic_read16(0x2a);
+	v = pmic_read16(MT6359_TOPSTATUS);
 	if (!suspended) {
+		if (pending & VOL_EVENT) {
+			if (volup || voldn)
+				confirmed |= VOL_EVENT;
+		} else if ((volup && !keys[0].stable && !keys[0].count) ||
+			   (voldn && !keys[1].stable && !keys[1].count)) {
+			confirmed &= ~VOL_EVENT;
+		}
 		key_mon_update(&keys[0], volup);
 		key_mon_update(&keys[1], voldn);
 	}
+	if (v < 0 || READ_ONCE(pwr_blocked))
+		confirmed &= ~PWR_EVENT;
+	else if (pending & PWR_EVENT)
+		confirmed |= PWR_EVENT;
+	else if (!(v & BIT(1)) && !keys[2].stable && !keys[2].count)
+		confirmed &= ~PWR_EVENT;
 	if (v >= 0)
 		key_mon_update(&keys[2], !(v & BIT(1)));
 	else
 		keys[2].count = 0; /* Failed reads break the debounce sequence. */
 	/* Keep the original debounce cadence from the first edge to release. */
 	if (!suspended) {
+		if (confirmed == (VOL_EVENT | PWR_EVENT))
+			delay = 64;
 		for (int i = 0; i < ARRAY_SIZE(keys); i++)
 			if (keys[i].count || keys[i].stable)
 				delay = 10;
@@ -150,7 +218,76 @@ static void key_poll_work(struct work_struct *w)
 	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(delay));
 }
 
-static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
+static void start_key_irqs(void)
+{
+	struct device_node *np;
+	struct irq_domain *domain;
+	struct irq_fwspec spec = {
+		.param_count = 3,
+		.param = { 0, 74, IRQ_TYPE_EDGE_RISING },
+	};
+	unsigned int irq;
+	int ctrl;
+
+	if (!key_irqs)
+		return;
+	np = of_find_compatible_node(NULL, NULL, "arm,gic-v3");
+	if (np) {
+		spec.fwnode = of_fwnode_handle(np);
+		irq = irq_create_fwspec_mapping(&spec);
+		of_node_put(np);
+		if (irq && !request_irq(irq, volume_event, IRQF_TRIGGER_RISING,
+					"cannon-volume", keys_input))
+			vol_irq = irq;
+	}
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-pinctrl");
+	if (!np)
+		return;
+	domain = irq_find_host(np);
+	of_node_put(np);
+	if (!domain)
+		return;
+	irq = irq_find_mapping(domain, 118);
+	if (!irq || pmic_read16(MT6359_TOP_INT_STATUS0) != 0)
+		return;
+	ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
+	if (ctrl < 0)
+		return;
+	pmic_write16 = symbol_get(cannon_pmic_write16);
+	if (!pmic_write16)
+		return;
+	if (request_threaded_irq(irq, NULL, power_event,
+				 IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+				 "cannon-power-key", keys_input))
+		return;
+	pwr_irq = irq;
+	added_bits = POWER_BITS & ~ctrl;
+	if (added_bits) {
+		if (pmic_write16(MT6359_PSC_TOP_INT_CON0, ctrl | POWER_BITS))
+			return;
+		ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
+		if (ctrl < 0 || (ctrl & POWER_BITS) != POWER_BITS)
+			return;
+	}
+	enable_irq(irq);
+}
+
+static void stop_key_irqs(void)
+{
+	int ctrl;
+
+	if (vol_irq)
+		free_irq(vol_irq, keys_input);
+	if (pwr_irq) {
+		free_irq(pwr_irq, keys_input);
+		ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
+		if (ctrl >= 0 && added_bits)
+			pmic_write16(MT6359_PSC_TOP_INT_CON0, ctrl & ~added_bits);
+	}
+	if (pmic_write16)
+		symbol_put(cannon_pmic_write16);
+}
 
 static int __init cannon_keys_init(void)
 {
@@ -191,7 +328,7 @@ static int __init cannon_keys_init(void)
 	mem1 = readw(kp + KP_MEM1);
 	volup = !(mem1 & BIT(0));
 	voldn = !(mem1 & BIT(1));
-	v = pmic_read16(0x2a);
+	v = pmic_read16(MT6359_TOPSTATUS);
 	if (v >= 0)
 		pwr = !((v >> 1) & 1);
 	key_mon_init(&keys[0], KEY_VOLUMEUP, "volume-up", volup);
@@ -211,6 +348,7 @@ static int __init cannon_keys_init(void)
 		iounmap(kp);
 		return -EINVAL;
 	}
+	start_key_irqs();
 	schedule_delayed_work(&key_poll_dw, msecs_to_jiffies(10));
 	pr_info("ready (mem1=%04x top=%02x)\n", mem1, v);
 	return 0;
@@ -219,6 +357,7 @@ static int __init cannon_keys_init(void)
 static void __exit cannon_keys_exit(void)
 {
 	unregister_pm_notifier(&key_pm_nb);
+	stop_key_irqs();
 	cancel_delayed_work_sync(&wake_timer);
 	cancel_delayed_work_sync(&key_poll_dw);
 	if (keys_input)
