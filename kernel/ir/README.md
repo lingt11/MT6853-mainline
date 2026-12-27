@@ -12,4 +12,4 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/ir" modules
 
 将内核自己的 rc-core、gpio-ir-tx 和七个协议模块连同 cannon-ir.ko 安装到匹配的 Arch 模块树，运行 depmod。通过 modprobe cannon-ir 加载模块及软依赖。覆盖层要求 pinctrl@10005000 的 phandle 为 0x1e，不匹配时拒绝加载。如改用静态设备树，在根节点声明 compatible 为 gpio-ir-tx 的 ir-transmitter，使用 gpios = <&pio 139 0>，并从加载列表移除 cannon-ir。
 
-用 root 执行 `ir-ctl -d /dev/lirc0 --features` 可查看能力。原始文件每行使用 pulse 或 space 加微秒数。仅使用已知设备的遥控码，避免持续点亮发射管。
+通过 `ir-ctl` 向对应的 LIRC 设备发送遥控码。原始文件每行使用 pulse 或 space 加微秒数。仅使用已知设备的遥控码，避免持续点亮发射管。

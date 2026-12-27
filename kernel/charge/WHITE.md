@@ -5,9 +5,3 @@
 `cannon_bl` 注册 `lcd-backlight`，保留 `/sys/class/leds/lcd-backlight/{brightness,max_brightness,resume_brightness}`。亮度范围 0 至 2047。背光写入经 Linux backlight 接口传给 LM36273，和 `/sys/class/backlight/cannon-bl` 共用同一设备。
 
 切换 LED 框架后应同步重编 cannon_bl、cannon_charge、cannon_battery、cannon_gauge 和 cannon_keys，更新 boot 和系统模块目录中的所有副本及电量模块校验清单。
-
-```sh
-cat /sys/class/leds/white/max_brightness
-echo 1 | sudo tee /sys/class/leds/white/brightness
-echo 0 | sudo tee /sys/class/leds/white/brightness
-```

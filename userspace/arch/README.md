@@ -13,4 +13,4 @@ sha256sum cannon_gauge.ko > ../gauge.sha256
 sha256sum rng-core.ko cannon_trng.ko > ../rng.sha256
 ```
 
-电量保存配置见[电量计](../../kernel/gauge/)。initramfs 从 /v24 加载 RTC、SoC、GPU 温控与背光，从 /wifi13 加载调频模块并将目录复制到 /cannon13。RTC 驱动仅在系统时间尚未设定时用硬件时钟初始化 UTC。充电模块参数见[供电说明](../../kernel/charge/)。
+[电量保存](../../kernel/gauge/)和[供电策略](../../kernel/charge/)需与启动环境中的驱动配套。RTC 使用 UTC。

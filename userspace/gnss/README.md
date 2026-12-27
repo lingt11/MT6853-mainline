@@ -10,7 +10,7 @@ sh build-bridge.sh lab
 
 把构建后的 lab 目录以及 bootdsp.py、nmea.py 放入手机 /opt/cannon-gnss，安装 cannon-gnss.service 到 /etc/systemd/system 并执行 systemctl daemon-reload。
 
-服务将原厂库放在独立根目录中，以非特权用户运行，禁用外部网络与物理设备访问。宿主程序独占原始 GNSS 接口，检查初始化报文、52 个固件分片和返回序号，按类型和长度筛选导航命令。MT6853 型号字段为 0x220，引脚为 GPIO87。当前采用本机原厂 GPS 配置中的 26 MHz、0xff 和 2000 参数。
+服务以非特权身份在独立根目录中加载原厂库。宿主程序独占原始 GNSS 接口。
 
 ## 使用
 
@@ -22,6 +22,6 @@ sudo systemctl start cannon-gnss
 sudo systemctl stop cannon-gnss
 ```
 
-需要给应用提供数据时保持服务运行，串口为原始模式，使用 CRLF 行尾和 NMEA XOR 校验。服务启动时创建串口，停止时移除并释放 GPS 电源。运行期间阻止系统休眠。端口默认只允许 root 访问。一次使用一个读者，多个程序会争抢字节。若装有 gpsd，可使用只读方式接入该端口。
+需要给应用提供数据时保持服务运行，串口 `/run/cannon-gnss/nmea` 为原始模式，使用 CRLF 行尾和 NMEA XOR 校验。服务启动时创建串口，停止时移除并释放 GPS 电源。运行期间阻止系统休眠。端口默认只允许 root 访问。一次使用一个读者，多个程序会争抢字节。若装有 gpsd，可使用只读方式接入该端口。
 
 应用读取的 NMEA 包含真实位置，请勿公开。

@@ -1,6 +1,6 @@
 # Cannon microSD
 
-MSDC1 使用 0x11240000、0x11c70000 和 GIC SPI 103。基于原厂引脚与平台时钟映射，使用主线 mt6779-mmc 的控制器配置，4 位总线，限制在 25 MHz 和 3 V。未启用 UHS、SDIO、eMMC。GPIO4 高电平表示检测到卡。MT6360 LDO5 和 LDO3 分别对应卡供电和信号供电，访问由 cannon_charge 在 I²C5 上与充电和闪光灯串行化。
+MSDC1 支持 4 位 microSD 总线，最高 25 MHz、3 V。不支持 UHS、SDIO 和 eMMC。卡和信号供电由 `cannon_charge` 管理。
 
 控制器按卡检测状态决定是否上电。加载服务只注册设备，数据分区的挂载由系统管理。
 

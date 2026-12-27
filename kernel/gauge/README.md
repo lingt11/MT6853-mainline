@@ -11,8 +11,7 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/gauge" \
 
 ## 算法与限制
 
-- 首次加载使用原厂 battery0 的五档温度表。按温度和电压插值，用实时电流与内阻补偿端电压。表中电量按 50410 个 0.1 mAh 单位归一化，设计容量取 5000000 µAh。
-- 每 15 秒由父驱动使用原有的 FGADC 锁存，在同一把锁和同一次锁存内读取电流及 CAR 低字 0xd16、高字 0xd18 后再释放。采用原厂 5 mΩ 和 CAR_TUNE_VALUE 100 对应的 85 nAh/计数，保留不足 1 µAh 的余数。
+- 首次加载按温度、电压、电流和内阻估算剩余电量，之后使用硬件库仑计更新。
 - current_avg 是相邻成功采样间的平均电流，充电为正。charge_now 和 charge_counter 都是估计剩余电量。充电器报告 Full 时校准到满电。超过 10 A 等效变化的跳变被丢弃。
 - 尚未学习老化容量。charge_full 暂用设计值。
 
@@ -22,8 +21,4 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/gauge" \
 
 将匹配当前内核的 cannon_gauge.ko 和校验清单一起更新到持久模块目录和对应的 gauge.sha256。将 userspace/arch/load-gauge 安装为 /usr/local/lib/cannon-std/load-gauge，将 userspace/arch/save-gauge 安装为 /usr/local/lib/cannon-std/save-gauge，将 userspace/arch/gauge-save.conf 安装为 /etc/systemd/system/cannon-gauge.service.d/save.conf，然后执行 systemctl daemon-reload。原加载顺序不变。
 
-服务退出时从 root 只读的 snapshot 读取同一采样周期的剩余电量、CAR 和容量，连同启动标识及 RTC 秒数原子写入 /var/lib/cannon-gauge/last。采样超过 16 秒拒绝导出。下次加载只消费一次，要求不同启动、RTC 间隔 0 至 180 秒、容量匹配。无记录或读写失败时使用原 OCV 估算。
-
-重启可能清零 CAR。驱动在启动后 60 秒内同时比较连续计数与从零开始的变化，若从零计算的变化更小且在 5 A 估算边界内，则采用从零计数。与 OCV 相差超过设计或配置容量 10% 时丢弃恢复值。此判断属于估算，无法补偿断电期间未计量的耗电。不会修改充电阈值。
-
-可查看 /sys/module/cannon_gauge/parameters/ 下的 restored 和 counter_reset。后者表示本次采用了从零计数的分支。
+关机时保存电量计状态。下次启动时，驱动仅使用时间和容量匹配的有效记录，否则按开路电压估算。断电期间的耗电无法精确补偿。

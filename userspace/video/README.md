@@ -22,7 +22,7 @@ systemctl daemon-reload
 systemctl enable --now cannon-vpud.service
 ```
 
-升级前停用旧版各格式服务并移除旧模块的加载配置。会话由 cannon_video 互斥管理。服务阻塞等待 /dev/cannon-vpud 请求，在私有挂载、PID 和网络命名空间中运行原厂进程。/dev/cannon-vcu 仅供该进程使用。
+仅启用一套固件服务。原厂进程在独立的挂载、PID 和网络命名空间中运行，`/dev/cannon-vcu` 仅供该进程使用。
 
 ## 桌面应用
 
