@@ -23,6 +23,8 @@ make -C "$KDIR" M="$PWD/kernel/gauge" \
   KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules
 ```
 
+按键和触控中断就绪后，空闲检查间隔为 64 毫秒。首次确认触控中断后，触控检查间隔延长至 250 毫秒。电源键和音量键两路都确认后，按键检查也延长至 250 毫秒。发现漏报后缩短检查间隔，操作期间仍使用快速采样。电源键模块还负责分发 [耳机插拔中断](audio/machine/)，应先于声卡加载。
+
 触控固件和 GPU 覆盖层需要先生成 C 头文件。从仓库根目录调用各自的构建脚本即可。
 
 ```sh

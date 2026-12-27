@@ -425,7 +425,7 @@ static DECLARE_DELAYED_WORK(touch_poll_dw, touch_poll_work);
  * owns the mapping and the chained EINT controller. */
 static unsigned int touch_irq;
 static atomic_t edge_pending = ATOMIC_INIT(0);
-static bool irq_monitor;
+static bool irq_monitor, missed_edge;
 static bool use_irq = true;
 module_param(use_irq, bool, 0444);
 module_param(irq_monitor, bool, 0444);
@@ -465,11 +465,12 @@ static void touch_poll_work(struct work_struct *w)
 	bool irq_ready = !(di & BIT(14));
 	unsigned int delay;
 
-	/* Keep polling until an edge actually delivers a valid report.
-	 * Return to polling if the idle watchdog finds a missed assertion. */
+	/* A missed assertion restores the fast watchdog until a valid edge. */
 	if (irq_ready && !edge && !touch_active &&
-	    time_after_eq(jiffies, touch_until))
+	    time_after_eq(jiffies, touch_until)) {
+		missed_edge = true;
 		WRITE_ONCE(irq_monitor, false);
+	}
 
 	/*
 	 * The command interrupt is not always raised for the final release
@@ -495,8 +496,10 @@ static void touch_poll_work(struct work_struct *w)
 			if (irq_ready && touch_active)
 				touch_report_release_all();
 		} else if ((rx[0] & 0xf0) == 0x90) {
-			if (edge)
+			if (edge) {
+				missed_edge = false;
 				WRITE_ONCE(irq_monitor, true);
+			}
 			touch_handle_report(rx);
 		} else if (debug && irq_ready) {
 			pr_info("bad touch hdr %02x %02x\n", rx[0], rx[1]);
@@ -504,7 +507,9 @@ static void touch_poll_work(struct work_struct *w)
 	}
 	/* An edge queued during SPI must take precedence over this timer. */
 	polls++;
-	delay = READ_ONCE(irq_monitor) ? 120 : 16;
+	delay = touch_irq && !missed_edge ? 64 : 16;
+	if (READ_ONCE(irq_monitor))
+		delay = 250;
 	if (touch_active || time_before(jiffies, touch_until))
 		delay = 4;
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw,

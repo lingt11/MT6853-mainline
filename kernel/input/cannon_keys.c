@@ -12,6 +12,8 @@
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
 #include <linux/mfd/mt6359/registers.h>
+#include <linux/mfd/mt6359/core.h>
+#include <linux/notifier.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -141,7 +143,21 @@ static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
 static unsigned int vol_irq, pwr_irq, confirmed;
 static unsigned long events;
 static bool key_irqs = true;
-static bool pwr_blocked;
+static bool pwr_blocked, pwr_ready;
+static unsigned int missed;
+static BLOCKING_NOTIFIER_HEAD(audio_irq);
+module_param(pwr_blocked, bool, 0444);
+
+int cannon_accdet_notify(struct notifier_block *nb, bool add);
+int cannon_accdet_notify(struct notifier_block *nb, bool add)
+{
+	if (!add)
+		return blocking_notifier_chain_unregister(&audio_irq, nb);
+	if (!READ_ONCE(pwr_ready) || READ_ONCE(pwr_blocked))
+		return -ENXIO;
+	return blocking_notifier_chain_register(&audio_irq, nb);
+}
+EXPORT_SYMBOL_GPL(cannon_accdet_notify);
 static u16 added_bits;
 extern int cannon_pmic_write16(u16 addr, u16 data);
 static typeof(&cannon_pmic_write16) pmic_write16;
@@ -152,25 +168,41 @@ MODULE_PARM_DESC(confirmed, "Observed key sources: bit 0 keypad, bit 1 PMIC");
 static irqreturn_t volume_event(int irq, void *data)
 {
 	set_bit(0, &events);
-	mod_delayed_work(system_wq, &key_poll_dw, 0);
+	mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t power_event(int irq, void *data)
 {
-	int status = pmic_read16(MT6359_PSC_TOP_INT_STATUS0);
+	int top, status;
 
-	if (status >= 0 && (status & POWER_BITS) &&
-	    !pmic_write16(MT6359_PSC_TOP_INT_STATUS0, status & POWER_BITS)) {
-		set_bit(1, &events);
-		if (pmic_read16(MT6359_TOP_INT_STATUS0) == 0)
-			goto sample;
+	/* EINT118 is level triggered. Drain owned sources before unmasking,
+	 * including a power edge arriving during ACCDET acknowledgement.
+	 */
+	for (int i = 0; i < 4; i++) {
+		top = pmic_read16(MT6359_TOP_INT_STATUS0);
+		if (!top)
+			return IRQ_HANDLED;
+		if (top < 0)
+			break;
+		if (top & BIT(MT6359_PSC_TOP)) {
+			status = pmic_read16(MT6359_PSC_TOP_INT_STATUS0);
+			if (status >= 0 && (status & POWER_BITS) &&
+			    !pmic_write16(MT6359_PSC_TOP_INT_STATUS0, status & POWER_BITS)) {
+				set_bit(1, &events);
+				mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
+			}
+		}
+		if (top & BIT(MT6359_AUD_TOP))
+			blocking_notifier_call_chain(&audio_irq, top, NULL);
 	}
+	if (pmic_read16(MT6359_TOP_INT_STATUS0) == 0)
+		return IRQ_HANDLED;
 	/* Unrelated level or bus fault: do not retrigger indefinitely. */
 	disable_irq_nosync(irq);
 	WRITE_ONCE(pwr_blocked, true);
-sample:
-	mod_delayed_work(system_wq, &key_poll_dw, 0);
+	blocking_notifier_call_chain(&audio_irq, 0, NULL);
+	mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
 	return IRQ_HANDLED;
 }
 
@@ -188,34 +220,41 @@ static void key_poll_work(struct work_struct *w)
 	v = pmic_read16(MT6359_TOPSTATUS);
 	if (!suspended) {
 		if (pending & VOL_EVENT) {
-			if (volup || voldn)
+			if (volup || voldn) {
 				confirmed |= VOL_EVENT;
+				missed &= ~VOL_EVENT;
+			}
 		} else if ((volup && !keys[0].stable && !keys[0].count) ||
 			   (voldn && !keys[1].stable && !keys[1].count)) {
 			confirmed &= ~VOL_EVENT;
+			missed |= VOL_EVENT;
 		}
 		key_mon_update(&keys[0], volup);
 		key_mon_update(&keys[1], voldn);
 	}
 	if (v < 0 || READ_ONCE(pwr_blocked))
 		confirmed &= ~PWR_EVENT;
-	else if (pending & PWR_EVENT)
+	else if (pending & PWR_EVENT) {
 		confirmed |= PWR_EVENT;
-	else if (!(v & BIT(1)) && !keys[2].stable && !keys[2].count)
+		missed &= ~PWR_EVENT;
+	} else if (!(v & BIT(1)) && !keys[2].stable && !keys[2].count) {
 		confirmed &= ~PWR_EVENT;
+		missed |= PWR_EVENT;
+	}
 	if (v >= 0)
 		key_mon_update(&keys[2], !(v & BIT(1)));
 	else
 		keys[2].count = 0; /* Failed reads break the debounce sequence. */
 	/* Keep the original debounce cadence from the first edge to release. */
 	if (!suspended) {
-		if (confirmed == (VOL_EVENT | PWR_EVENT))
-			delay = 64;
+		if (vol_irq && READ_ONCE(pwr_ready) && !READ_ONCE(pwr_blocked) &&
+		    !missed && v >= 0)
+			delay = confirmed == (VOL_EVENT | PWR_EVENT) ? 250 : 64;
 		for (int i = 0; i < ARRAY_SIZE(keys); i++)
 			if (keys[i].count || keys[i].stable)
 				delay = 10;
 	}
-	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(delay));
+	queue_delayed_work(system_dfl_wq, to_delayed_work(w), msecs_to_jiffies(delay));
 }
 
 static void start_key_irqs(void)
@@ -270,6 +309,7 @@ static void start_key_irqs(void)
 		if (ctrl < 0 || (ctrl & POWER_BITS) != POWER_BITS)
 			return;
 	}
+	WRITE_ONCE(pwr_ready, true);
 	enable_irq(irq);
 }
 
@@ -349,7 +389,7 @@ static int __init cannon_keys_init(void)
 		return -EINVAL;
 	}
 	start_key_irqs();
-	schedule_delayed_work(&key_poll_dw, msecs_to_jiffies(10));
+	queue_delayed_work(system_dfl_wq, &key_poll_dw, msecs_to_jiffies(10));
 	pr_info("ready (mem1=%04x top=%02x)\n", mem1, v);
 	return 0;
 }

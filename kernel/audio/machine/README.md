@@ -1,6 +1,8 @@
 # Cannon 3.5 mm 耳机
 
-驱动在主编解码器完成 MTKAIF 校准后，使用已有的 MT6359 音频 regmap 配置 ACCDET EINT0。当前板级 MFD 未向音频驱动提供 PMIC 中断域，使用可冻结的内核延迟任务，每 250 ms 读取一次。两次一致的插入或拔出状态才通过 ALSA Headphone Jack 和 Linux 输入设备上报。未启用耳机话筒偏压或线控按键。提供独立 ACCDET 组件的设备树会跳过这套轮询逻辑。
+驱动在主编解码器完成 MTKAIF 校准后，使用已有的 MT6359 音频 regmap 配置 ACCDET EINT0。电源键驱动负责 MT6359P 的 EINT118，音频驱动在同一线程中仅确认 ACCDET EINT0，再交给可冻结工作队列处理插拔。稳定时每 2 秒复查一次，状态变化后间隔 50 毫秒确认第二次采样，再通过 ALSA Headphone Jack 和 Linux 输入设备上报。未加载按键模块、共享中断被屏蔽或启用失败时每 250 毫秒轮询。未启用耳机话筒偏压或线控按键。提供独立 ACCDET 组件的设备树会跳过这套检测。
+
+先加载 `cannon_keys`，再加载 `cannon_snd`。音频模块参数 `jack_irq` 表示插拔中断已配置，`jack_events` 为已接收的插拔中断次数，`jack_polls` 为检查次数。卸载时先释放声卡，再卸载按键驱动。
 
 从仓库根目录执行 `make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/audio/machine" modules`。将 cannon_snd.ko 安装到匹配的持久模块目录，运行 depmod，并同步 userspace/cannon-support/files/usr/share/alsa/ucm2/conf.d/cannon-mt6359/HiFi.conf。停用检测可设置模块参数 jack_detect=0。
 

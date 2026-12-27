@@ -30,7 +30,9 @@ static void hp_start(struct snd_soc_pcm_runtime *rtd)
 		goto fail;
 	hp->last = -1;
 	hp->present = false;
+	mutex_init(&hp->lock);
 	INIT_DELAYED_WORK(&hp->poll, hp_poll);
+	hp_enable_irq(hp);
 	queue_delayed_work(system_freezable_wq, &hp->poll, msecs_to_jiffies(250));
 	return;
 fail:
@@ -43,6 +45,7 @@ static void hp_stop(struct snd_soc_pcm_runtime *rtd)
 	struct cannon_card_state *s = snd_soc_card_get_drvdata(rtd->card);
 
 	if (s->hp.n) {
+		hp_disable_irq(&s->hp);
 		cancel_delayed_work_sync(&s->hp.poll);
 		hp_restore(&s->hp);
 	}

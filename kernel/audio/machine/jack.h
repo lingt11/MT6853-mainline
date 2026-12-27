@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6359P mode 4, EINT0, internal resistor. No mic bias or ADC changes. */
 #include <linux/regmap.h>
+#include <linux/notifier.h>
+#include <linux/mutex.h>
 #include <linux/workqueue.h>
 #include "mt6359.h"
 
@@ -30,7 +32,18 @@ static const struct jack_field jack_setup[] = {
 	  ACCDET_EINT0_INVERTER_SW_EN_MASK_SFT },
 };
 
+extern int cannon_accdet_notify(struct notifier_block *nb, bool add);
+static bool jack_irq;
+static unsigned long jack_events, jack_polls;
+module_param(jack_irq, bool, 0444);
+module_param(jack_events, ulong, 0444);
+module_param(jack_polls, ulong, 0444);
+
 struct cannon_hp {
+	struct mutex lock;
+	struct notifier_block nb;
+	typeof(&cannon_accdet_notify) notify;
+	bool enabled, unmasked;
 	struct delayed_work poll;
 	struct snd_jack *jack;
 	struct regmap *map;
@@ -71,38 +84,142 @@ static int hp_change(struct cannon_hp *hp, bool in)
 	return 0;
 }
 
+/* Caller serializes the ACCDET clear pulse against the watchdog. */
+static int hp_ack(struct cannon_hp *hp)
+{
+	unsigned int irq;
+	unsigned int clear = ACCDET_EINT0_IRQ_CLR_MASK_SFT;
+	int ret;
+
+	ret = regmap_read(hp->map, ACCDET_IRQ_ADDR, &irq);
+	if (ret)
+		return ret;
+	if (irq & ACCDET_EINT0_IRQ_MASK_SFT) {
+		ret = regmap_update_bits(hp->map, ACCDET_IRQ_ADDR, clear, clear);
+		if (ret)
+			return ret;
+		usleep_range(200, 300);
+	}
+	if (irq & (ACCDET_EINT0_IRQ_MASK_SFT | clear)) {
+		ret = regmap_update_bits(hp->map, ACCDET_IRQ_ADDR, clear, 0);
+		if (ret)
+			return ret;
+	}
+	return regmap_write(hp->map, RG_INT_STATUS_ACCDET_EINT0_ADDR,
+			    RG_INT_STATUS_ACCDET_EINT0_MASK_SFT);
+}
+
+static int hp_event(struct notifier_block *nb, unsigned long top, void *data)
+{
+	struct cannon_hp *hp = container_of(nb, struct cannon_hp, nb);
+	unsigned int status;
+
+	if (!top) {
+		WRITE_ONCE(jack_irq, false);
+		mod_delayed_work(system_freezable_wq, &hp->poll, 0);
+		return NOTIFY_OK;
+	}
+	mutex_lock(&hp->lock);
+	if (regmap_read(hp->map, RG_INT_STATUS_ACCDET_EINT0_ADDR, &status) ||
+	    !(status & RG_INT_STATUS_ACCDET_EINT0_MASK_SFT)) {
+		mutex_unlock(&hp->lock);
+		return NOTIFY_DONE;
+	}
+	jack_events++;
+	if (hp_ack(hp))
+		WRITE_ONCE(jack_irq, false);
+	mod_delayed_work(system_freezable_wq, &hp->poll, 0);
+	mutex_unlock(&hp->lock);
+	return NOTIFY_OK;
+}
+
 static void hp_poll(struct work_struct *work)
 {
 	struct cannon_hp *hp = container_of(to_delayed_work(work), struct cannon_hp, poll);
-	unsigned int v, irq;
+	unsigned int v, irq, delay = 250;
 	int state;
 
+	mutex_lock(&hp->lock);
+	jack_polls++;
 	if (regmap_read(hp->map, ACCDET_EINT0_MEM_IN_ADDR, &v) ||
 	    regmap_read(hp->map, ACCDET_IRQ_ADDR, &irq))
 		goto again;
-	if (irq & ACCDET_EINT0_IRQ_MASK_SFT) {
-		unsigned int clear = ACCDET_EINT0_IRQ_CLR_MASK_SFT;
+	if ((irq & (ACCDET_EINT0_IRQ_MASK_SFT | ACCDET_EINT0_IRQ_CLR_MASK_SFT)) &&
+	    hp_ack(hp))
+		goto again;
 
-		if (regmap_update_bits(hp->map, ACCDET_IRQ_ADDR, clear, clear))
-			goto again;
-		usleep_range(200, 300);
-		if (regmap_update_bits(hp->map, ACCDET_IRQ_ADDR, clear, 0))
-			goto again;
-		regmap_write(hp->map, RG_INT_STATUS_ACCDET_EINT0_ADDR,
-			     RG_INT_STATUS_ACCDET_EINT0_MASK_SFT);
-	}
 	state = (v >> ACCDET_EINT0_MEM_IN_SFT) & ACCDET_EINT0_MEM_IN_MASK;
-	/* Reject intermediate states. Two matching samples debounce contact bounce. */
-	if (state == hp->last && (state == 0 || state == 3) &&
-	    hp->present != (state == 0)) {
-		if (!hp_change(hp, state == 0)) {
-			hp->present = state == 0;
-			snd_jack_report(hp->jack, hp->present ? SND_JACK_HEADPHONE : 0);
-		}
+	if (state != hp->last) {
+		hp->last = state;
+		delay = 50;
+		goto again;
 	}
-	hp->last = state;
+	if (state != 0 && state != 3)
+		goto again;
+	if (hp->present != (state == 0)) {
+		if (hp_change(hp, state == 0))
+			goto again;
+		hp->present = state == 0;
+		snd_jack_report(hp->jack, hp->present ? SND_JACK_HEADPHONE : 0);
+	}
+	if (READ_ONCE(jack_irq))
+		delay = 2000;
 again:
-	queue_delayed_work(system_freezable_wq, &hp->poll, msecs_to_jiffies(250));
+	queue_delayed_work(system_freezable_wq, &hp->poll, msecs_to_jiffies(delay));
+	mutex_unlock(&hp->lock);
+}
+
+static void hp_disable_irq(struct cannon_hp *hp)
+{
+	if (!hp->notify)
+		return;
+	if (hp->enabled)
+		regmap_write(hp->map, MT6359_AUD_TOP_INT_CON0_CLR, BIT(6));
+	if (hp->unmasked)
+		regmap_write(hp->map, MT6359_AUD_TOP_INT_MASK_CON0_SET, BIT(6));
+	hp->notify(&hp->nb, false);
+	symbol_put(cannon_accdet_notify);
+	hp->notify = NULL;
+	hp->enabled = hp->unmasked = false;
+	WRITE_ONCE(jack_irq, false);
+}
+
+static void hp_enable_irq(struct cannon_hp *hp)
+{
+	unsigned int mask, ctrl;
+
+	if (regmap_read(hp->map, MT6359_AUD_TOP_INT_CON0, &ctrl) ||
+	    regmap_read(hp->map, MT6359_AUD_TOP_INT_MASK_CON0, &mask) ||
+	    hp_ack(hp))
+		return;
+	hp->nb.notifier_call = hp_event;
+	hp->notify = symbol_get(cannon_accdet_notify);
+	if (!hp->notify)
+		return;
+	WRITE_ONCE(jack_irq, true);
+	if (hp->notify(&hp->nb, true)) {
+		WRITE_ONCE(jack_irq, false);
+		symbol_put(cannon_accdet_notify);
+		hp->notify = NULL;
+		return;
+	}
+	if (!(ctrl & BIT(6))) {
+		hp->enabled = true;
+		if (regmap_write(hp->map, MT6359_AUD_TOP_INT_CON0_SET, BIT(6)))
+			goto fail;
+	}
+	if (mask & BIT(6)) {
+		hp->unmasked = true;
+		if (regmap_write(hp->map, MT6359_AUD_TOP_INT_MASK_CON0_CLR, BIT(6)))
+			goto fail;
+	}
+	if (regmap_read(hp->map, MT6359_AUD_TOP_INT_CON0, &ctrl) ||
+	    regmap_read(hp->map, MT6359_AUD_TOP_INT_MASK_CON0, &mask) ||
+	    !(ctrl & BIT(6)) || (mask & BIT(6)))
+		goto fail;
+	return;
+fail:
+	hp_disable_irq(hp);
 }
 
 static void hp_start(struct snd_soc_pcm_runtime *rtd);
