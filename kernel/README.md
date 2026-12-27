@@ -4,7 +4,7 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[面板时序补丁](display/refresh.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
 
 MT6853 的 UFS 驱动按 Auto-Hibern8 定时器向上取整到毫秒，再加 5 毫秒设置时钟门控延迟。当前设备的链路定时器为 1 毫秒，门控延迟配置为 6 毫秒，实际执行受内核时钟节拍和工作队列调度影响。未启用自动链路休眠时保留 10 毫秒默认值。
 
@@ -49,4 +49,4 @@ bash kernel/gpu/build-modules.sh "$KDIR"
 
 通过 `/sys/class/watchdog/watchdog0/` 的 `identity`、`state`、`timeout`、`bootstatus` 和 `nowayout` 属性查询硬件看门狗，无需打开设备文件。启用这些只读属性不会自动启动看门狗。直接打开 `/dev/watchdog0` 可能开始倒计时，需要由负责定时喂狗的程序管理。
 
-Cannon 的 DSI 管线串联 OVL0_2L 和 OVL0，只有前者向 DRM 报告垂直同步。显示同步补丁关闭下游 OVL0 遗留的帧完成中断，保留两级图层处理。面板模式、像素时钟和翻页接口不变。
+Cannon 的 DSI 管线串联 OVL0_2L 和 OVL0，只有前者向 DRM 报告垂直同步。显示同步补丁关闭下游 OVL0 遗留的帧完成中断，保留两级图层处理。面板时序补丁保持 1200 Mbps 的 DSI 单通道速率和水平时序，将垂直前肩设为 329 行。DRM 模式为 1080×2340、60 Hz。

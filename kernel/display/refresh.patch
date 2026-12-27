@@ -1,0 +1,26 @@
+--- a/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
++++ b/drivers/gpu/drm/panel/panel-j22-43-03-0b-vdo.c
+@@ -42,15 +42,19 @@
+ }
+ 
+ static const struct drm_display_mode j22_43_03_0b_mode = {
+-	.clock = 184507,
++	/* The fixed 1200 Mbps link scans 2492 lines in 15.376 ms.
++	 * Extend vertical blanking to 2701 lines per frame at 60 Hz.
++	 * Preserve lane timing, horizontal packet sizes and active area.
++	 */
++	.clock = 199982,
+ 	.hdisplay = 1080,
+ 	.hsync_start = 1080 + 114,
+ 	.hsync_end = 1080 + 114 + 18,
+ 	.htotal = 1080 + 114 + 18 + 22,
+ 	.vdisplay = 2340,
+-	.vsync_start = 2340 + 120,
+-	.vsync_end = 2340 + 120 + 4,
+-	.vtotal = 2340 + 120 + 4 + 28,
++	.vsync_start = 2340 + 329,
++	.vsync_end = 2340 + 329 + 4,
++	.vtotal = 2340 + 329 + 4 + 28,
+ 	.width_mm = 71,
+ 	.height_mm = 155,
+ 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,

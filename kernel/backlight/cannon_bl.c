@@ -2,19 +2,12 @@
 /* Cannon-only I2C7 LM36273. No writes to panel bias or HBM. */
 #include "bus.inc"
 #include <linux/device.h>
+#include <linux/leds.h>
 #include <linux/backlight.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include "curve.inc"
 static DEFINE_MUTEX(lock);
-static struct class *leds;
-struct class *cannon_led_class(void);
-struct class *cannon_led_class(void)
-{
-	return leds;
-}
-EXPORT_SYMBOL_GPL(cannon_led_class);
-static struct device *dev;
 static struct backlight_device *bdev;
 static int last = 208, original;
 static int read_code(void)
@@ -142,49 +135,36 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(cannon_lm36273_bias_conf);
-static ssize_t brightness_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	int code;
+static int bl_get_brightness(struct backlight_device *bd);
 
-	mutex_lock(&lock);
-	code = bus_open();
-	if (!code)
-		code = read_code();
-	bus_close();
-	if (code >= 0)
-		code = code && code == curve[last] ? last : level(code);
-	mutex_unlock(&lock);
-	return code < 0 ? code : sysfs_emit(buf, "%d\n", code);
+static enum led_brightness lcd_get(struct led_classdev *led)
+{
+	return bl_get_brightness(bdev);
 }
-static ssize_t brightness_store(struct device *d, struct device_attribute *a,
-				const char *buf, size_t count)
-{
-	unsigned int v;
-	int ret;
 
-	if (kstrtouint(buf, 10, &v) || v >= ARRAY_SIZE(curve))
+static int lcd_set(struct led_classdev *led, enum led_brightness v)
+{
+	if (v >= ARRAY_SIZE(curve))
 		return -EINVAL;
-	mutex_lock(&lock);
-	ret = change(curve[v]);
-	if (!ret && v)
-		last = v;
-	mutex_unlock(&lock);
-	return ret ? ret : count;
+	return backlight_device_set_brightness(bdev, v);
 }
-static ssize_t max_brightness_show(struct device *d, struct device_attribute *a, char *buf)
-{
-	return sysfs_emit(buf, "2047\n");
-}
+
 static ssize_t resume_brightness_show(struct device *d, struct device_attribute *a, char *buf)
 {
 	return sysfs_emit(buf, "%d\n", READ_ONCE(last));
 }
-static DEVICE_ATTR_RW(brightness);
-static DEVICE_ATTR_RO(max_brightness);
 static DEVICE_ATTR_RO(resume_brightness);
-static struct attribute *bl_attrs[] = { &dev_attr_brightness.attr,
-	&dev_attr_max_brightness.attr, &dev_attr_resume_brightness.attr, NULL };
+static struct attribute *bl_attrs[] = { &dev_attr_resume_brightness.attr, NULL };
 ATTRIBUTE_GROUPS(bl);
+
+static struct led_classdev lcd = {
+	.name = "lcd-backlight",
+	.max_brightness = ARRAY_SIZE(curve) - 1,
+	.flags = LED_RETAIN_AT_SHUTDOWN | LED_REJECT_NAME_CONFLICT,
+	.brightness_get = lcd_get,
+	.brightness_set_blocking = lcd_set,
+	.groups = bl_groups,
+};
 
 static int bl_get_brightness(struct backlight_device *bd)
 {
@@ -263,17 +243,6 @@ static int __init start(void)
 	bus_close();
 	if (ret)
 		goto fail;
-	leds = class_create("leds");
-	if (IS_ERR(leds)) {
-		ret = PTR_ERR(leds);
-		goto fail;
-	}
-	dev = device_create_with_groups(leds, NULL, 0, NULL, bl_groups, "lcd-backlight");
-	if (IS_ERR(dev)) {
-		ret = PTR_ERR(dev);
-		class_destroy(leds);
-		goto fail;
-	}
 	{
 		struct device *gpu = bus_find_device_by_name(&platform_bus_type, NULL,
 							      "13000000.gpu");
@@ -290,10 +259,13 @@ static int __init start(void)
 		if (IS_ERR(bdev)) {
 			ret = PTR_ERR(bdev);
 			bdev = NULL;
-			device_unregister(dev);
-			class_destroy(leds);
 			goto fail;
 		}
+	}
+	ret = led_classdev_register(NULL, &lcd);
+	if (ret) {
+		backlight_device_unregister(bdev);
+		goto fail;
 	}
 	return 0;
 fail:
@@ -302,14 +274,12 @@ fail:
 }
 static void __exit stop(void)
 {
-	if (bdev)
-		backlight_device_unregister(bdev);
-	device_unregister(dev);
-	class_destroy(leds);
+	led_classdev_unregister(&lcd);
+	backlight_device_unregister(bdev);
 	change(original);
 	release();
 }
 module_init(start);
 module_exit(stop);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Cannon LM36273 LED brightness compatibility for kernel #28");
+MODULE_DESCRIPTION("Cannon LM36273 backlight and LED class");

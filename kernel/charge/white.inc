@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6360 ISNK1 only. The other sinks and flash channels are independent. */
-extern struct class *cannon_led_class(void);
-static struct device *white_dev;
+#include <linux/leds.h>
+static bool white_registered;
 static bool white_owned;
 static u8 saved_enable, saved_level;
 
@@ -59,59 +59,41 @@ out:
 	return ret;
 }
 
-static ssize_t brightness_show(struct device *d, struct device_attribute *a, char *buf)
+static enum led_brightness white_get(struct led_classdev *led)
 {
 	int ret = white_update(-1);
 
-	return ret < 0 ? ret : sysfs_emit(buf, "%d\n", ret);
+	return ret < 0 ? led->brightness : min(ret, 3);
 }
-static ssize_t brightness_store(struct device *d, struct device_attribute *a,
-				const char *buf, size_t count)
-{
-	unsigned int value;
-	int ret = kstrtouint(buf, 10, &value);
 
-	if (ret)
-		return ret;
-	if (value > 3)
-		return -ERANGE;
-	ret = white_update(value);
-	if (ret)
-		return ret;
-	return count;
-}
-static ssize_t max_brightness_show(struct device *d, struct device_attribute *a, char *buf)
+static int white_set(struct led_classdev *led, enum led_brightness value)
 {
-	return sysfs_emit(buf, "3\n");
+	return value <= 3 ? white_update(value) : -ERANGE;
 }
-static DEVICE_ATTR_RW(brightness);
-static DEVICE_ATTR_RO(max_brightness);
-static struct attribute *white_attrs[] = {
-	&dev_attr_brightness.attr, &dev_attr_max_brightness.attr, NULL,
+
+static struct led_classdev white = {
+	.name = "white",
+	.max_brightness = 3,
+	.flags = LED_RETAIN_AT_SHUTDOWN | LED_REJECT_NAME_CONFLICT,
+	.brightness_get = white_get,
+	.brightness_set_blocking = white_set,
 };
-ATTRIBUTE_GROUPS(white);
 
 static void start_white(void)
 {
-	struct class *(*get_class)(void) = symbol_get(cannon_led_class);
-	struct device *d;
+	int ret = led_classdev_register(parent, &white);
 
-	if (!get_class)
-		return;
-	d = device_create_with_groups(get_class(), parent, 0, NULL, white_groups, "white");
-	if (IS_ERR(d)) {
-		symbol_put(cannon_led_class);
-		return;
-	}
-	white_dev = d;
+	if (ret)
+		pr_warn("cannon-white: registration failed (%d)\n", ret);
+	else
+		white_registered = true;
 }
 
 static void stop_white(void)
 {
-	if (!white_dev)
+	if (!white_registered)
 		return;
-	device_unregister(white_dev);
+	led_classdev_unregister(&white);
 	if (white_update(-2))
 		pr_warn("cannon-white: restore failed\n");
-	symbol_put(cannon_led_class);
 }
