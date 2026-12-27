@@ -1,0 +1,231 @@
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -132,6 +132,17 @@
+ 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+ 	int i;
+ 
++	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
++		struct mtk_ddp_comp *comp;
++
++		comp = mtk_crtc->ddp_comp[i];
++		/* The connector route slot is empty until the first enable */
++		if (!comp)
++			continue;
++
++		mtk_ddp_comp_unregister_vblank_cb(comp);
++	}
++
+ 	mtk_mutex_put(mtk_crtc->mutex);
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+ 	if (mtk_crtc->cmdq_client.chan) {
+@@ -140,17 +151,6 @@
+ 		mtk_crtc->cmdq_client.chan = NULL;
+ 	}
+ #endif
+-
+-	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+-		struct mtk_ddp_comp *comp;
+-
+-		comp = mtk_crtc->ddp_comp[i];
+-		/* The connector route slot is empty until the first enable */
+-		if (!comp)
+-			continue;
+-
+-		mtk_ddp_comp_unregister_vblank_cb(comp);
+-	}
+ 
+ 	drm_crtc_cleanup(crtc);
+ }
+@@ -945,7 +945,11 @@
+ 	return 0;
+ 
+ err_cleanup_crtc:
+-	drm_crtc_cleanup(&mtk_crtc->base);
++	/* Early allocation failures precede insertion into the CRTC list.
++	 * Only a linked CRTC can be removed by drm_crtc_cleanup().
++	 */
++	if (mtk_crtc->base.head.next)
++		drm_crtc_cleanup(&mtk_crtc->base);
+ 	return ret;
+ }
+ 
+@@ -1101,9 +1105,6 @@
+ 			if (comp->funcs->ctm_set)
+ 				has_ctm = true;
+ 		}
+-
+-		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
+-						&mtk_crtc->base);
+ 	}
+ 
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+@@ -1111,13 +1112,15 @@
+ 
+ 	mtk_crtc->planes = devm_kzalloc_objs(dev, struct drm_plane,
+ 					     num_comp_planes);
+-	if (!mtk_crtc->planes)
+-		return -ENOMEM;
++	if (!mtk_crtc->planes) {
++		ret = -ENOMEM;
++		goto put_mutex;
++	}
+ 
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 		ret = mtk_crtc_init_comp_planes(drm_dev, mtk_crtc, i, crtc_i);
+ 		if (ret)
+-			return ret;
++			goto put_mutex;
+ 	}
+ 
+ 	/*
+@@ -1129,7 +1132,7 @@
+ 
+ 	ret = mtk_crtc_init(drm_dev, mtk_crtc, crtc_i);
+ 	if (ret < 0)
+-		return ret;
++		goto put_mutex;
+ 
+ 	if (gamma_lut_size)
+ 		drm_mode_crtc_set_gamma_size(&mtk_crtc->base, gamma_lut_size);
+@@ -1202,5 +1205,13 @@
+ 		mtk_crtc->ddp_comp_nr++;
+ 	}
+ 
++	/* Publish callbacks only after all fallible setup has completed. */
++	for (i = 0; i < path_len; i++)
++		mtk_ddp_comp_register_vblank_cb(mtk_crtc->ddp_comp[i],
++					       mtk_crtc_ddp_irq, &mtk_crtc->base);
+ 	return 0;
+-}
++
++put_mutex:
++	mtk_mutex_put(mtk_crtc->mutex);
++	return ret;
++}
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -165,6 +165,7 @@
+ 	void __iomem			*regs;
+ 	struct cmdq_client_reg		cmdq_reg;
+ 	const struct mtk_disp_ovl_data	*data;
++	int				vblank_irq;
+ 	void				(*vblank_cb)(void *data);
+ 	void				*vblank_cb_data;
+ };
+@@ -172,6 +173,7 @@
+ static irqreturn_t mtk_disp_ovl_irq_handler(int irq, void *dev_id)
+ {
+ 	struct mtk_disp_ovl *priv = dev_id;
++	void (*cb)(void *);
+ 
+ 	/* Only the first overlay is the CRTC vblank source on Cannon.
+ 	 * A pending bootloader IRQ can arrive before the first modeset.
+@@ -185,10 +187,11 @@
+ 	/* Clear frame completion interrupt */
+ 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+ 
+-	if (!priv->vblank_cb)
+-		return IRQ_NONE;
+-
+-	priv->vblank_cb(priv->vblank_cb_data);
++	cb = smp_load_acquire(&priv->vblank_cb);
++	if (!cb)
++		return IRQ_HANDLED;
++
++	cb(READ_ONCE(priv->vblank_cb_data));
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -199,16 +202,18 @@
+ {
+ 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+ 
+-	ovl->vblank_cb = vblank_cb;
+-	ovl->vblank_cb_data = vblank_cb_data;
++	WRITE_ONCE(ovl->vblank_cb_data, vblank_cb_data);
++	smp_store_release(&ovl->vblank_cb, vblank_cb);
+ }
+ 
+ void mtk_ovl_unregister_vblank_cb(struct device *dev)
+ {
+ 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+ 
+-	ovl->vblank_cb = NULL;
+-	ovl->vblank_cb_data = NULL;
++	/* Drain handlers that already fetched the callback before dropping data. */
++	WRITE_ONCE(ovl->vblank_cb, NULL);
++	synchronize_irq(ovl->vblank_irq);
++	WRITE_ONCE(ovl->vblank_cb_data, NULL);
+ }
+ 
+ void mtk_ovl_enable_vblank(struct device *dev)
+@@ -655,6 +660,7 @@
+ 	priv->secondary = of_device_is_compatible(dev->of_node, "mediatek,mt6853-disp-ovl");
+ 	platform_set_drvdata(pdev, priv);
+ 
++	priv->vblank_irq = irq;
+ 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
+ 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
+ 	if (ret < 0)
+--- a/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
+@@ -83,6 +83,7 @@
+ 	void __iomem			*regs;
+ 	struct cmdq_client_reg		cmdq_reg;
+ 	const struct mtk_disp_rdma_data	*data;
++	int				vblank_irq;
+ 	void				(*vblank_cb)(void *data);
+ 	void				*vblank_cb_data;
+ 	u32				fifo_size;
+@@ -91,14 +92,16 @@
+ static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
+ {
+ 	struct mtk_disp_rdma *priv = dev_id;
++	void (*cb)(void *);
+ 
+ 	/* Clear frame completion interrupt */
+ 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+ 
+-	if (!priv->vblank_cb)
+-		return IRQ_NONE;
+-
+-	priv->vblank_cb(priv->vblank_cb_data);
++	cb = smp_load_acquire(&priv->vblank_cb);
++	if (!cb)
++		return IRQ_HANDLED;
++
++	cb(READ_ONCE(priv->vblank_cb_data));
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -119,16 +122,18 @@
+ {
+ 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+ 
+-	rdma->vblank_cb = vblank_cb;
+-	rdma->vblank_cb_data = vblank_cb_data;
++	WRITE_ONCE(rdma->vblank_cb_data, vblank_cb_data);
++	smp_store_release(&rdma->vblank_cb, vblank_cb);
+ }
+ 
+ void mtk_rdma_unregister_vblank_cb(struct device *dev)
+ {
+ 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+ 
+-	rdma->vblank_cb = NULL;
+-	rdma->vblank_cb_data = NULL;
++	/* Drain handlers that already fetched the callback before dropping data. */
++	WRITE_ONCE(rdma->vblank_cb, NULL);
++	synchronize_irq(rdma->vblank_irq);
++	WRITE_ONCE(rdma->vblank_cb_data, NULL);
+ }
+ 
+ void mtk_rdma_enable_vblank(struct device *dev)
+@@ -349,6 +354,7 @@
+ 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
+ 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
+ 
++	priv->vblank_irq = irq;
+ 	ret = devm_request_irq(dev, irq, mtk_disp_rdma_irq_handler,
+ 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
+ 	if (ret < 0)
