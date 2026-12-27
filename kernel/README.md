@@ -43,6 +43,6 @@ bash kernel/gpu/build-modules.sh "$KDIR"
 
 启动器提供匹配的保留内存时，ramoops 记录内核控制台和异常信息。重启后可在 `/sys/fs/pstore/` 查找可恢复的记录。留存取决于复位方式和启动器对该内存的处理，不能保证跨重启保留。记录可能含敏感信息，仅供管理员访问。
 
-Cannon 默认由内核维护 30 秒硬件看门狗。`/sys/class/watchdog/watchdog0/hardware_running` 读取硬件使能位。内核代管时 `state` 可以显示 `inactive`，`timeleft` 不代表硬件剩余时间。打开 `/dev/watchdog0` 将接管喂狗责任。需要关闭自动启动时使用内核参数 `mtk_wdt.cannon_autostart=0`。
+Cannon 默认由内核维护 30 秒硬件看门狗。`/sys/class/watchdog/watchdog0/hardware_running` 读取硬件使能位。内核代管时 `state` 可以显示 `inactive`，`timeleft` 根据最近一次内核写入喂狗寄存器的时间估算剩余秒数，首次写入前返回零。打开 `/dev/watchdog0` 将接管喂狗责任。需要关闭自动启动时使用内核参数 `mtk_wdt.cannon_autostart=0`。
 
 硬锁死触发 panic，重启延时由 `panic=` 指定。软锁死、工作队列停滞和持续阻塞的任务只记录告警。未启用通用 hung task 检测时，Cannon 使用独立的有限容量表跟踪不可中断等待，不改变外置模块依赖的任务结构。

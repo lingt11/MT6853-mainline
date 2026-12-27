@@ -68,7 +68,7 @@
 +obj-y += cannon-stall.o
 --- /dev/null
 +++ b/arch/arm64/kernel/cannon-stall.c
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,85 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Monitor long D-state waits without changing the external module task ABI. */
 +#include <linux/init.h>
@@ -85,16 +85,33 @@
 +	bool reported;
 +};
 +
-+static struct cannon_wait waits[256];
++/* Keep consecutive samples separate so stale tasks cannot evict live ones. */
++static struct cannon_wait waits[2][256];
++static unsigned int bank;
++
++static struct cannon_wait *wait_slot(unsigned int index, pid_t pid)
++{
++	unsigned int start = hash_32(pid, 8), i;
++
++	for (i = 0; i < 16; i++) {
++		struct cannon_wait *slot = &waits[index][(start + i) & 255];
++
++		if (!slot->pid || slot->pid == pid)
++			return slot;
++	}
++	return NULL;
++}
++
 +static void cannon_check_waits(struct work_struct *work)
 +{
 +	struct task_struct *group, *t;
 +	unsigned int reports = 0;
 +
++	memset(waits[bank], 0, sizeof(waits[bank]));
 +	rcu_read_lock();
 +	for_each_process_thread(group, t) {
 +		unsigned int state = READ_ONCE(t->__state);
-+		struct cannon_wait *entry;
++		struct cannon_wait *entry, *old;
 +		unsigned long switches;
 +
 +		if (!(state & TASK_UNINTERRUPTIBLE) ||
@@ -103,25 +120,28 @@
 +		switches = READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw);
 +		if (!switches)
 +			continue;
-+		/* A collision discards an observation, never reports a new task. */
-+		entry = &waits[hash_32(t->pid, 8)];
-+		if (entry->pid != t->pid || entry->birth != t->start_time ||
-+		    entry->switches != switches) {
++		entry = wait_slot(bank, t->pid);
++		if (!entry)
++			continue;
++		old = wait_slot(bank ^ 1, t->pid);
++		if (old && old->pid == t->pid && old->birth == t->start_time &&
++		    old->switches == switches)
++			*entry = *old;
++		else
 +			*entry = (struct cannon_wait) {
 +				.pid = t->pid, .birth = t->start_time,
 +				.switches = switches, .since = jiffies,
 +			};
++		if (reports >= 3 || entry->reported ||
++		    time_before(jiffies, entry->since + 120 * HZ))
 +			continue;
-+		}
-+		if (entry->reported || time_before(jiffies, entry->since + 120 * HZ))
-+			continue;
++		reports++;
 +		entry->reported = true;
 +		pr_warn("cannon: task %d blocked at least 120 seconds\n", t->pid);
 +		sched_show_task(t);
-+		if (++reports == 3)
-+			break;
 +	}
 +	rcu_read_unlock();
++	bank ^= 1;
 +	queue_delayed_work(system_freezable_wq, to_delayed_work(work), 30 * HZ);
 +}
 +
@@ -136,7 +156,44 @@
 +late_initcall(cannon_wait_init);
 --- a/drivers/watchdog/mtk_wdt.c
 +++ b/drivers/watchdog/mtk_wdt.c
-@@ -518,6 +518,26 @@
+@@ -77,6 +77,8 @@
+ static unsigned int timeout;
+ 
+ struct mtk_wdt_dev {
++	struct watchdog_ops cannon_ops;
++	ktime_t last_reload;
+ 	struct watchdog_device wdt_dev;
+ 	void __iomem *wdt_base;
+ 	spinlock_t lock; /* protects WDT_MODE and WDT_SWSYSRST reg */
+@@ -326,6 +328,7 @@
+ 	void __iomem *wdt_base = mtk_wdt->wdt_base;
+ 
+ 	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
++	WRITE_ONCE(mtk_wdt->last_reload, ktime_get());
+ 
+ 	return 0;
+ }
+@@ -508,6 +511,19 @@
+ 			  WDIOF_MAGICCLOSE,
+ };
+ 
++/* Estimate from the reload write, including watchdog-core worker pings. */
++static unsigned int cannon_timeleft(struct watchdog_device *wdd)
++{
++	struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
++	ktime_t last = READ_ONCE(wdt->last_reload);
++	s64 elapsed;
++
++	if (!last || !(readl(wdt->wdt_base + WDT_MODE) & WDT_MODE_EN))
++		return 0;
++	elapsed = ktime_ms_delta(ktime_get(), last);
++	return DIV_ROUND_UP(max_t(s64, 0, wdd->timeout * 1000LL - elapsed), 1000);
++}
++
+ static const struct watchdog_ops mtk_wdt_ops = {
+ 	.owner		= THIS_MODULE,
+ 	.start		= mtk_wdt_start,
+@@ -518,6 +534,26 @@
  	.restart	= mtk_wdt_restart,
  };
  
@@ -163,12 +220,16 @@
  static int mtk_wdt_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -585,10 +605,27 @@
+@@ -585,10 +621,31 @@
  
  	mtk_wdt_init(&mtk_wdt->wdt_dev);
  
-+	if (of_machine_is_compatible("xiaomi,cannon"))
++	if (of_machine_is_compatible("xiaomi,cannon")) {
++		mtk_wdt->cannon_ops = mtk_wdt_ops;
++		mtk_wdt->cannon_ops.get_timeleft = cannon_timeleft;
++		mtk_wdt->wdt_dev.ops = &mtk_wdt->cannon_ops;
 +		mtk_wdt->wdt_dev.groups = cannon_wdt_groups;
++	}
 +
 +	/* Keep the watchdog core responsible until a userspace open. */
 +	if (IS_ENABLED(CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED) && cannon_autostart &&
