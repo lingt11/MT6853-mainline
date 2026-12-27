@@ -161,8 +161,10 @@ static int ov_open_link(struct device *dev, struct i2c_adapter *ad)
 	if ((readl(cam) & GENMASK(12, 10)) != GENMASK(12, 10))
 		goto out;
 	gate_ret = cannon_clk_hold(&leaf, CANNON_CAM, 4, 0);
-	if (gate_ret)
+	if (gate_ret) {
+		ret = gate_ret;
 		goto out;
+	}
 	if (readl(cam) & BIT(8))
 		goto gate;
 	dev_info(dev, "CSI idle ANA=%08x bias=%08x CSI=%08x\n",

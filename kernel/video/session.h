@@ -127,7 +127,7 @@ static void reset_stream(void)
 	dec_smi = dec_misc = mv_reg = mc_regs = NULL;
 	mv_cpu = NULL;
 	mv_dma = active_mv = 0;
-	atomic_set(&mapped, 0);
+	mapped = false;
 	dec_stream_ready = selected = cancelled = setup_valid = false;
 	activated = submitted = delivered = completed = mv_ok = 0;
 	daemon_base = vsi_offset = 0;

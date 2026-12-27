@@ -13,7 +13,17 @@ static dma_addr_t mv_dma;
 static unsigned int mv_ok;
 static u64 wait_us;
 
-static atomic_t mapped = ATOMIC_INIT(0);
+/* Serialize firmware register access against decoder power cycling.
+ * Never hold this over copy_to_user or a firmware completion wait.
+ */
+static DEFINE_MUTEX(dec_io_lock);
+static bool mapped;
+
+static bool dec_online(void)
+{
+	lockdep_assert_held(&dec_io_lock);
+	return dec_larb && !dec_suspended && pm_runtime_active(&dec_larb->dev);
+}
 
 static bool mc_ref_ok(unsigned int slot, unsigned int y, unsigned int uv)
 {
@@ -70,7 +80,8 @@ static int arm_mv(void)
 	unsigned int n = READ_ONCE(delivered);
 	u32 check;
 
-	if (!atomic_read(&mapped) || dec_suspended || !READ_ONCE(parsed) ||
+	guard(mutex)(&dec_io_lock);
+	if (!mapped || !dec_online() || !READ_ONCE(parsed) ||
 	    strcmp(current->comm, "vdec_srv") ||
 	    !uid_eq(current_euid(), KUIDT_INIT(65534)))
 		return -EPERM;
@@ -220,10 +231,12 @@ static int dec_rearm_mode(bool hevc)
 	unsigned int i;
 	u32 busy;
 	int ret;
-	struct device *dev = &dec_larb->dev;
+	struct device *dev;
 
-	if (dec_suspended)
+	guard(mutex)(&dec_io_lock);
+	if (!dec_online())
 		return -EIO;
+	dev = &dec_larb->dev;
 	if (readl_poll_timeout(dec_smi, busy, !busy, 10, 50000))
 		return -EBUSY;
 	ret = pm_runtime_put_sync_suspend(dev);
@@ -269,6 +282,7 @@ static bool dec_shutdown(void)
 {
 	u32 busy;
 
+	guard(mutex)(&dec_io_lock);
 	if (!dec_larb)
 		return true;
 	if (dec_suspended)
@@ -287,6 +301,10 @@ unmap:
 	iounmap(dec_smi);
 	iounmap(dec_misc);
 	platform_device_put(dec_larb);
+	dec_larb = NULL;
+	dec_smi = dec_misc = mv_reg = mc_regs = NULL;
+	mv_cpu = NULL;
+	mapped = false;
 	return true;
 }
 
@@ -294,8 +312,8 @@ static int dec_map(struct vm_area_struct *vma)
 {
 	unsigned long i;
 
-	if (!dec_larb || !smp_load_acquire(&dec_stream_ready) ||
-	    atomic_xchg(&mapped, 1) ||
+	guard(mutex)(&dec_io_lock);
+	if (!smp_load_acquire(&dec_stream_ready) || !dec_online() || mapped ||
 	    !uid_eq(current_euid(), KUIDT_INIT(65534)) ||
 	    strcmp(current->comm, "vdec_srv"))
 		return -EPERM;
@@ -315,15 +333,19 @@ static int dec_map(struct vm_area_struct *vma)
 		if (ret)
 			return ret;
 	}
+	mapped = true;
 	return 0;
 }
 
-static int dec_wait(struct packet *p, void __user *ptr)
+static int dec_wait_hw(struct packet *p)
 {
 	u32 status;
 	u64 start_ns = ktime_get_ns();
 	int ret;
 
+	guard(mutex)(&dec_io_lock);
+	if (!mapped || !dec_online())
+		return -EIO;
 	ret = readl_poll_timeout(dec_misc + 0xa4, status, status & BIT(16), 20,
 				 250000);
 	wait_us += (ktime_get_ns() - start_ns) / 1000;
@@ -341,5 +363,14 @@ static int dec_wait(struct packet *p, void __user *ptr)
 	}
 	pr_info_ratelimited("cannon-vcu: decode irq=%x rc=%d\n", status, ret);
 	p->payload[1] = ret;
+	return 0;
+}
+
+static int dec_wait(struct packet *p, void __user *ptr)
+{
+	int ret = dec_wait_hw(p);
+
+	if (ret)
+		return ret;
 	return copy_to_user(ptr, p, sizeof(*p)) ? -EFAULT : 0;
 }
