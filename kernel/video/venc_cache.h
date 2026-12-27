@@ -141,7 +141,7 @@ static void prime_venc(u32 w, u32 h)
 		if (!ret)
 			save_venc_template();
 		release_session();
-		if (ret || quarantined)
+		if (ret || quarantined || drain_pending)
 			break;
 	}
 }

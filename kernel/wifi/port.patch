@@ -2879,46 +2879,42 @@ index 6cd03e0..89c98b4 100644
  		&pdev->dev, 0, NULL, &tz_wmt_thermal_ops);
  
  	if (IS_ERR(tz)) {
-@@ -306,10 +314,26 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+@@ -306,10 +314,23 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
  		g_pdev = pdev;
  	else {
  		WMT_PLAT_PR_ERR("pdev is NULL\n");
-+		WMT_PLAT_PR_ERR("cannon-probe: fail %d\n", __LINE__);
  		return -1;
  	}
 -
 -	wmt_allocate_connsys_emi(pdev);
-+	WMT_PLAT_PR_ERR("cannon-probe: enter %s node=%pOF\n", dev_name(&pdev->dev), pdev->dev.of_node);
++	WMT_PLAT_PR_DBG("cannon-probe: enter %s node=%pOF\n", dev_name(&pdev->dev), pdev->dev.of_node);
 +
 +	if (wmt_consys_ic_ops->consys_ic_pmic_get_from_dts) {
 +		iRet = wmt_consys_ic_ops->consys_ic_pmic_get_from_dts(pdev);
 +		if (iRet) {
 +			WMT_PLAT_PR_ERR("cannon-probe: pmic %d\n", iRet);
-+			WMT_PLAT_PR_ERR("cannon-probe: fail %d\n", __LINE__);
 +			return iRet;
 +		}
 +	}
 +	iRet = wmt_allocate_connsys_emi(pdev);
 +	if (iRet) {
 +		WMT_PLAT_PR_ERR("cannon-probe: emi %d\n", iRet);
-+		WMT_PLAT_PR_ERR("cannon-probe: fail %d\n", __LINE__);
 +		return iRet;
 +	}
-+	WMT_PLAT_PR_ERR("cannon-probe: pmic+emi ok\n");
++	WMT_PLAT_PR_DBG("cannon-probe: pmic+emi ok\n");
  	wmt_thermal_register(pdev);
  
  	if (wmt_consys_ic_ops->consys_ic_need_store_pdev) {
-@@ -326,27 +350,48 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+@@ -326,27 +347,46 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
  	else
  		iRet = -1;
  
 -	if (iRet)
 +	if (iRet) {
 +		WMT_PLAT_PR_ERR("cannon-probe: regs %d\n", iRet);
-+		WMT_PLAT_PR_ERR("cannon-probe: fail %d\n", __LINE__);
  		return iRet;
 +	}
-+	WMT_PLAT_PR_ERR("cannon-probe: regs ok\n");
++	WMT_PLAT_PR_DBG("cannon-probe: regs ok\n");
  
  	if (wmt_consys_ic_ops->consys_ic_clk_get_from_dts)
  		iRet = wmt_consys_ic_ops->consys_ic_clk_get_from_dts(pdev);
@@ -2928,10 +2924,9 @@ index 6cd03e0..89c98b4 100644
 -	if (iRet)
 +	if (iRet) {
 +		WMT_PLAT_PR_ERR("cannon-probe: clocks %d\n", iRet);
-+		WMT_PLAT_PR_ERR("cannon-probe: fail %d\n", __LINE__);
  		return iRet;
 +	}
-+	WMT_PLAT_PR_ERR("cannon-probe: clocks ok\n");
++	WMT_PLAT_PR_DBG("cannon-probe: clocks ok\n");
  
  	if (gConEmiPhyBase) {
 -		pConnsysEmiStart = ioremap_nocache(gConEmiPhyBase, gConEmiSize);
@@ -2962,7 +2957,7 @@ index 6cd03e0..89c98b4 100644
  		if (wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg)
  			wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg();
  		if (wmt_consys_ic_ops->consys_ic_emi_coredump_remapping)
-@@ -370,8 +415,7 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+@@ -370,8 +410,7 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 15, 0))
  	mtk_wcn_get_regmap(pdev);
  #endif
@@ -2972,7 +2967,7 @@ index 6cd03e0..89c98b4 100644
  
  	consys_pinctrl = devm_pinctrl_get(&pdev->dev);
  	if (IS_ERR(consys_pinctrl)) {
-@@ -395,7 +439,7 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+@@ -395,7 +434,7 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
  		}
  	}
  
@@ -2981,14 +2976,13 @@ index 6cd03e0..89c98b4 100644
  	WMT_PLAT_PR_INFO("ant swap pin number:%d\n", wifi_ant_swap_gpio_pin_num);
  
  	if (wmt_consys_ic_ops->consys_ic_store_reset_control)
-@@ -409,12 +453,14 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+@@ -409,12 +448,13 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
  
  	INIT_WORK(&plt_resume_worker, plat_resume_handler);
  
-+	WMT_PLAT_PR_ERR("cannon-probe: success %d\n", __LINE__);
++	WMT_PLAT_PR_DBG("cannon-probe: success %d\n", __LINE__);
  	atomic_set(&g_probe_called, 1);
  
-+	WMT_PLAT_PR_ERR("cannon-probe: fail %d\n", __LINE__);
  	return 0;
  }
  
@@ -2997,7 +2991,7 @@ index 6cd03e0..89c98b4 100644
  {
  	if (wmt_consys_ic_ops->consys_ic_need_store_pdev) {
  		if (wmt_consys_ic_ops->consys_ic_need_store_pdev() == MTK_WCN_BOOL_TRUE)
-@@ -435,10 +481,10 @@ static INT32 mtk_wmt_remove(struct platform_device *pdev)
+@@ -435,10 +475,10 @@ static INT32 mtk_wmt_remove(struct platform_device *pdev)
  	osal_sleepable_lock_deinit(&g_adie_chipid_lock);
  
  	atomic_set(&g_probe_called, 0);
@@ -3010,7 +3004,7 @@ index 6cd03e0..89c98b4 100644
  {
  	WMT_PLAT_PR_INFO(" mtk_wmt_suspend !!");
  	WMT_STEP_DO_ACTIONS_FUNC(STEP_TRIGGER_POINT_WHEN_AP_SUSPEND);
-@@ -492,7 +538,7 @@ static void plat_resume_handler(struct work_struct *work)
+@@ -492,7 +532,7 @@ static void plat_resume_handler(struct work_struct *work)
  	}
  }
  
@@ -3019,7 +3013,7 @@ index 6cd03e0..89c98b4 100644
  {
  	WMT_PLAT_PR_INFO(" mtk_wmt_resume !!");
  	schedule_work(&plt_resume_worker);
-@@ -787,7 +833,7 @@ INT32 mtk_wcn_consys_detect_adie_chipid(UINT32 co_clock_type)
+@@ -787,7 +827,7 @@ INT32 mtk_wcn_consys_detect_adie_chipid(UINT32 co_clock_type)
  	return chipid;
  }
  
@@ -3028,7 +3022,7 @@ index 6cd03e0..89c98b4 100644
  {
  	return consys_pinctrl;
  }
-@@ -924,8 +970,13 @@ INT32 mtk_wcn_consys_hw_state_show(VOID)
+@@ -924,8 +964,13 @@ INT32 mtk_wcn_consys_hw_state_show(VOID)
  INT32 mtk_wcn_consys_hw_restore(struct device *device)
  {
  	if (gConEmiPhyBase) {
@@ -3044,7 +3038,7 @@ index 6cd03e0..89c98b4 100644
  		if (wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg)
  			wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg();
  		if (wmt_consys_ic_ops->consys_ic_emi_coredump_remapping)
-@@ -937,6 +988,7 @@ INT32 mtk_wcn_consys_hw_restore(struct device *device)
+@@ -937,6 +982,7 @@ INT32 mtk_wcn_consys_hw_restore(struct device *device)
  	return 0;
  }
  
@@ -3052,7 +3046,7 @@ index 6cd03e0..89c98b4 100644
  INT32 mtk_wcn_consys_hw_init(VOID)
  {
  	INT32 iRet = -1, retry = 0;
-@@ -953,7 +1005,13 @@ INT32 mtk_wcn_consys_hw_init(VOID)
+@@ -953,7 +999,13 @@ INT32 mtk_wcn_consys_hw_init(VOID)
  			retry++;
  			WMT_PLAT_PR_INFO("g_probe_called = 0, retry = %d\n", retry);
  		}
@@ -3067,7 +3061,7 @@ index 6cd03e0..89c98b4 100644
  	}
  
  	return iRet;
-@@ -971,8 +1029,11 @@ INT32 mtk_wcn_consys_hw_deinit(VOID)
+@@ -971,8 +1023,11 @@ INT32 mtk_wcn_consys_hw_deinit(VOID)
  	unregister_swsusp_restore_noirq_func(ID_M_CONNSYS);
  #endif
  

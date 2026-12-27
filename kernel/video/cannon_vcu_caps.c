@@ -33,6 +33,13 @@ static unsigned int enc_ipi(void)
  */
 static DECLARE_WAIT_QUEUE_HEAD(fw_wait);
 static bool fw_online, fw_pending, fw_running, fw_done;
+static bool drain_pending;
+static unsigned long late_releases;
+module_param(drain_pending, bool, 0444);
+module_param(late_releases, ulong, 0444);
+static void finish_late_release(struct work_struct *work);
+static DECLARE_WORK(drain_work, finish_late_release);
+
 static int start_firmware(void)
 {
 	/* A missing optional service must not stall a player's codec probe.
@@ -409,6 +416,14 @@ static long vcu_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	return copy_to_user(ptr, &p, sizeof(p)) ? -EFAULT : 0;
 }
 
+/* Called under pool_mutex. No new VCU users once fw_pending is cleared. */
+static void check_last_user(void)
+{
+	lockdep_assert_held(&pool_mutex);
+	if (drain_pending && !fw_running && !users)
+		schedule_work(&drain_work);
+}
+
 /* Only transfer ownership after vpud and all its mappings are gone. */
 static int vcu_open(struct inode *inode, struct file *file)
 {
@@ -426,6 +441,7 @@ static int vcu_release(struct inode *inode, struct file *file)
 {
 	guard(mutex)(&pool_mutex);
 	users--;
+	check_last_user();
 	wake_up_all(&fw_wait);
 	return 0;
 }

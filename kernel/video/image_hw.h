@@ -377,6 +377,8 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 		in = max(in, out);
 	}
 	guard(mutex)(&session_lock);
+	if (drain_pending)
+		return -EBUSY;
 	if (quarantined)
 		return -EIO;
 	borrowed = !!owner;

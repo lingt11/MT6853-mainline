@@ -70,6 +70,7 @@ static int fw_release(struct inode *inode, struct file *file)
 		WRITE_ONCE(fw_pending, false);
 		WRITE_ONCE(fw_done, true);
 		WRITE_ONCE(fw_running, false);
+		check_last_user();
 		wake_up_all(&fw_wait);
 	}
 	return 0;
@@ -97,6 +98,7 @@ int cannon_vcu_register(void)
 
 void cannon_vcu_unregister(void)
 {
+	cancel_work_sync(&drain_work);
 	misc_deregister(&supervisor);
 	misc_deregister(&vcu);
 }
@@ -211,24 +213,19 @@ static int firmware_open(unsigned int w, unsigned int h)
 extern int cannon_ddr_video(bool active);
 static int (*ddr_vote)(bool);
 
-static void release_session(void)
+static bool finish_session(void)
 {
-	/* No new VCU opens once teardown starts. Last file release includes
-	 * all outstanding mappings, including those inherited by a child. */
-	mutex_lock(&pool_mutex);
-	WRITE_ONCE(fw_pending, false);
-	mutex_unlock(&pool_mutex);
-	wake_up_all(&fw_wait);
-	if (!wait_event_timeout(fw_wait, !READ_ONCE(fw_running) &&
-				!READ_ONCE(users), msecs_to_jiffies(4000)))
-		goto unsafe;
-	if (mdp_wedged || hevc_converting || vp8_converting || vp9_converting ||
+	lockdep_assert_held(&session_lock);
+	if (quarantined || hevc_converting || vp8_converting || vp9_converting ||
 	    mpg_converting)
-		goto unsafe;
-	scoped_guard(mutex, &mdp_engine)
+		return false;
+	scoped_guard(mutex, &mdp_engine) {
+		if (mdp_wedged || quarantined)
+			return false;
 		mdp_report();
+	}
 	if (!dec_shutdown())
-		goto unsafe;
+		return false;
 	pool_close();
 	vfree(input_frames);
 	vfree(shadow);
@@ -240,11 +237,58 @@ static void release_session(void)
 		symbol_put(cannon_ddr_video);
 		ddr_vote = NULL;
 	}
-	return;
-unsafe:
+	return true;
+}
+
+static void finish_late_release(struct work_struct *work)
+{
+	mutex_lock(&session_lock);
+	mutex_lock(&pool_mutex);
+	if (WARN_ON(!drain_pending || fw_pending || fw_running || users)) {
+		mutex_unlock(&pool_mutex);
+		mutex_unlock(&session_lock);
+		return;
+	}
+	WRITE_ONCE(drain_pending, false);
+	mutex_unlock(&pool_mutex);
+	if (!finish_session()) {
+		quarantined = true;
+		pr_err("cannon-video: DMA not idle after delayed close, retaining mappings\n");
+		mutex_unlock(&session_lock);
+		return;
+	}
+	WRITE_ONCE(late_releases, late_releases + 1);
+	mutex_unlock(&session_lock);
+	module_put(THIS_MODULE);
+}
+
+static void release_session(void)
+{
+	lockdep_assert_held(&session_lock);
+	mutex_lock(&pool_mutex);
+	WRITE_ONCE(fw_pending, false);
+	mutex_unlock(&pool_mutex);
+	wake_up_all(&fw_wait);
+	if (!wait_event_timeout(fw_wait, !READ_ONCE(fw_running) &&
+				!READ_ONCE(users), msecs_to_jiffies(4000))) {
+		/* Recheck under the same lock as the final two file releases.
+		 * Keep the old session pinned until both have closed. Never
+		 * retry a hardware quarantine or reset shared DMA here.
+		 */
+		scoped_guard(mutex, &pool_mutex) {
+			if (fw_running || users) {
+				__module_get(THIS_MODULE);
+				WRITE_ONCE(drain_pending, true);
+				pr_warn("cannon-video: waiting for last firmware mapping\n");
+				return;
+			}
+		}
+	}
+	if (finish_session())
+		return;
 	quarantined = true;
 	__module_get(THIS_MODULE);
-	pr_err("cannon-video: device still owned, retaining mappings until reboot\\n");
+	pr_err("cannon-video: retaining unsafe DMA mappings until reboot\n");
 }
 
 /* After the setup daemon exits, VENC only needs the register template
@@ -286,7 +330,7 @@ static int separate_venc(void)
 		used = total = 0;
 	}
 	release_session();
-	return quarantined ? -EIO : 0;
+	return quarantined ? -EIO : drain_pending ? -EBUSY : 0;
 }
 
 const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
@@ -296,6 +340,10 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 
 	if (!mutex_trylock(&session_lock))
 		return ERR_PTR(-EBUSY);
+	if (drain_pending) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (!encode && owner && configure && !quarantined) {
 		ret = separate_venc();
 		if (ret)
@@ -317,8 +365,8 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 	}
 	if (!encode)
 		prime_venc(w, h);
-	if (quarantined) {
-		ret = -EIO;
+	if (quarantined || drain_pending) {
+		ret = quarantined ? -EIO : -EBUSY;
 		goto out;
 	}
 	ddr_vote = symbol_get(cannon_ddr_video);
@@ -380,6 +428,8 @@ void cannon_session_end(const struct cannon_codec_ops *ops, bool encode)
 			return;
 		}
 	}
+	if (drain_pending)
+		return;
 	if (WARN_ON(!owner || ops != owner || configure != encode))
 		return;
 	if (!configure && ops->finish)
