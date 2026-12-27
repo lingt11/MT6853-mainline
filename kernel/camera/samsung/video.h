@@ -14,6 +14,8 @@ struct cannon_node {
 	struct video_device vdev;
 	struct platform_device *pdev;
 	struct v4l2_pix_format pix;
+	struct v4l2_rect crop;
+	struct v4l2_ctrl *flash_mode;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure, *gain, *ae, *af, *focus, *awb, *red, *blue;
 	struct vb2_queue queue;
@@ -24,6 +26,7 @@ struct cannon_node {
 	bool rear, wide, macro;
 	u32 reads;
 };
+#include "selection.h"
 static DEFINE_MUTEX(camera_lock);
 
 static int cannon_query(struct file *file, void *priv, struct v4l2_capability *cap)
@@ -101,6 +104,7 @@ static int cannon_set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 				       f->fmt.pix.width == 3840 ? 3182 : f->fmt.pix.width == 1920 ? 6380 : 6513,
 				       1, f->fmt.pix.width == 3840 ? 2877 : 5877);
 	n->pix = f->fmt.pix;
+	n->crop = crop_default(n);
 	mutex_unlock(&n->read_lock);
 	return 0;
 }
@@ -143,6 +147,8 @@ static int cannon_set_input(struct file *file, void *priv, unsigned int index)
 }
 
 static const struct v4l2_ioctl_ops cannon_ioctl = {
+	.vidioc_g_selection = cannon_get_selection,
+	.vidioc_s_selection = cannon_set_selection,
 	.vidioc_enum_input = cannon_enum_input,
 	.vidioc_g_input = cannon_get_input,
 	.vidioc_s_input = cannon_set_input,
@@ -287,6 +293,7 @@ static int probe_cam(struct platform_device *pdev)
 		n->pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
 		n->pix.xfer_func = V4L2_XFER_FUNC_709;
 	}
+	n->crop = crop_default(n);
 	n->v4l.release = release_node;
 	ret = v4l2_device_register(&pdev->dev, &n->v4l);
 	if (ret) {
@@ -296,7 +303,15 @@ static int probe_cam(struct platform_device *pdev)
 	if (scene) {
 		struct v4l2_ctrl *orientation;
 
-		v4l2_ctrl_handler_init(&n->ctrls, 9);
+		v4l2_ctrl_handler_init(&n->ctrls, 11);
+		if (main && standard) {
+			n->flash_mode = v4l2_ctrl_new_std_menu(&n->ctrls, NULL,
+					V4L2_CID_FLASH_LED_MODE, V4L2_FLASH_LED_MODE_FLASH,
+					0, V4L2_FLASH_LED_MODE_NONE);
+			if (n->flash_mode)
+				v4l2_ctrl_new_std(&n->ctrls, &flash_ops,
+						  V4L2_CID_FLASH_STROBE, 0, 0, 0, 0);
+		}
 		orientation = v4l2_ctrl_new_std_menu(&n->ctrls, NULL,
 				V4L2_CID_CAMERA_ORIENTATION,
 				V4L2_CAMERA_ORIENTATION_EXTERNAL, 0,

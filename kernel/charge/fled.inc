@@ -123,3 +123,16 @@ static struct attribute *fled_attrs[] = {
 	&dev_attr_shutdown_status.attr, NULL
 };
 ATTRIBUTE_GROUPS(fled);
+
+/* A synchronous software strobe uses the same guards and verified off
+ * sequence as the board interface. Never keep the channel armed.
+ */
+int cannon_flash_once(void);
+int cannon_flash_once(void)
+{
+	guard(mutex)(&state_lock);
+	if (!bat || IS_ERR(bat) || !charger || IS_ERR(charger))
+		return -ENODEV;
+	return fled_pulse(true, 40);
+}
+EXPORT_SYMBOL_GPL(cannon_flash_once);

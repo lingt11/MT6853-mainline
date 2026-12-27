@@ -170,7 +170,7 @@ struct cannon_dip {
 	struct cmdq_pkt packet;
 	struct cmdq_client *stalled;
 	bool quarantined, failed, camsv;
-	u32 camera_pitch;
+	u32 camera_pitch, camera_offset;
 	u32 misc, phase, dcm[8], int_en, tdr_saved[8];
 	void __iomem *base;
 	void __iomem *larb;

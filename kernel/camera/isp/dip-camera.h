@@ -14,6 +14,6 @@ struct cannon_dip_ops {
 };
 extern const struct cannon_dip_ops cannon_dip_hd, cannon_dip_uhd;
 /* A synchronously leased CAMSV slot, never a user address. */
-int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
-		     struct vb2_buffer *vb, u32 width, u32 *hist);
+int cannon_camera_window(struct device *owner, dma_addr_t dma, size_t capacity,
+		     struct vb2_buffer *vb, u32 width, u32 *hist, u32 left, u32 top);
 #endif

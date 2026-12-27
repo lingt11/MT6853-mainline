@@ -87,7 +87,7 @@ module_param(tone_frames, ulong, 0444);
 /* In-place limited-range Y, with optional bilinear shading every 16x8.
  * Curve x + strength*x*(219-x)/32768, x = Y - 16.
  * The x*(219-x) term fits signed 16 bits and both endpoints remain fixed. */
-static void shade_luma(u8 *dst, u32 w, u32 h, int strength)
+static void shade_luma(u8 *dst, u32 w, u32 h, int strength, u32 left, u32 top)
 {
 #ifdef CONFIG_KERNEL_MODE_NEON
 	const bool front = mesh_id == FRONT_3L6;
@@ -107,10 +107,12 @@ static void shade_luma(u8 *dst, u32 w, u32 h, int strength)
 		memset(gains, 128, sizeof(gains));
 	else
 		for (u32 x = 0; x < w / 16; x++)
-			xs[x] = mesh_axis(x * 16 + 8, w, cw, fw);
+			xs[x] = mesh_axis(x * 16 + 8, w, cw, fw) +
+				(w == 3840 ? ((int)left - 80) * 3584 / 4000 : 0);
 	for (u32 y = 0; y < h; y += 8) {
 		if (shade) {
-			u32 v = mesh_axis(y + 4, h, ch, fh);
+			u32 v = mesh_axis(y + 4, h, ch, fh) +
+				(w == 3840 ? ((int)top - 420) * 3584 / 3000 : 0);
 			const u16 *a = active_mesh->gain[v >> 8], *b = active_mesh->gain[(v >> 8) + 1];
 			u16 row[15];
 

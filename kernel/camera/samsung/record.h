@@ -14,7 +14,7 @@ static struct cannon_node *source;
 static struct hd_buffer *pending;
 static u8 *scratch, *incoming;
 static const u8 *meter_base;
-static typeof(&cannon_camera_metered) process_slot;
+static typeof(&cannon_camera_window) process_slot;
 static unsigned long camsv_staged_frames;
 module_param(camsv_staged_frames, ulong, 0444);
 static u32 publish_seq;
@@ -57,7 +57,7 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 		if (pitch != 5056 || bytes != 5000 || rows != 3000)
 			return -EINVAL;
 		for (u32 y = 0; y < 2160; y++)
-			memcpy(incoming + y * 4800, src + (420 + y) * pitch + 100, 4800);
+			memcpy(incoming + y * 4800, src + (source->crop.top + y) * pitch + source->crop.left * 5 / 4, 4800);
 		return 0;
 	}
 	if (pitch != (full_hd ? 2400 : 1600) || bytes != pitch || rows != source->pix.height)
@@ -83,7 +83,7 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 	if (slot) {
 		int ret = process_slot(owner, slot->dma + SHOT_PAD, slot->capacity, vb,
 				       source->wide ? (source->macro ? 1600 : 1632) : source->pix.width,
-				       (frame - 1) % 6 ? NULL : bins);
+				       (frame - 1) % 6 ? NULL : bins, source->crop.left, source->crop.top);
 
 		if (!ret)
 			goto ready;
@@ -127,7 +127,8 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 ready:
 	if (source->pix.pixelformat == V4L2_PIX_FMT_NV12)
 		shade_luma(dst, source->pix.width, source->pix.height,
-			   slot && READ_ONCE(auto_gamma) ? tone_strength : 0);
+			   slot && READ_ONCE(auto_gamma) ? tone_strength : 0,
+			   source->crop.left, source->crop.top);
 	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
 	vb->timestamp = stamp;
 	b->vb.sequence = frame - 1;
@@ -177,7 +178,7 @@ static int consume_camsv(struct device *owner, struct cam_shot *slot,
 	if (READ_ONCE(cancelled))
 		return -ECANCELED;
 	memset(bins, 0, sizeof(bins));
-	meter_base = slot->buf + SHOT_PAD + (ultra_hd ? 420 * 5056 + 100 : 0);
+	meter_base = slot->buf + SHOT_PAD + (ultra_hd ? source->crop.top * 5056 + source->crop.left * 5 / 4 : 0);
 	ret = convert_hd(frame, stamp, owner, slot);
 	if (!ret && scene)
 		ret = meter_hd(ad, addr, frame);
@@ -363,7 +364,7 @@ static void hd_worker(struct work_struct *work)
 		}
 	}
 	if (isp_ops && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
-		process_slot = symbol_get(cannon_camera_metered);
+		process_slot = symbol_get(cannon_camera_window);
 	direct_camsv = !!process_slot;
 	if (!direct_camsv && !scratch) {
 		scratch = vzalloc(source->wide ? 720U * 2048 : HD_BYTES);
@@ -375,7 +376,7 @@ static void hd_worker(struct work_struct *work)
 	else
 		ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
 	if (direct_camsv) {
-		symbol_put(cannon_camera_metered);
+		symbol_put(cannon_camera_window);
 		process_slot = NULL;
 		direct_camsv = false;
 	} else if (ultra_hd) {

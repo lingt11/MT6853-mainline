@@ -171,7 +171,7 @@ static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, 
 
 			if (dip->camsv) {
 				/* Both tile rows stay inside the visible crop. */
-				u32 offset = (width == 3840 ? 100 : 0) + left;
+				u32 offset = dip->camera_offset + left;
 
 				dip->regs[0].value = input + first * dip->camera_pitch;
 				if (offset + bytes > (width == 3840 ? 5000 : stride)) {
@@ -265,8 +265,8 @@ module_param(camsv_direct_frames, ulong, 0444);
  * CAMSV slot until the final DIP event and LARB drain, including on
  * fallback. Leave both domains pinned if hardware cannot be stopped.
  */
-int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
-		     struct vb2_buffer *vb, u32 width, u32 *hist)
+int cannon_camera_window(struct device *owner, dma_addr_t dma, size_t capacity,
+		     struct vb2_buffer *vb, u32 width, u32 *hist, u32 left, u32 top)
 {
 	typeof(&cannon_camera_hist) run;
 	struct dip_crzo_tile *tile;
@@ -275,13 +275,16 @@ int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
 	u32 base, stride, input;
 	const bool aux = cam2_width(width);
 	const u32 pitch = aux ? 2048 : width == 3840 ? 5056 : width * 5 / 4;
-	const u32 first = aux ? (width == 1632 ? 153 : 151) : width == 3840 ? 420 : 0;
+	const u32 first = aux ? (width == 1632 ? 153 : 151) : width == 3840 ? top : 0;
 	const u32 pixels = width * (width * 9 / 16);
 	const u32 size = pitch * (first + width * 9 / 16);
 	int ret;
 
 	guard(mutex)(&dip_lock);
 	dip = stream;
+	if (width == 3840 ? (top > 840 || left > 160 || (top & 1) || (left & 15)) :
+			    (top || left))
+		return -EINVAL;
 	if (!dip || !stream_nv12 || dip->failed || dip->quarantined ||
 	    (!aux && width != 1280 && width != 1920 && width != 3840) ||
 	    dip->layout.plane[0].rows != (width == 3840 ? 2160 : 720) || !vb || !owner ||
@@ -307,6 +310,7 @@ int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
 	stride = dip->regs[4].value;
 	input = lower_32_bits(dma) + first * pitch;
 	dip->camera_pitch = pitch;
+	dip->camera_offset = left * 5 / 4;
 	dip->regs[0].value = input;
 	dip->regs[4].value = (stride & ~DIP_FIELD) | pitch;
 	dip->cq->planes[0].stride = cpu_to_le32(dip->regs[4].value);
@@ -339,7 +343,7 @@ int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
 		camsv_direct_frames++;
 	return ret;
 }
-EXPORT_SYMBOL_GPL(cannon_camera_metered);
+EXPORT_SYMBOL_GPL(cannon_camera_window);
 
 static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 {
