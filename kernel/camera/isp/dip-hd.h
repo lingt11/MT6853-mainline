@@ -70,33 +70,33 @@ static void crzo_store(struct cannon_dip *dip, u8 *dst, u32 x, bool nv12,
 	}
 }
 
-/* Reuse the qualified 704x720 pipeline for three columns and two
- * bands. Each inner edge has at least 32 pixels of Bayer context.
+/* Reuse the qualified 704x720 pipeline for 640x540 output tiles.
+ * Each inner edge has at least 32 pixels of Bayer context.
  * Only the dedicated IMGI buffer is visible to DIP.
  */
-static int dip_fhd(struct cannon_dip *dip, const u8 *src, u8 *dst)
+static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, u32 height)
 {
 	struct dip_crzo_tile *tile = (void *)dip->tiles;
-	const u32 pitch = HD_RAW_STRIDE;
+	const u32 pitch = HD_RAW_STRIDE, stride = width * 5 / 4;
 	const u32 bytes = CRZO_WIDTH * 5 / 4;
 	int ret;
 
 	tile->raw_offset = 0;
-	for (u32 top = 0; top < 1080; top += 540) {
-		u32 first = top ? 1080 - CRZO_HEIGHT : 0;
+	for (u32 top = 0; top < height; top += 540) {
+		u32 first = clamp_t(int, (int)top - 90, 0, height - CRZO_HEIGHT);
 
-		for (u32 x = 0; x < 1920; x += HD_HALF) {
-			u32 crop = x / HD_HALF * (CRZO_OVERLAP / 2);
-			const u8 *row = src + first * 2400 + (x - crop) * 5 / 4;
+		for (u32 x = 0; x < width; x += HD_HALF) {
+			u32 crop = x == 0 ? 0 : x + HD_HALF == width ? CRZO_OVERLAP : CRZO_OVERLAP / 2;
+			const u8 *row = src + first * stride + (x - crop) * 5 / 4;
 
 			for (u32 y = 0; y < CRZO_HEIGHT; y++)
-				memcpy(dip->raw.cpu + y * pitch, row + y * 2400, bytes);
+				memcpy(dip->raw.cpu + y * pitch, row + y * stride, bytes);
 			ret = dip_process(dip);
 			if (ret) {
 				dip->failed = true;
 				return ret;
 			}
-			crzo_store(dip, dst, x, stream_nv12, 1920, 1080,
+			crzo_store(dip, dst, x, stream_nv12, width, height,
 				   top, 540, top - first, crop);
 		}
 	}
@@ -120,9 +120,12 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 	if (dip->layout.plane[0].pitch != HD_RAW_STRIDE ||
 	    dip->layout.input_size != HD_RAW_STRIDE * CRZO_HEIGHT)
 		goto out;
-	if (bytes == 2400U * 1080) {
-		if (capacity >= 1920U * 1080 * (stream_nv12 ? 3 : 4) / 2)
-			ret = dip_fhd(dip, src, dst);
+	if (bytes == 2400U * 1080 || bytes == 4800U * 2160) {
+		u32 width = bytes == 4800U * 2160 ? 3840 : 1920;
+		u32 height = width * 9 / 16;
+
+		if (capacity >= width * height * (stream_nv12 ? 3 : 4) / 2)
+			ret = dip_tiled(dip, src, dst, width, height);
 		goto out;
 	}
 	if (bytes != dip->layout.input_size ||

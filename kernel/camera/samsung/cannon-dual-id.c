@@ -48,7 +48,7 @@ static bool hd_main;
 module_param(hd_main, bool, 0400);
 MODULE_PARM_DESC(hd_main, "Use the GM1ST rear camera for 720p recording");
 /* Set under camera_lock, only while the Samsung worker owns capture. */
-static bool full_hd;
+static bool full_hd, ultra_hd;
 static unsigned int hd_frames;
 module_param(hd_frames, uint, 0400);
 MODULE_PARM_DESC(hd_frames, "720p30 recording frame limit per open; zero selects still mode");

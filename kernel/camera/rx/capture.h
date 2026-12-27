@@ -184,7 +184,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		ret = -EIO;
 	if (!ret) {
 		/* Settle exposure with the viewfinder gate closed. */
-		msleep(120);
+		msleep(m->count && m->width == 4000 ? 250 : 120);
 		if (m->check(ad, m->addr) ||
 		    readl(r + 0x558) != expected || readl(sv + 0x134)) {
 			ret = -EIO;
@@ -202,7 +202,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		for (u32 i = 1; i <= m->count; i++) {
 			u64 stamp;
 
-			if (!wait_for_completion_timeout(&q.done, msecs_to_jiffies(150))) {
+			if (!wait_for_completion_timeout(&q.done, msecs_to_jiffies(m->width == 4000 ? 250 : 150))) {
 				ret = -ETIMEDOUT;
 				break;
 			}

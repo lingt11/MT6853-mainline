@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-#define HD_BYTES (full_hd ? 2400U * 1080 : 1600U * 720)
+#define HD_BYTES (source->pix.width * source->pix.height * 5U / 4)
 struct hd_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head link;
@@ -42,6 +42,14 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 
 			memcpy(scratch + y * 4096, src + sy * 2048, 4096);
 		}
+		return 0;
+	}
+	if (ultra_hd) {
+		/* Center the UHD crop on an even Bayer row and RAW10 group. */
+		if (pitch != 5056 || bytes != 5000 || rows != 3000)
+			return -EINVAL;
+		for (u32 y = 0; y < 2160; y++)
+			memcpy(scratch + y * 4800, src + (420 + y) * pitch + 100, 4800);
 		return 0;
 	}
 	if (pitch != (full_hd ? 2400 : 1600) || bytes != pitch || rows != source->pix.height)
@@ -93,7 +101,8 @@ static int publish_hd(u32 frame, u64 stamp)
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
 	const u8 *p = scratch;
-	const u32 step = source->rear ? (full_hd ? 1919 : 1959) : 980;
+	const u32 pitch = source->pix.width * 5 / 4;
+	const u32 step = ultra_hd ? 959 : source->rear ? (full_hd ? 1919 : 1959) : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
 	u16 histogram[64] = {};
 	int ret = 0;
@@ -110,9 +119,9 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 	}
 	if ((frame - 1) % 6)
 		return 0;
-	for (u32 y = 0; y < source->pix.height; y += full_hd ? 18 : 12)
-		for (u32 x = 0; x < (full_hd ? 2400 : 1600); x += full_hd ? 30 : 20) {
-			const u8 *q = p + y * (full_hd ? 2400 : 1600) + x;
+	for (u32 y = 0; y < source->pix.height; y += source->pix.height / 60)
+		for (u32 x = 0; x < pitch; x += pitch / 80) {
+			const u8 *q = p + y * pitch + x;
 			u32 v = q[0] | ((q[1] & 3) << 8);
 
 			histogram[v >> 4]++;
@@ -168,6 +177,7 @@ static void hd_worker(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&camera_lock);
+	ultra_hd = standard && n->rear && !n->wide && n->pix.width == 3840;
 	full_hd = standard && !n->wide && n->pix.width == 1920;
 	if (scene) {
 		line_count = v4l2_ctrl_g_ctrl(n->exposure);
@@ -193,7 +203,7 @@ static void hd_worker(struct work_struct *work)
 	}
 	if (n->pdev)
 		dev_info(&n->pdev->dev, "HD end exposure=%u gain=%u\n", line_count, gain_code);
-	full_hd = false;
+	ultra_hd = full_hd = false;
 	mutex_unlock(&camera_lock);
 	if (pending) {
 		vb2_buffer_done(&pending->vb.vb2_buf,
@@ -210,14 +220,15 @@ static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
 {
 	struct cannon_node *n = vb2_get_drv_priv(q);
 
-	if (*np)
-		return *np == 1 && sizes[0] >= n->pix.sizeimage ? 0 : -EINVAL;
+	if (*np && (*np != 1 || sizes[0] < n->pix.sizeimage))
+		return -EINVAL;
+	sizes[0] = *np ? sizes[0] : n->pix.sizeimage;
 	*np = 1;
-	sizes[0] = n->pix.sizeimage;
 	/* Keep visible NV12 layout and bytesused. Export enough backing
 	 * storage for VENC to fetch the last chroma CTU safely. */
 	if (n->pix.pixelformat == V4L2_PIX_FMT_NV12)
-		sizes[0] += n->pix.width * (ALIGN(n->pix.height, 32) - n->pix.height) / 2;
+		sizes[0] = max(sizes[0], n->pix.sizeimage + n->pix.width *
+			       (ALIGN(n->pix.height, 32) - n->pix.height) / 2);
 	return 0;
 }
 
@@ -262,7 +273,7 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 	mutex_unlock(&stream_lock);
 	n->reads = 0;
 	cancelled = false;
-	if ((n->wide || n->pix.width == 1920) && cpu_online(6))
+	if ((n->wide || n->pix.width >= 1920) && cpu_online(6))
 		queue_work_on(6, system_highpri_wq, &record_work);
 	else
 		queue_work(system_highpri_wq, &record_work);
@@ -327,19 +338,22 @@ static int hd_interval(struct file *file, void *priv, struct v4l2_frmivalenum *v
 	struct cannon_node *n = video_drvdata(file);
 
 	if (v->index || !((v->width == 1280 && v->height == 720) ||
-			 (!n->wide && standard && v->width == 1920 && v->height == 1080)) ||
+			 (!n->wide && standard && v->width == 1920 && v->height == 1080) ||
+			 (!n->wide && n->rear && standard && v->width == 3840 && v->height == 2160)) ||
 	    !supported_pix(n, v->pixel_format))
 		return -EINVAL;
 	v->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-	v->discrete = (struct v4l2_fract){1, 30};
+	v->discrete = (struct v4l2_fract){1, v->width == 3840 ? 10 : 30};
 	return 0;
 }
 
 static int hd_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
 {
+	struct cannon_node *n = video_drvdata(file);
+
 	p->parm.capture = (struct v4l2_captureparm) {
 		.capability = V4L2_CAP_TIMEPERFRAME,
-		.timeperframe = {1, 30},
+		.timeperframe = {1, n->pix.width == 3840 ? 10 : 30},
 	};
 	return 0;
 }

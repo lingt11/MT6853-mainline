@@ -57,8 +57,10 @@ static int cannon_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct cannon_node *n = video_drvdata(file);
 	bool nv12 = f->fmt.pix.pixelformat == V4L2_PIX_FMT_NV12;
+	bool uhd = n->rear && !n->wide && f->fmt.pix.width >= 3840 && f->fmt.pix.height >= 2160;
 	bool fhd = !n->wide && f->fmt.pix.width >= 1920 && f->fmt.pix.height >= 1080;
-	u32 w = fhd ? 1920 : 1280, h = fhd ? 1080 : 720;
+	u32 w = uhd ? 3840 : fhd ? 1920 : 1280;
+	u32 h = uhd ? 2160 : fhd ? 1080 : 720;
 
 	f->fmt.pix = n->pix;
 	if (standard) {
@@ -105,11 +107,11 @@ static int cannon_size(struct file *file, void *priv, struct v4l2_frmsizeenum *s
 {
 	struct cannon_node *n = video_drvdata(file);
 
-	if (s->index > (standard && !n->wide ? 1 : 0) || !supported_pix(n, s->pixel_format))
+	if (s->index > (standard && !n->wide ? (n->rear ? 2 : 1) : 0) || !supported_pix(n, s->pixel_format))
 		return -EINVAL;
 	s->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	s->discrete.width = !standard ? n->pix.width : s->index ? 1920 : 1280;
-	s->discrete.height = !standard ? n->pix.height : s->index ? 1080 : 720;
+	s->discrete.width = !standard ? n->pix.width : s->index == 2 ? 3840 : s->index ? 1920 : 1280;
+	s->discrete.height = !standard ? n->pix.height : s->index == 2 ? 2160 : s->index ? 1080 : 720;
 	return 0;
 }
 

@@ -39,7 +39,8 @@ static inline void yuv_cell(u8 *dst, u8 *uv, int g0, int a, int b, int g1, bool 
 
 static void make_yuv(u8 *dst, const u8 *src, bool rear, bool nv12)
 {
-	int w = full_hd ? 1920 : 1280, h = full_hd ? 1080 : 720;
+	int w = ultra_hd ? 3840 : full_hd ? 1920 : 1280;
+	int h = w * 9 / 16;
 	u8 *uv = nv12 ? dst + w * h : NULL;
 	int stride = nv12 ? w : w * 2;
 
