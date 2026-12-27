@@ -1,0 +1,111 @@
+--- a/drivers/clk/mediatek/clk-mt8192.c
++++ b/drivers/clk/mediatek/clk-mt8192.c
+@@ -5,7 +5,9 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/io.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/of_address.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ 
+@@ -1019,12 +1021,97 @@
+ };
+ MODULE_DEVICE_TABLE(of, of_match_clk_mt8192);
+ 
++/*
++ * Cannon inherits enabled peripheral gates from LK. SPI2 is the IMU,
++ * SPI4 is used directly by the touch driver and SPI0 is reserved. The
++ * display PWM is independent of the four general-purpose PWM channels.
++ * Only close unused leaves before publishing the provider. Never touch
++ * the shared muxes, and let subsequent consumers enable gates normally.
++ */
++static void cannon_idle_gates(struct platform_device *pdev)
++{
++	struct device_node *np, *provider = pdev->dev.of_node;
++	struct of_phandle_iterator it;
++	void __iomem *base, *pwm, *top;
++	u32 bank2 = BIT(6) | BIT(10) | BIT(26);
++	u32 bank3 = BIT(30) | BIT(31);
++	u32 pwm_mask = BIT(15) | GENMASK(19, 16) | BIT(21);
++	u32 id;
++	int err;
++
++	for_each_of_allnodes(np) {
++		if (!of_device_is_available(np))
++			continue;
++		of_for_each_phandle(&it, err, np, "clocks", "#clock-cells", -1) {
++			if (it.node != provider || it.cur_count != 1)
++				continue;
++			of_phandle_iterator_args(&it, &id, 1);
++			switch (id) {
++			case CLK_INFRA_SPI1:
++				bank2 &= ~BIT(6);
++				break;
++			case CLK_INFRA_SPI3:
++				bank2 &= ~BIT(10);
++				break;
++			case CLK_INFRA_SPI5:
++				bank2 &= ~BIT(26);
++				break;
++			case CLK_INFRA_SPI6:
++				bank3 &= ~BIT(30);
++				break;
++			case CLK_INFRA_SPI7:
++				bank3 &= ~BIT(31);
++				break;
++			case CLK_INFRA_PWM_H ... CLK_INFRA_PWM:
++				pwm_mask = 0;
++				break;
++			}
++		}
++		if (err != -ENOENT) {
++			of_node_put(np);
++			return;
++		}
++	}
++
++	base = of_iomap(provider, 0);
++	if (!base)
++		return;
++
++	/* Don't read PWM_EN if the interface or module gate is closed. */
++	top = ioremap(0x10000000, SZ_4K);
++	if (top && pwm_mask && !(readl(top + 0xf0) & BIT(31)) &&
++	    !(readl(base + infra0_cg_regs.sta_ofs) & (BIT(15) | BIT(21)))) {
++		pwm = ioremap(0x10048000, SZ_4K);
++		if (pwm) {
++			if (!readl(pwm))
++				writel(pwm_mask, base + infra0_cg_regs.set_ofs);
++			iounmap(pwm);
++		}
++	}
++	if (top)
++		iounmap(top);
++	writel(bank2, base + infra2_cg_regs.set_ofs);
++	writel(bank3, base + infra3_cg_regs.set_ofs);
++	readl(base + infra3_cg_regs.sta_ofs);
++	iounmap(base);
++}
++
++static int mt8192_clk_probe(struct platform_device *pdev)
++{
++	if (of_machine_is_compatible("xiaomi,cannon") &&
++	    of_machine_is_compatible("mediatek,mt6853") &&
++	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt8192-infracfg"))
++		cannon_idle_gates(pdev);
++
++	return mtk_clk_simple_probe(pdev);
++}
++
+ static struct platform_driver clk_mt8192_drv = {
+ 	.driver = {
+ 		.name = "clk-mt8192",
+ 		.of_match_table = of_match_clk_mt8192,
+ 	},
+-	.probe = mtk_clk_simple_probe,
++	.probe = mt8192_clk_probe,
+ 	.remove = mtk_clk_simple_remove,
+ };
+ module_platform_driver(clk_mt8192_drv);
