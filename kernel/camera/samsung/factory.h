@@ -1,17 +1,24 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* GM1ST OFILM Xiaomi 2A record, big-endian. Never retain module IDs. */
+/* Cannon OFILM Xiaomi 2A record, big-endian. Never retain module IDs. */
 static int infinity_code, macro_code;
 static bool factory_af, factory_wb;
-static u32 reference_r, reference_b;
+enum factory_module { GM1ST, FRONT_3L6, WIDE_OV8856, MACRO_HI259 };
+struct factory_color {
+	u32 red, blue;
+};
+
+/* Bound to the soldered module, never just the shared bus address.
+ * Only cache validated records, retry missing ones on the next stream. */
+static struct factory_color colors[4];
+static unsigned int factory_wb_mask;
+module_param(factory_wb_mask, uint, 0444);
+static void start_balance(const struct factory_color *color);
 module_param(factory_af, bool, 0444);
 module_param(factory_wb, bool, 0444);
 
-static void read_factory(struct i2c_adapter *ad)
+static void read_focus(struct i2c_adapter *ad)
 {
-	u8 wb[20];
-	u32 sum = 0, c[8];
-
-	factory_af = factory_wb = false;
+	factory_af = false;
 	if (read_byte(ad, 0x50, 0x42) == 1) {
 		infinity_code = get_id(ad, 0x50, 0x4c);
 		macro_code = get_id(ad, 0x50, 0x48);
@@ -20,10 +27,25 @@ static void read_factory(struct i2c_adapter *ad)
 			infinity_code == get_id(ad, 0x50, 0x4c) &&
 			macro_code == get_id(ad, 0x50, 0x48);
 	}
-	if (read_byte(ad, 0x50, 0x62) != 1)
+}
+
+static void read_color(struct i2c_adapter *ad, enum factory_module module)
+{
+	struct factory_color *color = &colors[module];
+	u16 addr = module == GM1ST || module == WIDE_OV8856 ? 0x50 : 0x51;
+	u32 sum = 0, c[8], reference_r, reference_b;
+	u8 wb[20];
+
+	if (!scene || !standard || !hd_frames)
+		return;
+	if (factory_wb_mask & BIT(module)) {
+		start_balance(color);
+		return;
+	}
+	if (read_byte(ad, addr, 0x62) != 1)
 		return;
 	for (int i = 0; i < ARRAY_SIZE(wb); i++) {
-		int val = read_byte(ad, 0x50, 0x63 + i);
+		int val = read_byte(ad, addr, 0x63 + i);
 
 		if (val < 0)
 			return;
@@ -43,8 +65,16 @@ static void read_factory(struct i2c_adapter *ad)
 		return;
 	reference_r = (c[1] + c[2]) * 128 / c[0];
 	reference_b = (c[1] + c[2]) * 128 / c[3];
-	factory_wb = reference_r >= 128 && reference_r <= 512 &&
-		     reference_b >= 128 && reference_b <= 512 &&
-		     abs((int)reference_r - (int)((c[5] + c[6]) * 128 / c[4])) < 64 &&
-		     abs((int)reference_b - (int)((c[5] + c[6]) * 128 / c[7])) < 64;
+	/* Front factory red can exceed 2x. Compare before clipping to Q8 controls. */
+	if (reference_r < 128 || reference_r > (module == FRONT_3L6 ? 576 : 512) ||
+	    reference_b < 128 || reference_b > 512 ||
+	    abs((int)reference_r - (int)((c[5] + c[6]) * 128 / c[4])) >= 64 ||
+	    abs((int)reference_b - (int)((c[5] + c[6]) * 128 / c[7])) >= 64)
+		return;
+	color->red = min(reference_r, 512U);
+	color->blue = reference_b;
+	factory_wb_mask |= BIT(module);
+	if (module == GM1ST)
+		factory_wb = true;
+	start_balance(color);
 }

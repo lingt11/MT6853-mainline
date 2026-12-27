@@ -75,6 +75,8 @@ static int acquire_ov(struct platform_device *pdev)
 		goto hold;
 	usleep_range(2000, 2500);
 	id = get_id(ad, 0x36, 0x300b);
+	if (id == CANNON_OV8856_CHIP_ID)
+		read_color(ad, WIDE_OV8856);
 	ret = ov_start(dev, ad, id, clk_get_rate(clk));
 	clk_disable_unprepare(clk);
 hold:

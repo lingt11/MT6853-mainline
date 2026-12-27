@@ -236,10 +236,6 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 			}
 		}
 	}
-	if (frame == 1 && source->rear && !source->wide && factory_wb) {
-		red_q8 = reference_r;
-		blue_q8 = reference_b;
-	}
 	balance(r, g, b, valid);
 manual:
 	if (v4l2_ctrl_g_ctrl(source->ae) == V4L2_EXPOSURE_MANUAL) {

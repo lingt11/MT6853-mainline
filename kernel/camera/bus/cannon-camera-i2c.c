@@ -34,9 +34,10 @@ static int check_msg(struct cam_bus *b, struct i2c_msg *m, int n)
 			return 0;
 		return -EOPNOTSUPP;
 	}
-	if (b->samsung == 0x10 && n == 2 && m[0].addr == 0x50 && m[0].len == 2 &&
-	    !m[0].buf[0] && m[0].buf[1] >= 0x42 && m[0].buf[1] < 0x83)
-		return m[1].addr == 0x50 && m[1].len == 1 &&
+	if (n == 2 && m[0].len == 2 && !m[0].buf[0] && m[0].buf[1] <= 0x76 &&
+	    ((b->samsung == 0x10 && m[0].addr == 0x50 && m[0].buf[1] >= 0x42) ||
+	     (b->samsung == 0x2d && m[0].addr == 0x51 && m[0].buf[1] >= 0x62)))
+		return m[1].addr == m[0].addr && m[1].len == 1 &&
 		       (m[1].flags & ~I2C_M_DMA_SAFE) == I2C_M_RD ? 0 : -EOPNOTSUPP;
 	if (b->samsung) {
 		if (m[0].addr != b->samsung)

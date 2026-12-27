@@ -159,6 +159,8 @@ static int acquire_macro(struct platform_device *pdev)
 		dev_info(dev, "HI259 ID %d/%d\n", id, second);
 		ret = id == 0xe1 && second == id ? 0 : -ENODEV;
 		if (!ret)
+			read_color(ad, MACRO_HI259);
+		if (!ret)
 			ret = macro_start(dev, ad);
 	}
 	cleanup |= gpiod_set_value_cansleep(reset, 1);

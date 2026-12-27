@@ -159,9 +159,11 @@ static int acquire_cam(struct platform_device *pdev)
 	id = get_id(ad, addr, 0);
 	ret = id < 0 ? id : id == (main ? 0xf8d1 : 0x30c6) ? 0 : -ENODEV;
 	if (!ret && main && hd_frames) {
-		read_factory(ad);
+		read_focus(ad);
 		ret = lens_start(ad);
 	}
+	if (!ret)
+		read_color(ad, main ? GM1ST : FRONT_3L6);
 	if (!ret)
 		ret = samsung_start(dev, ad, addr);
 	if (lens.active && lens_stop(ad) && !ret)

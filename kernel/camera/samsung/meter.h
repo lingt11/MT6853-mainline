@@ -49,6 +49,16 @@ static void balance(u32 r, u32 g, u32 b, u32 valid)
 	}
 }
 
+/* Apply before stream-on. Manual V4L2 values always have priority. */
+static void start_balance(const struct factory_color *color)
+{
+	if (!source || !source->awb || !isp_ops)
+		return;
+	red_q8 = color->red;
+	blue_q8 = color->blue;
+	balance(0, 0, 0, 0);
+}
+
 static int cam2_exposure(struct i2c_adapter *ad, u32 lines, u32 gain)
 {
 	int ret;

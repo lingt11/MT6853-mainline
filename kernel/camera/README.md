@@ -45,9 +45,9 @@ CAMSV 按传感器实际输入行距乘行数分配各帧缓冲区，向上按�
 
 NV12 直连每六帧使用一次 MDP TDSHP 的 17 档亮度直方图。驱动累加各条带并校验像素权重总和，结果只用于高光保护。内核通过 80×60 个 Bayer 单元估算线性亮度和白平衡，滤除暗部、饱和及高色偏样本。该路径未启用独立的 P1 AAO 统计 DMA。
 
-主摄使用 OFILM EEPROM 的对焦端点限定自动搜索范围，手动行程限制保持不变。白平衡记录通过校验和及参考值检查后用于初始化。校准失败时使用默认范围和单位增益。未加载 LSC 镜头阴影网格。其他模组不套用主摄标定。
+主摄使用 OFILM EEPROM 的对焦端点限定自动搜索范围，手动行程限制保持不变。四颗模组各自读取 OFILM 白平衡记录。长度、校验和及参考值检查通过后，驱动按模组缓存红蓝增益，在开流前初始化 DIP，手动设置优先。前摄先比较未截断的参考值，再将红增益限制到 2 倍。无有效记录时使用单位增益并在下次开流重试。未加载 LSC 镜头阴影网格。
 
-可在 `/sys/module/cannon_camera/parameters/` 查看累计计数 `hist_frames`、`wb_updates`、`exposure_updates` 和最近一次主摄读取状态 `factory_af`、`factory_wb`。
+可在 `/sys/module/cannon_camera/parameters/` 查看累计计数 `hist_frames`、`wb_updates`、`exposure_updates` 和主摄校准状态 `factory_af`、`factory_wb`。`factory_wb_mask` 的位 0–3 分别表示主摄、前摄、超广角和微距已有有效缓存，模块加载时清零，四摄均通过后为 15。
 
 ### 硬件分块与缩放
 
