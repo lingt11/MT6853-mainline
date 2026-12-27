@@ -10,10 +10,9 @@
 #include <linux/scatterlist.h>
 
 #include "shot.h"
-static int check_pages(struct device *dev, struct iommu_domain *domain)
+static int check_pages(struct device *dev, struct iommu_domain *domain, struct cam_shot *shot)
 {
 	const size_t len = SHOT_LARGE + 2 * SHOT_PAD;
-	struct cam_shot *shot = dev_get_drvdata(dev);
 	struct sg_table sgt = {};
 	struct sg_page_iter it;
 	dma_addr_t dma;
@@ -56,6 +55,26 @@ free_buf:
 	}
 	dev_info(dev, "CAMSV map verified %zu/%zu pages ret=%d\n",
 		 off / PAGE_SIZE, len / PAGE_SIZE, ret);
+	return ret;
+}
+
+/* Called with the CAMSV device locked before the first DMA submission.
+ * Both slots belong to the mapping driver even on a failed drain.
+ */
+int cannon_second_slot(struct device *dev, struct cam_shot *shot)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct cam_shot *alt;
+	int ret;
+
+	if (shot->alternate || !domain || !iommu_is_dma_domain(domain))
+		return -EINVAL;
+	alt = devm_kzalloc(dev, sizeof(*alt), GFP_KERNEL);
+	if (!alt)
+		return -ENOMEM;
+	ret = check_pages(dev, domain, alt);
+	if (!ret)
+		shot->alternate = alt;
 	return ret;
 }
 
@@ -108,7 +127,7 @@ static int map_probe(struct platform_device *pdev)
 	if ((port & 0xff01) != 1 || (limit & 63) != 6)
 		ret = -EIO;
 	else
-		ret = check_pages(dev, domain);
+		ret = check_pages(dev, domain, shot);
 	if (!ret) {
 		shot->larb = base;
 		shot->supplier = larb;
@@ -124,6 +143,12 @@ static void map_remove(struct platform_device *pdev)
 {
 	struct cam_shot *shot = platform_get_drvdata(pdev);
 
+	if (shot->alternate) {
+		struct cam_shot *alt = shot->alternate;
+
+		dma_free_coherent(&pdev->dev, alt->capacity + 2 * SHOT_PAD,
+				  alt->buf, alt->dma);
+	}
 	if (shot->buf) {
 		dma_free_coherent(&pdev->dev, shot->capacity + 2 * SHOT_PAD, shot->buf, shot->dma);
 		pm_runtime_put_sync(&shot->supplier->dev);

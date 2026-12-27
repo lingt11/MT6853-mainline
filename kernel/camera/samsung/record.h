@@ -12,7 +12,10 @@ static const struct cannon_dip_ops *isp_ops;
 static DEFINE_MUTEX(stream_lock);
 static struct cannon_node *source;
 static struct hd_buffer *pending;
-static u8 *scratch;
+static u8 *scratch, *incoming;
+static u32 publish_seq;
+static u64 publish_stamp;
+static int publish_status;
 static bool cancelled;
 #include "autofocus.h"
 
@@ -49,7 +52,7 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 		if (pitch != 5056 || bytes != 5000 || rows != 3000)
 			return -EINVAL;
 		for (u32 y = 0; y < 2160; y++)
-			memcpy(scratch + y * 4800, src + (420 + y) * pitch + 100, 4800);
+			memcpy(incoming + y * 4800, src + (420 + y) * pitch + 100, 4800);
 		return 0;
 	}
 	if (pitch != (full_hd ? 2400 : 1600) || bytes != pitch || rows != source->pix.height)
@@ -59,7 +62,7 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 	return 0;
 }
 
-static int publish_hd(u32 frame, u64 stamp)
+static int convert_hd(u32 frame, u64 stamp)
 {
 	struct hd_buffer *b = next_buffer(source);
 	struct vb2_buffer *vb;
@@ -76,12 +79,21 @@ static int publish_hd(u32 frame, u64 stamp)
 		/* Wait for the SOF check before doing any resampling. */
 		if (source->wide)
 			cam2_compact(scratch, source->macro);
+		if (ultra_hd && isp_ops && source->pix.pixelformat == V4L2_PIX_FMT_NV12) {
+			int ret = isp_ops->nv12(scratch, HD_BYTES, vb);
+
+			if (ret == -EHWPOISON || ret == -EOVERFLOW)
+				return ret;
+			if (!ret)
+				goto ready;
+		}
 		if (!isp_ops || isp_ops->convert(scratch, HD_BYTES, dst,
 						 vb2_plane_size(vb, 0)))
 			make_yuv(dst, scratch, source->wide || source->rear,
 				 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
 	} else
 		cannon_pack10(dst, scratch, HD_BYTES / 5);
+ready:
 	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
 	vb->timestamp = stamp;
 	b->vb.sequence = frame - 1;
@@ -92,6 +104,33 @@ static int publish_hd(u32 frame, u64 stamp)
 		pending = NULL;
 		vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
 	}
+	return 0;
+}
+
+/* One private RAW10 frame can be processed while the capture worker
+ * copies the next completed CAMSV slot. Metering only reads scratch.
+ * Never swap the two copies while DIP or the software path owns one.
+ */
+static void convert_uhd(struct work_struct *work)
+{
+	publish_status = convert_hd(publish_seq, publish_stamp);
+}
+static DECLARE_WORK(convert_work, convert_uhd);
+
+static int publish_hd(u32 frame, u64 stamp)
+{
+	if (!ultra_hd)
+		return convert_hd(frame, stamp);
+	flush_work(&convert_work);
+	if (publish_status)
+		return publish_status;
+	swap(scratch, incoming);
+	publish_seq = frame;
+	publish_stamp = stamp;
+	if (cpu_online(6))
+		queue_work_on(6, system_highpri_wq, &convert_work);
+	else
+		queue_work(system_highpri_wq, &convert_work);
 	return 0;
 }
 
@@ -156,7 +195,9 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 		lines = lines / step * step;
 	gain = clamp(DIV_ROUND_CLOSEST(goal, lines), 32U, 512U);
 apply:
-	if (full_hd && source->rear)
+	if (ultra_hd)
+		lines = min(lines, 3182U);
+	else if (full_hd && source->rear)
 		lines = min(lines, 6380U);
 	if (lines == line_count && gain == gain_code)
 		return 0;
@@ -171,6 +212,15 @@ apply:
 	return 0;
 }
 
+static void release_isp(void)
+{
+	if (ultra_hd)
+		symbol_put(cannon_dip_uhd);
+	else
+		symbol_put(cannon_dip_hd);
+	isp_ops = NULL;
+}
+
 static void hd_worker(struct work_struct *work)
 {
 	struct cannon_node *n = source;
@@ -181,25 +231,29 @@ static void hd_worker(struct work_struct *work)
 	full_hd = standard && !n->wide && n->pix.width == 1920;
 	if (scene) {
 		line_count = v4l2_ctrl_g_ctrl(n->exposure);
-		if (full_hd && n->rear)
+		if (ultra_hd)
+			line_count = min_t(u32, line_count, 3182);
+		else if (full_hd && n->rear)
 			line_count = min_t(u32, line_count, 6380);
 		gain_code = v4l2_ctrl_g_ctrl(n->gain);
 	}
 	if (n->pdev && !quarantined && standard &&
 	    (n->pix.pixelformat == V4L2_PIX_FMT_NV12 ||
 	     n->pix.pixelformat == V4L2_PIX_FMT_YUYV)) {
-		isp_ops = symbol_get(cannon_dip_hd);
+		isp_ops = ultra_hd ? symbol_get(cannon_dip_uhd) : symbol_get(cannon_dip_hd);
 		if (isp_ops && isp_ops->begin(n->wide || n->rear,
 					      n->pix.pixelformat == V4L2_PIX_FMT_NV12)) {
-			symbol_put(cannon_dip_hd);
-			isp_ops = NULL;
+			release_isp();
 		}
 	}
 	ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
+	if (ultra_hd) {
+		flush_work(&convert_work);
+		ret = ret ?: publish_status;
+	}
 	if (isp_ops) {
 		isp_ops->end();
-		symbol_put(cannon_dip_hd);
-		isp_ops = NULL;
+		release_isp();
 	}
 	if (n->pdev)
 		dev_info(&n->pdev->dev, "HD end exposure=%u gain=%u\n", line_count, gain_code);
@@ -229,6 +283,8 @@ static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
 	if (n->pix.pixelformat == V4L2_PIX_FMT_NV12)
 		sizes[0] = max(sizes[0], n->pix.sizeimage + n->pix.width *
 			       (ALIGN(n->pix.height, 32) - n->pix.height) / 2);
+	if (n->pix.width == 3840 && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
+		sizes[0] = max_t(u32, sizes[0], n->pix.sizeimage + SZ_64K);
 	return 0;
 }
 
@@ -262,18 +318,26 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 		return -EBUSY;
 	}
 	scratch = vzalloc(n->wide ? 720U * 2048 : n->pix.width * n->pix.height * 5 / 4);
-	if (!scratch) {
+	if (n->pix.width == 3840)
+		incoming = vzalloc(4800U * 2160);
+	if (!scratch || (n->pix.width == 3840 && !incoming)) {
+		vfree(incoming);
+		vfree(scratch);
+		scratch = incoming = NULL;
 		mutex_unlock(&stream_lock);
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -ENOMEM;
 	}
+	publish_status = 0;
 	source = n;
 	if (standard)
 		init_curve();
 	mutex_unlock(&stream_lock);
 	n->reads = 0;
 	cancelled = false;
-	if ((n->wide || n->pix.width >= 1920) && cpu_online(6))
+	if (n->pix.width == 3840 && cpu_online(7))
+		queue_work_on(7, system_highpri_wq, &record_work);
+	else if ((n->wide || n->pix.width >= 1920) && cpu_online(6))
 		queue_work_on(6, system_highpri_wq, &record_work);
 	else
 		queue_work(system_highpri_wq, &record_work);
@@ -294,7 +358,8 @@ static void hd_stop(struct vb2_queue *q)
 	flush_work(&record_work);
 	hd_return(n, VB2_BUF_STATE_ERROR);
 	vfree(scratch);
-	scratch = NULL;
+	vfree(incoming);
+	scratch = incoming = NULL;
 	source = NULL;
 	mutex_unlock(&stream_lock);
 }
@@ -343,17 +408,15 @@ static int hd_interval(struct file *file, void *priv, struct v4l2_frmivalenum *v
 	    !supported_pix(n, v->pixel_format))
 		return -EINVAL;
 	v->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-	v->discrete = (struct v4l2_fract){1, v->width == 3840 ? 10 : 30};
+	v->discrete = (struct v4l2_fract){1, 30};
 	return 0;
 }
 
 static int hd_parm(struct file *file, void *priv, struct v4l2_streamparm *p)
 {
-	struct cannon_node *n = video_drvdata(file);
-
 	p->parm.capture = (struct v4l2_captureparm) {
 		.capability = V4L2_CAP_TIMEPERFRAME,
-		.timeperframe = {1, n->pix.width == 3840 ? 10 : 30},
+		.timeperframe = {1, 30},
 	};
 	return 0;
 }

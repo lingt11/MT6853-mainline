@@ -43,7 +43,7 @@ static int samsung_start(struct device *dev, struct i2c_adapter *ad, u16 addr)
 	};
 	bool main = addr == 0x10;
 	int ret, w, h, pat;
-	u16 frame_lines = main ? (ultra_hd ? 9594 : full_hd ? 6396 : 6529) : 3268;
+	u16 frame_lines = main ? (ultra_hd ? 3198 : full_hd ? 6396 : 6529) : 3268;
 
 	if (read_byte(ad, addr, 0x100) != 0)
 		return -EBUSY;
@@ -62,7 +62,7 @@ static int samsung_start(struct device *dev, struct i2c_adapter *ad, u16 addr)
 		else
 			ret = main ? TABLE(reg_preview) : TABLE(reg_cap_3l6);
 	}
-	/* GM1ST full field: 482 MHz / 5024 / 9594 = 10 fps. */
+	/* GM1ST full field: 482 MHz / 5024 / 3198 = 30 fps. */
 	if (!ret && hd_frames)
 		ret = send_reg(ad, addr, 0x340, frame_lines, false);
 	if (!ret && hd_frames && (get_id(ad, addr, 0x340) != frame_lines ||

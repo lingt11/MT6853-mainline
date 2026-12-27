@@ -4,10 +4,12 @@
 /* A successful begin holds runtime power until end. The caller holds the
  * module reference and serializes the entire stream with camera_lock.
  */
+struct vb2_buffer;
 struct cannon_dip_ops {
 	int (*begin)(bool rear, bool nv12);
 	int (*convert)(const u8 *src, size_t bytes, u8 *dst, size_t capacity);
 	void (*end)(void);
+	int (*nv12)(const u8 *src, size_t bytes, struct vb2_buffer *vb);
 };
-extern const struct cannon_dip_ops cannon_dip_hd;
+extern const struct cannon_dip_ops cannon_dip_hd, cannon_dip_uhd;
 #endif

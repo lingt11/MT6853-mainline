@@ -176,7 +176,7 @@ struct cannon_dip {
 	struct clk *clk;
 	struct dip_layout layout;
 	struct dip_buffer raw;
-	struct dip_buffer nv12;
+	struct dip_buffer nv12, back;
 	struct dip_tile *tiles;
 	dma_addr_t tdri;
 	struct dip_cq *cq;
@@ -268,7 +268,7 @@ static bool dip_tiles_fit(struct cannon_dip *dip)
 	if (use_crzo()) {
 		const struct dip_crzo_tile *t = (void *)dip->tiles;
 
-		return CRZO_BYTES == l->uv_offset && l->uv_offset < l->output_size &&
+		return l->plane[1].rows * CRZO_PITCH == l->uv_offset && l->uv_offset < l->output_size &&
 		       dip_span_ok(le32_to_cpu(t->raw_offset), le32_to_cpu(t->raw_size),
 				   l->plane[0].pitch, l->input_size) &&
 		       dip_span_ok(le32_to_cpu(t->out_offset), le32_to_cpu(t->out_size),
@@ -508,7 +508,7 @@ static int dip_apply_layout(struct cannon_dip *dip)
 
 	/* Both tiles must be complete before the base register is programmed. */
 	if (use_crzo()) {
-		crzo_pack((void *)dip->tiles, 2);
+		crzo_pack((void *)dip->tiles, 2, dip->layout.plane[0].rows);
 		ret = 0;
 	} else {
 		ret = dip_pack_tiles(dip->tiles, &dip->layout, misc & GENMASK(1, 0));
@@ -741,6 +741,7 @@ static int dip_suspend(struct device *dev)
 	if (dip_unstage(dip))
 		return -EIO;
 	dip_restore(dip);
+	dip_free_buffer(dip, &dip->back);
 	dip_free_buffer(dip, &dip->nv12);
 	dip_free_buffer(dip, &dip->raw);
 	clk_disable_unprepare(dip->clk);

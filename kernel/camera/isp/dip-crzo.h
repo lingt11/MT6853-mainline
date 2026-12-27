@@ -49,7 +49,7 @@ struct dip_crzo_tile {
 	__le32 dm_edge, shade[3], raw_offset, raw_size, unpack;
 };
 
-static void crzo_pack(struct dip_crzo_tile *t, u32 phase)
+static void crzo_pack(struct dip_crzo_tile *t, u32 phase, u32 rows)
 {
 	*t = (struct dip_crzo_tile) {
 		.ctrl = {
@@ -61,9 +61,9 @@ static void crzo_pack(struct dip_crzo_tile *t, u32 phase)
 			cpu_to_le32(BIT(25) | BIT(10)), /* WB, UNP */
 		},
 		.c42_edge = cpu_to_le32(15),
-		.out_size = cpu_to_le32(((CRZO_HEIGHT - 1) << 16) | (CRZO_PITCH - 1)),
+		.out_size = cpu_to_le32(((rows - 1) << 16) | (CRZO_PITCH - 1)),
 		.dm_edge = cpu_to_le32(15),
-		.raw_size = cpu_to_le32(((CRZO_HEIGHT - 1) << 16) |
+		.raw_size = cpu_to_le32(((rows - 1) << 16) |
 					(CRZO_WIDTH * 5 / 4 - 1)),
 	};
 }

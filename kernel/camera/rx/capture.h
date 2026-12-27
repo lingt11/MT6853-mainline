@@ -10,6 +10,8 @@ struct shot_irq {
 	struct completion done;
 	void __iomem *sv;
 	u32 seen, limit, sof, finished;
+	u32 slot[2];
+	u64 stamp[2];
 	u64 first_ns, last_ns, max_gap;
 	int result;
 };
@@ -30,6 +32,7 @@ static irqreturn_t shot_interrupt(int irq, void *data)
 			else
 				q->max_gap = max(q->max_gap, now - q->last_ns);
 			q->last_ns = now;
+			WRITE_ONCE(q->stamp[q->sof & 1], now);
 			if (++q->sof >= q->limit)
 				writel(0, q->sv + 0x134);
 		}
@@ -42,6 +45,19 @@ static irqreturn_t shot_interrupt(int irq, void *data)
 		} else if (st & SHOT_DONE) {
 			q->finished++;
 			q->result = 0;
+			/* Stage the next base in blanking, never mid-frame. */
+			if (q->slot[1] && q->finished < q->limit) {
+				u32 addr = q->slot[q->finished & 1];
+
+				writel(addr, q->sv + 0x420);
+				writel(0x15, q->sv + 0x10);
+				writel(0x40000015, q->sv + 0x10);
+				if (readl(q->sv + 0x420) != addr) {
+					writel(0, q->sv + 0x134);
+					writel(0, q->sv + 0x18);
+					q->result = -EIO;
+				}
+			}
 			complete(&q->done);
 		}
 		return IRQ_HANDLED;
@@ -126,6 +142,14 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	if (m->pitch < bytes || m->height > s->capacity / m->pitch ||
 	    s->capacity != ((m->dual || m->count) ? SHOT_LARGE : SHOT_SIZE))
 		goto release;
+	if (m->count && m->width == 4000) {
+		ret = cannon_second_slot(owner, s);
+		if (ret)
+			goto release;
+		q.slot[0] = lower_32_bits(s->dma + SHOT_PAD);
+		q.slot[1] = lower_32_bits(s->alternate->dma + SHOT_PAD);
+		ret = -EIO;
+	}
 	s->used = true;
 	irq = platform_get_irq(to_platform_device(owner), 0);
 	if (irq < 0 || (readl(s->larb + 0x398) & 0xff01) != 1 ||
@@ -196,31 +220,38 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		}
 	}
 	if (!ret && m->count) {
-		u8 *pixels = s->buf + SHOT_PAD;
+		u32 slack = !!s->alternate;
 		u32 late = 0;
 
 		for (u32 i = 1; i <= m->count; i++) {
 			u64 stamp;
+			struct cam_shot *slot = slack && !(i & 1) ? s->alternate : s;
+			u8 *pixels = slot->buf + SHOT_PAD;
 
 			if (!wait_for_completion_timeout(&q.done, msecs_to_jiffies(m->width == 4000 ? 250 : 150))) {
 				ret = -ETIMEDOUT;
 				break;
 			}
 			ret = READ_ONCE(q.result);
-			/* A single DMA slot can be reused before the worker runs.
+			/* Discard a frame if its slot has already been reused.
 			 * Consume one completion per frame, never publish a torn copy.
 			 */
-			if (!ret && m->drop_late && READ_ONCE(q.sof) != i && ++late < 12)
+			if (!ret && m->drop_late && READ_ONCE(q.sof) > i + slack && ++late < 12)
 				continue;
-			if (ret || READ_ONCE(q.sof) != i) {
+			if (ret || READ_ONCE(q.sof) > i + slack) {
 				ret = ret ?: -EOVERFLOW;
 				break;
 			}
-			stamp = READ_ONCE(q.last_ns);
+			stamp = READ_ONCE(q.stamp[(i - 1) & 1]);
 			dma_rmb();
+			/* Refuse to publish an unwritten alternate mapping. */
+			if (slack && i <= 2 && !memchr_inv(pixels, 0xa5, 4096)) {
+				ret = -ENODATA;
+				break;
+			}
 			ret = m->deliver(pixels, m->pitch, bytes, m->height);
 			dma_rmb();
-			if (!ret && READ_ONCE(q.sof) != i) {
+			if (!ret && READ_ONCE(q.sof) > i + slack) {
 				if (m->drop_late && ++late < 12)
 					continue;
 				ret = -EOVERFLOW;
@@ -283,10 +314,11 @@ finish:
 		if (m->count) {
 			size_t used = m->pitch * m->height;
 
-			if (memchr_inv(s->buf, 0xa5, SHOT_PAD) ||
-			    memchr_inv(s->buf + SHOT_PAD + used, 0xa5,
-				       s->capacity - used + SHOT_PAD))
-				ret = -EOVERFLOW;
+			for (; s; s = s->alternate)
+				if (memchr_inv(s->buf, 0xa5, SHOT_PAD) ||
+				    memchr_inv(s->buf + SHOT_PAD + used, 0xa5,
+					       s->capacity - used + SHOT_PAD))
+					ret = -EOVERFLOW;
 		} else {
 			ret = deliver_still(dev, s, m);
 		}

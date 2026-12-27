@@ -222,7 +222,8 @@ static void release_session(void)
 	if (mdp_wedged || hevc_converting || vp8_converting || vp9_converting ||
 	    mpg_converting)
 		goto unsafe;
-	mdp_report();
+	scoped_guard(mutex, &mdp_engine)
+		mdp_report();
 	if (!dec_shutdown())
 		goto unsafe;
 	pool_close();

@@ -396,111 +396,220 @@ int cannon_image_run(const struct transform *t, struct vb2_buffer *input,
 			return ret;
 		}
 	}
-	guard(mutex)(&mdp_engine);
-	if (borrowed && !jpeg && configure) {
-		ret = mdp_for_encoder();
-		if (ret)
-			return ret;
-	}
-	if (!jpeg && (!mdp_guard || mdp_wedged)) {
-		ret = -ENODEV;
-		goto close;
-	}
-	/* Capture is always driver-owned. Keep both attachments alive if
-	 * a failed reset leaves DMA running, even after userspace closes.
-	 */
-	if (!jpeg || IS_ALIGNED(h, 16)) {
-		memset(dst + t->dst.sizeimage, 0xa5, SZ_64K);
-		if (image_map_plane(&rd, pool_dev, input, t->src.sizeimage, DMA_TO_DEVICE) &&
-		    image_map_plane(&wr, pool_dev, output, t->dst.sizeimage + SZ_64K,
-				    DMA_BIDIRECTIONAL)) {
-			if (jpeg)
-				ret = image_jpeg(t, rd.addr, wr.addr, t->dst.sizeimage);
-			else if (split)
-				ret = image_direct_split(t, &first, rd.addr, wr.addr);
-			else
-				ret = image_mdp(t, rd.addr, wr.addr);
-			if (quarantined)
-				goto retain;
+	scoped_guard(mutex, &mdp_engine) {
+		if (borrowed && !jpeg && configure) {
+			ret = mdp_for_encoder();
+			if (ret)
+				return ret;
+		}
+		if (!jpeg && (!mdp_guard || mdp_wedged)) {
+			ret = -ENODEV;
+			goto close;
+		}
+		/* Capture is always driver-owned. Keep both attachments alive if
+		 * a failed reset leaves DMA running, even after userspace closes.
+		 */
+		if (!jpeg || IS_ALIGNED(h, 16)) {
+			memset(dst + t->dst.sizeimage, 0xa5, SZ_64K);
+			if (image_map_plane(&rd, pool_dev, input, t->src.sizeimage, DMA_TO_DEVICE) &&
+			    image_map_plane(&wr, pool_dev, output, t->dst.sizeimage + SZ_64K,
+					    DMA_BIDIRECTIONAL)) {
+				if (jpeg)
+					ret = image_jpeg(t, rd.addr, wr.addr, t->dst.sizeimage);
+				else if (split)
+					ret = image_direct_split(t, &first, rd.addr, wr.addr);
+				else
+					ret = image_mdp(t, rd.addr, wr.addr);
+				if (quarantined)
+					goto retain;
+				image_unmap(&wr);
+				image_unmap(&rd);
+				mem = dst;
+				in = 0;
+				goto validate;
+			}
 			image_unmap(&wr);
 			image_unmap(&rd);
-			mem = dst;
+		}
+		total = in + out;
+		mem = dma_alloc_coherent(pool_dev, total, &bus, GFP_KERNEL);
+		if (!mem) {
+			ret = -ENOMEM;
+			goto close;
+		}
+		ret = -ERANGE;
+		if (!bus || upper_32_bits(bus + in + out - 1))
+			goto free;
+		if (import) {
+			ret = dma_buf_begin_cpu_access(import, DMA_FROM_DEVICE);
+			if (ret)
+				goto free;
+		}
+		if (jpeg) {
+			memcpy(mem, src, w * h);
+			memcpy(mem + src_uv, src + w * h, w * h / 2);
+		} else
+			memcpy(mem, src, t->src.sizeimage);
+		if (import) {
+			ret = dma_buf_end_cpu_access(import, DMA_FROM_DEVICE);
+			if (ret)
+				goto free;
+		}
+		memset(mem + in + t->dst.sizeimage, 0xa5, SZ_64K);
+		ret = jpeg ? image_jpeg(t, bus, bus + in, t->dst.sizeimage) :
+			     image_mdp(split ? &first : t, bus, bus + in);
+		if (split && ret > 0) {
+			if (ret != t->dst.sizeimage) {
+				ret = -EOVERFLOW;
+				goto free;
+			}
+			/* The first pass is idle. Reuse its private input as output. */
+			memset(mem, 0, t->dst.sizeimage);
+			memset(mem + t->dst.sizeimage, 0xa5, SZ_64K);
+			ret = image_rotate_scaled(t, &first, mem + in, bus + in, bus);
 			in = 0;
-			goto validate;
 		}
-		image_unmap(&wr);
-		image_unmap(&rd);
-	}
-	total = in + out;
-	mem = dma_alloc_coherent(pool_dev, total, &bus, GFP_KERNEL);
-	if (!mem) {
-		ret = -ENOMEM;
-		goto close;
-	}
-	ret = -ERANGE;
-	if (!bus || upper_32_bits(bus + in + out - 1))
-		goto free;
-	if (import) {
-		ret = dma_buf_begin_cpu_access(import, DMA_FROM_DEVICE);
-		if (ret)
-			goto free;
-	}
-	if (jpeg) {
-		memcpy(mem, src, w * h);
-		memcpy(mem + src_uv, src + w * h, w * h / 2);
-	} else
-		memcpy(mem, src, t->src.sizeimage);
-	if (import) {
-		ret = dma_buf_end_cpu_access(import, DMA_FROM_DEVICE);
-		if (ret)
-			goto free;
-	}
-	memset(mem + in + t->dst.sizeimage, 0xa5, SZ_64K);
-	ret = jpeg ? image_jpeg(t, bus, bus + in, t->dst.sizeimage) :
-		     image_mdp(split ? &first : t, bus, bus + in);
-	if (split && ret > 0) {
-		if (ret != t->dst.sizeimage) {
+		dma_rmb();
+		if (quarantined) {
+	retain:
+			if (!jpeg)
+				mdp_wedged = true;
+			__module_get(THIS_MODULE);
+			pr_err("cannon-image: DMA not idle, retaining buffers and power\n");
+			return -EIO;
+		}
+	validate:
+		if (memchr_inv(mem + in + t->dst.sizeimage, 0xa5, SZ_64K) ||
+		    ret > (int)t->dst.sizeimage)
 			ret = -EOVERFLOW;
-			goto free;
+		if (ret > 0 && jpeg) {
+			/* BSP reports the aligned DMA end, not the end of the JFIF. */
+			while (ret > 2 && !mem[in + ret - 1])
+				ret--;
+			if (ret < 4 || mem[in] != 0xff || mem[in + 1] != 0xd8 ||
+			    mem[in + ret - 2] != 0xff || mem[in + ret - 1] != 0xd9)
+				ret = -EBADMSG;
 		}
-		/* The first pass is idle. Reuse its private input as output. */
-		memset(mem, 0, t->dst.sizeimage);
-		memset(mem + t->dst.sizeimage, 0xa5, SZ_64K);
-		ret = image_rotate_scaled(t, &first, mem + in, bus + in, bus);
-		in = 0;
-	}
-	dma_rmb();
-	if (quarantined) {
-retain:
-		if (!jpeg)
-			mdp_wedged = true;
-		__module_get(THIS_MODULE);
-		pr_err("cannon-image: DMA not idle, retaining buffers and power\n");
-		return -EIO;
-	}
-validate:
-	if (memchr_inv(mem + in + t->dst.sizeimage, 0xa5, SZ_64K) ||
-	    ret > (int)t->dst.sizeimage)
-		ret = -EOVERFLOW;
-	if (ret > 0 && jpeg) {
-		/* BSP reports the aligned DMA end, not the end of the JFIF. */
-		while (ret > 2 && !mem[in + ret - 1])
-			ret--;
-		if (ret < 4 || mem[in] != 0xff || mem[in + 1] != 0xd8 ||
-		    mem[in + ret - 2] != 0xff || mem[in + ret - 1] != 0xd9)
-			ret = -EBADMSG;
-	}
-	if (mem == dst) {
+		if (mem == dst) {
+			if (ret > 0)
+				image_direct_frames++;
+			goto close;
+		}
 		if (ret > 0)
-			image_direct_frames++;
-		goto close;
+			memcpy(dst, mem + in, ret);
+	free:
+		dma_free_coherent(pool_dev, total, mem, bus);
 	}
-	if (ret > 0)
-		memcpy(dst, mem + in, ret);
-free:
-	dma_free_coherent(pool_dev, total, mem, bus);
 close:
 	if (!borrowed)
 		release_session();
 	return ret;
 }
+
+#include "../camera/isp/dip-mdp.h"
+
+static unsigned long camera_nv12_frames;
+module_param(camera_nv12_frames, ulong, 0444);
+
+/* One full-height CRZO YUYV strip. RDMA0 uses byte offsets, WROT0
+ * uses separate, full-width Y and UV strides. Two 320px transactions
+ * stay inside the MDP line store. Only the six fixed columns are legal.
+ */
+static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop)
+{
+	const u32 h = 2160, w = 320, pitch = 1408;
+	const u32 wh = h << 16 | w, hw = w << 16 | h;
+	struct mdp_source in = { packed, pitch, pitch * h };
+	int ret;
+
+	if (!packed || packed > U32_MAX - pitch * h || x > 3200 || x % 640 ||
+	    crop > 64 || crop % 32 || mdp_wedged || !mdp_guard ||
+	    read_core_uv() < mdp_min_uv || mr(MDP_LARB) ||
+	    clk_get_rate(mdp_clk) != mdp_hz)
+		return -EAGAIN;
+	ret = mdp_reset();
+	if (ret)
+		return ret;
+	mdp_frame(&in, dst, 3840, 3840 * h);
+	mw(0x3f08, 0);
+	mw(0x3108, packed + pitch * h);
+	mw(0x3060, pitch);
+	mw(0x3090, 0);
+	mw(0x3020, 0x1010);
+	mmask(0x3030, 0x38cfe0f, 0x605);
+	mmask(0x3258, 0x77f003f, 0);
+	dma_wmb();
+	for (u32 i = 0; i < 640; i += w) {
+		struct strip s = {
+			.rot_in = wh, .rot_out = wh, .buf = w << 16 | 0x4000,
+			.color = w, .sharp_in = hw, .sharp_out = hw,
+			.sharp_edge = (w - 1) << 16, .mode = 0x1000,
+			.rsz_in = wh, .rsz_out = wh, .aal_in = hw, .aal_out = hw,
+			.hdr_x = x + i, .hdr_in = wh, .hdr_edge = (w - 1) << 16,
+			.offset = 2 * (crop + i), .fetch = wh, .roi = wh,
+		};
+
+		ret = image_strip(&s, x + i, x + i, h);
+		if (ret)
+			break;
+	}
+	mw(0xf20, 0);
+	mw(0xf70, 0);
+	mw(MDP_MUTEX + 0x10, 0);
+	if (mdp_reset()) {
+		mdp_wedged = true;
+		return -EIO;
+	}
+	return ret;
+}
+
+/* Serialize MDP for one camera frame, without acquiring session_lock
+ * or changing VENC ownership. The producer joins its worker before
+ * returning, including on partial frame errors.
+ */
+int cannon_uhd_nv12(struct device *dev, struct vb2_buffer *vb,
+		    int (*run)(void *, const struct cannon_blit *), void *ctx)
+{
+	const u32 bytes = 3840 * 2160 * 3 / 2;
+	struct cannon_blit b = { .strip = camera_strip };
+	struct image_map wr = {};
+	struct device_node *np;
+	struct platform_device *larb;
+	int ret = -EAGAIN;
+
+	if (!mdp || vb2_plane_size(vb, 0) < bytes + SZ_64K ||
+	    !of_device_is_compatible(dev->of_node, "mediatek,mt6853-dip"))
+		return ret;
+	guard(mutex)(&mdp_engine);
+	if (mdp_guard || mdp_wedged)
+		return ret;
+	np = of_parse_phandle(dev->of_node, "mediatek,larb", 0);
+	larb = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!larb)
+		return ret;
+	ret = mdp_start(larb, dev);
+	platform_device_put(larb);
+	if (ret)
+		return ret;
+	memset(vb2_plane_vaddr(vb, 0) + bytes, 0xa5, SZ_64K);
+	if (!image_map_plane(&wr, dev, vb, bytes + SZ_64K, DMA_BIDIRECTIONAL)) {
+		ret = -EAGAIN;
+		goto unmap;
+	}
+	b.dst = wr.addr;
+	ret = run(ctx, &b);
+	if (mdp_wedged) {
+		__module_get(THIS_MODULE);
+		return -EHWPOISON;
+	}
+unmap:
+	image_unmap(&wr);
+	mdp_close();
+	if (!ret && memchr_inv(vb2_plane_vaddr(vb, 0) + bytes, 0xa5, SZ_64K))
+		ret = -EOVERFLOW;
+	if (!ret)
+		camera_nv12_frames++;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_uhd_nv12);

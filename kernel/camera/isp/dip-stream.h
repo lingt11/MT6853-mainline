@@ -112,7 +112,7 @@ static int dip_process(struct cannon_dip *dip)
 	    dip->nv12.size != dip->layout.output_size + SZ_64K)
 		return -EINVAL;
 	if (use_crzo())
-		memset(dip->nv12.cpu + CRZO_BYTES, 0x5a, SZ_64K);
+		memset(dip->nv12.cpu + dip->layout.uv_offset, 0x5a, SZ_64K);
 	memset(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K);
 	ret = dip_submit(dip, dip->phase);
 	if (ret)
@@ -123,7 +123,7 @@ static int dip_process(struct cannon_dip *dip)
 		return -EBUSY;
 	}
 	dma_rmb();
-	if ((use_crzo() && memchr_inv(dip->nv12.cpu + CRZO_BYTES, 0x5a, SZ_64K)) ||
+	if ((use_crzo() && memchr_inv(dip->nv12.cpu + dip->layout.uv_offset, 0x5a, SZ_64K)) ||
 	    memchr_inv(dip->nv12.cpu + dip->layout.output_size, 0xad, SZ_64K)) {
 		dip_quarantine(dip, -EOVERFLOW);
 		return -EOVERFLOW;
@@ -237,11 +237,11 @@ static int dip_check_output(struct cannon_dip *dip)
 		u8 low = 255, high = 0, cmin = 255, cmax = 0;
 		bool valid = true;
 
-		if (memchr_inv(out + CRZO_BYTES, 0x5a, dip->layout.output_size - CRZO_BYTES)) {
+		if (memchr_inv(out + dip->layout.uv_offset, 0x5a, dip->layout.output_size - dip->layout.uv_offset)) {
 			dip_quarantine(dip, -EOVERFLOW);
 			return -EOVERFLOW;
 		}
-		for (int y = 0; y < CRZO_HEIGHT; y++) {
+		for (int y = 0; y < src->rows; y++) {
 			u8 *row = out + y * CRZO_PITCH;
 			u32 left = 0, right = 0;
 
@@ -278,7 +278,7 @@ static int dip_check_output(struct cannon_dip *dip)
 	return 0;
 }
 
-static int dip_begin(bool rear, bool nv12)
+static int dip_open_stream(bool rear, bool nv12, bool uhd)
 {
 	struct cannon_dip *dip;
 	int ret = -ENODEV;
@@ -287,6 +287,16 @@ static int dip_begin(bool rear, bool nv12)
 	dip = provider;
 	if (!dip || stream || dip->quarantined || dip->failed)
 		goto out;
+	/* The active layout owns its DMA mappings. Never resize them
+	 * while runtime PM has an outstanding user. */
+	if (!pm_runtime_suspended(dip->dev))
+		goto out;
+	dip->layout.plane[0].rows = dip->layout.plane[1].rows = uhd ? 2160 : 720;
+	dip->layout.plane[0].pitch = uhd ? CRZO_WIDTH * 5 / 4 : 1600;
+	dip->layout.input_size = dip->layout.plane[0].pitch * dip->layout.plane[0].rows;
+	dip->layout.uv_offset = CRZO_PITCH * dip->layout.plane[1].rows;
+	dip->layout.output_size = dip->layout.uv_offset +
+		dip->layout.plane[2].pitch * dip->layout.plane[2].rows;
 	ret = pm_runtime_resume_and_get(dip->dev);
 	if (ret < 0)
 		goto out;
@@ -304,7 +314,7 @@ static int dip_begin(bool rear, bool nv12)
 	dip->phase = rear ? 2 : 1;
 	dip_session_setup(dip);
 	dip_signals(dip, true);
-	crzo_pack((void *)dip->tiles, dip->phase);
+	crzo_pack((void *)dip->tiles, dip->phase, dip->layout.plane[0].rows);
 	ret = dip_check_output(dip);
 	if (ret) {
 		dev_err(dip->dev, "DIP frame qualification failed: %d\n", ret);
@@ -330,6 +340,24 @@ static void dip_end(void)
 	}
 	mutex_unlock(&dip_lock);
 }
+
+static int dip_begin(bool rear, bool nv12)
+{
+	return dip_open_stream(rear, nv12, false);
+}
+
+static int dip_begin_uhd(bool rear, bool nv12)
+{
+	return rear ? dip_open_stream(true, nv12, true) : -EINVAL;
+}
+
+const struct cannon_dip_ops cannon_dip_uhd = {
+	.nv12 = dip_nv12,
+	.begin = dip_begin_uhd,
+	.convert = dip_convert,
+	.end = dip_end,
+};
+EXPORT_SYMBOL_GPL(cannon_dip_uhd);
 
 const struct cannon_dip_ops cannon_dip_hd = {
 	.begin = dip_begin,

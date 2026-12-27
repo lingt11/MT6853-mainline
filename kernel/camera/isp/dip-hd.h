@@ -2,6 +2,7 @@
 /* A strip starts on a four-pixel RAW10 boundary and retains Bayer phase.
  * Never put a camera or vb2 address into a DIP descriptor.
  */
+#include "dip-mdp.h"
 #define HD_RAW_STRIDE (2 * HD_HALF * 5 / 4)
 #define HD_Y_STRIDE (2 * HD_HALF)
 #define HD_Y_SIZE (HD_Y_STRIDE * CRZO_HEIGHT)
@@ -23,7 +24,7 @@ static inline u8 limited_c(unsigned int c)
 /* CRZO delivers full-range YUYV. Both V4L2 formats advertise limited
  * BT.601. NV12 shares each pair of chroma samples across two rows.
  */
-static void crzo_store(struct cannon_dip *dip, u8 *dst, u32 x, bool nv12,
+static void crzo_store(struct cannon_dip *dip, const u8 *plane, u8 *dst, u32 x, bool nv12,
 		       u32 width, u32 height, u32 top, u32 rows, u32 skip, u32 crop)
 {
 #ifdef CONFIG_KERNEL_MODE_NEON
@@ -35,7 +36,7 @@ static void crzo_store(struct cannon_dip *dip, u8 *dst, u32 x, bool nv12,
 				unsigned int pos = (top + y) * width + x;
 				u8 *uv = dst + (width * height) + (top + y) / 2 * width + x;
 
-				memcpy(dip->strip_cache, dip->nv12.cpu + (skip + y) * CRZO_PITCH,
+				memcpy(dip->strip_cache, plane + (skip + y) * CRZO_PITCH,
 					       2 * CRZO_PITCH);
 				crzo_neon_pair(src,
 					       dst + (nv12 ? pos : 2 * pos), uv, nv12, width);
@@ -50,7 +51,7 @@ static void crzo_store(struct cannon_dip *dip, u8 *dst, u32 x, bool nv12,
 		unsigned int pos = (top + y) * width + x;
 		u8 *uv = dst + (width * height) + (top + y) / 2 * width + x;
 
-		memcpy(dip->strip_cache, dip->nv12.cpu + (skip + y) * CRZO_PITCH, 2 * CRZO_PITCH);
+		memcpy(dip->strip_cache, plane + (skip + y) * CRZO_PITCH, 2 * CRZO_PITCH);
 		if (nv12) {
 			for (unsigned int i = 0; i < HD_HALF; i++) {
 				dst[pos + i] = limited_y(a[2 * i]);
@@ -70,37 +71,146 @@ static void crzo_store(struct cannon_dip *dip, u8 *dst, u32 x, bool nv12,
 	}
 }
 
-/* Reuse the qualified 704x720 pipeline for 640x540 output tiles.
+/* One outstanding store owns the completed plane and strip cache.
+ * The submitting thread prepares IMGI and runs the next DIP job on
+ * the other plane. Join before reuse, software fallback or STREAMOFF.
+ */
+struct dip_store {
+	struct work_struct work;
+	const struct cannon_blit *blit;
+	dma_addr_t packed;
+	int err;
+	struct cannon_dip *dip;
+	u8 *dst;
+	const u8 *plane;
+	u32 x, top, skip, crop;
+	bool nv12;
+};
+
+static void dip_store_work(struct work_struct *work)
+{
+	struct dip_store *s = container_of(work, struct dip_store, work);
+
+	if (s->blit) {
+		s->err = s->blit->strip(s->packed, s->blit->dst, s->x, s->crop);
+		return;
+	}
+	crzo_store(s->dip, s->plane, s->dst, s->x, s->nv12, 3840, 2160,
+		   s->top, 2160, s->skip, s->crop);
+}
+
+static void dip_swap_output(struct cannon_dip *dip)
+{
+	swap(dip->nv12, dip->back);
+	dip->regs[ARRAY_SIZE(dip_fields)].value = lower_32_bits(dip->nv12.dma);
+	dip->regs[2 * ARRAY_SIZE(dip_fields)].value =
+		lower_32_bits(dip->nv12.dma + dip->layout.uv_offset);
+}
+
+/* FHD retains 640x540 per tile. UHD uses full-height 640x2160 strips.
  * Each inner edge has at least 32 pixels of Bayer context.
  * Only the dedicated IMGI buffer is visible to DIP.
  */
-static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, u32 height)
+static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, u32 height,
+		     const struct cannon_blit *blit)
 {
 	struct dip_crzo_tile *tile = (void *)dip->tiles;
-	const u32 pitch = HD_RAW_STRIDE, stride = width * 5 / 4;
+	const u32 pitch = dip->layout.plane[0].pitch, stride = width * 5 / 4;
+	const u32 rows = dip->layout.plane[0].rows;
+	const u32 visible = width == 3840 ? 2160 : 540;
 	const u32 bytes = CRZO_WIDTH * 5 / 4;
-	int ret;
+	struct dip_store store = { .blit = blit, .dip = dip, .dst = dst, .nv12 = stream_nv12 };
+	bool pipeline = width == 3840 && cpu_online(7);
+	int ret = 0;
 
+	if (pipeline && !dip->back.cpu &&
+	    dip_alloc_buffer(dip, &dip->back, dip->layout.output_size))
+		pipeline = false;
+	if (!pipeline && blit)
+		return -EAGAIN;
+	if (pipeline)
+		INIT_WORK_ONSTACK(&store.work, dip_store_work);
 	tile->raw_offset = 0;
-	for (u32 top = 0; top < height; top += 540) {
-		u32 first = clamp_t(int, (int)top - 90, 0, height - CRZO_HEIGHT);
+	for (u32 top = 0; top < height; top += visible) {
+		u32 first = clamp_t(int, (int)top - 90, 0, height - rows);
 
 		for (u32 x = 0; x < width; x += HD_HALF) {
 			u32 crop = x == 0 ? 0 : x + HD_HALF == width ? CRZO_OVERLAP : CRZO_OVERLAP / 2;
 			const u8 *row = src + first * stride + (x - crop) * 5 / 4;
 
-			for (u32 y = 0; y < CRZO_HEIGHT; y++)
+			for (u32 y = 0; y < rows; y++)
 				memcpy(dip->raw.cpu + y * pitch, row + y * stride, bytes);
 			ret = dip_process(dip);
 			if (ret) {
 				dip->failed = true;
-				return ret;
+				goto out;
 			}
-			crzo_store(dip, dst, x, stream_nv12, width, height,
-				   top, 540, top - first, crop);
+			if (pipeline) {
+				flush_work(&store.work);
+				if (store.err)
+					goto out;
+				store.packed = dip->nv12.dma;
+				store.plane = dip->nv12.cpu;
+				store.x = x;
+				store.top = top;
+				store.skip = top - first;
+				store.crop = crop;
+				dip_swap_output(dip);
+				queue_work_on(blit && cpu_online(5) ? 5 : 7, system_highpri_wq, &store.work);
+				continue;
+			}
+			crzo_store(dip, dip->nv12.cpu, dst, x, stream_nv12, width, height,
+				   top, visible, top - first, crop);
 		}
 	}
-	return 0;
+out:
+	if (pipeline) {
+		flush_work(&store.work);
+		destroy_work_on_stack(&store.work);
+		ret = ret ?: store.err;
+	}
+	return ret;
+}
+
+static int dip_blit(void *src, const struct cannon_blit *blit)
+{
+	/* G2CX converts to limited BT.601 before WROT. The high half
+	 * of the second word adds 64 in the ten-bit luma domain. */
+	static const u32 limited[] = {
+		0x01020083, 0x00400032, 0x076b07b5, 0x00e0, 0x074400e0, 0x07dc,
+	};
+	int ret;
+
+	static_assert(ARRAY_SIZE(limited) == ARRAY_SIZE(g2c_d1));
+	for (int i = 0; i <= ARRAY_SIZE(stream->regs) - ARRAY_SIZE(limited); i++)
+		if (stream->regs[i].offset == 0x4180) {
+			for (int j = 0; j < ARRAY_SIZE(limited); j++)
+				stream->regs[i + j].value = limited[j];
+			ret = dip_tiled(stream, src, NULL, 3840, 2160, blit);
+			for (int j = 0; j < ARRAY_SIZE(limited); j++)
+				stream->regs[i + j].value = g2c_d1[j];
+			return ret;
+		}
+	return -EINVAL;
+}
+
+static int dip_nv12(const u8 *src, size_t bytes, struct vb2_buffer *vb)
+{
+	typeof(&cannon_uhd_nv12) run;
+	int ret;
+
+	guard(mutex)(&dip_lock);
+	if (!stream || !stream_nv12 || stream->quarantined || stream->failed ||
+	    !src || !vb || bytes != 4800U * 2160 || stream->layout.plane[0].rows != 2160)
+		return -EINVAL;
+	run = symbol_get(cannon_uhd_nv12);
+	if (!run)
+		return -ENODEV;
+	ret = run(stream->dev, vb, dip_blit, (void *)src);
+	symbol_put(cannon_uhd_nv12);
+	if (ret == -EHWPOISON)
+		dip_quarantine(stream, ret);
+	return ret;
 }
 
 static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
@@ -117,15 +227,20 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 	 * checks the selected span before submission and waits for idle
 	 * before the next descriptor update.
 	 */
+	if (dip->layout.plane[0].rows == 2160) {
+		if (bytes == 4800U * 2160 && capacity >= 3840U * 2160 * (stream_nv12 ? 3 : 4) / 2)
+			ret = dip_tiled(dip, src, dst, 3840, 2160, NULL);
+		goto out;
+	}
 	if (dip->layout.plane[0].pitch != HD_RAW_STRIDE ||
 	    dip->layout.input_size != HD_RAW_STRIDE * CRZO_HEIGHT)
 		goto out;
-	if (bytes == 2400U * 1080 || bytes == 4800U * 2160) {
-		u32 width = bytes == 4800U * 2160 ? 3840 : 1920;
+	if (bytes == 2400U * 1080) {
+		u32 width = 1920;
 		u32 height = width * 9 / 16;
 
 		if (capacity >= width * height * (stream_nv12 ? 3 : 4) / 2)
-			ret = dip_tiled(dip, src, dst, width, height);
+			ret = dip_tiled(dip, src, dst, width, height, NULL);
 		goto out;
 	}
 	if (bytes != dip->layout.input_size ||
@@ -146,7 +261,7 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 			dip->failed = true;
 			break;
 		}
-		crzo_store(dip, dst, x, stream_nv12, HD_Y_STRIDE, CRZO_HEIGHT,
+		crzo_store(dip, dip->nv12.cpu, dst, x, stream_nv12, HD_Y_STRIDE, CRZO_HEIGHT,
 			   0, CRZO_HEIGHT, 0, x ? CRZO_OVERLAP : 0);
 	}
 out:

@@ -97,7 +97,8 @@ static int cannon_set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	cannon_try_fmt(file, priv, f);
 	if (n->rear && !n->wide)
 		v4l2_ctrl_modify_range(n->exposure, 4,
-				       f->fmt.pix.width == 1920 ? 6380 : 6513, 1, 5877);
+				       f->fmt.pix.width == 3840 ? 3182 : f->fmt.pix.width == 1920 ? 6380 : 6513,
+				       1, f->fmt.pix.width == 3840 ? 2877 : 5877);
 	n->pix = f->fmt.pix;
 	mutex_unlock(&n->read_lock);
 	return 0;

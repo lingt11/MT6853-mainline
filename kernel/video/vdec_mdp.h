@@ -110,10 +110,10 @@ static int mdp_clock(void)
 	return 0;
 }
 
-static int mdp_start(struct platform_device *larb)
+static int mdp_start(struct platform_device *larb, struct device *dma_dev)
 {
 	struct of_phandle_args spec = { .args_count = 1 };
-	struct iommu_domain *dom = iommu_get_domain_for_dev(pool_dev);
+	struct iommu_domain *dom = iommu_get_domain_for_dev(dma_dev);
 	int ret = -ENODEV;
 
 	if (!dom || !iommu_is_dma_domain(dom) || !of_machine_is_compatible("xiaomi,cannon") ||
@@ -191,7 +191,7 @@ static void mmask(u32 reg, u32 mask, u32 val)
 static int mdp_open(void)
 {
 	guard(mutex)(&mdp_engine);
-	return mdp_start(dec_larb);
+	return mdp_start(dec_larb, pool_dev);
 }
 
 /* VENC has a DMA domain but no decoder workspace. Take just the runtime
@@ -217,7 +217,7 @@ static int mdp_for_encoder(void)
 	ret = pm_runtime_resume_and_get(&p->dev);
 	if (ret < 0)
 		goto put;
-	ret = mdp_start(p);
+	ret = mdp_start(p, pool_dev);
 	if (!ret) {
 		encoder_larb = p;
 		return 0;
