@@ -37,6 +37,8 @@ module_param(debug, bool, 0644);
 
 static struct key_mon keys[3];
 static bool sleeping;
+static unsigned long polls;
+module_param(polls, ulong, 0444);
 static unsigned int wake_after = 15;
 module_param(wake_after, uint, 0600);
 MODULE_PARM_DESC(wake_after, "Automatic wake delay in seconds, 0 for power key only");
@@ -126,8 +128,10 @@ static void key_poll_work(struct work_struct *w)
 	u16 mem1 = suspended ? 0x3 : readw(kp + KP_MEM1);
 	bool volup = !(mem1 & BIT(0));
 	bool voldn = !(mem1 & BIT(1));
+	unsigned int delay = suspended ? 30 : 24;
 	int v;
 
+	polls++;
 	v = pmic_read16(0x2a);
 	if (!suspended) {
 		key_mon_update(&keys[0], volup);
@@ -137,7 +141,13 @@ static void key_poll_work(struct work_struct *w)
 		key_mon_update(&keys[2], !(v & BIT(1)));
 	else
 		keys[2].count = 0; /* Failed reads break the debounce sequence. */
-	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(suspended ? 30 : 10));
+	/* Keep the original debounce cadence from the first edge to release. */
+	if (!suspended) {
+		for (int i = 0; i < ARRAY_SIZE(keys); i++)
+			if (keys[i].count || keys[i].stable)
+				delay = 10;
+	}
+	schedule_delayed_work(to_delayed_work(w), msecs_to_jiffies(delay));
 }
 
 static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);

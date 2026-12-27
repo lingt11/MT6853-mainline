@@ -71,6 +71,8 @@ static struct input_dev *touch_input;
 static DEFINE_MUTEX(touch_spi_lock);
 static int fw_running;
 static bool touch_active;
+static unsigned long touch_until, polls;
+module_param(polls, ulong, 0444);
 static bool debug;
 module_param(debug, bool, 0644);
 
@@ -434,6 +436,7 @@ static void touch_poll_work(struct work_struct *w)
 		u8 rx[TOUCH_RX_LEN] = { 0 };
 		u16 crc;
 
+		touch_until = jiffies + msecs_to_jiffies(160);
 		mutex_lock(&touch_spi_lock);
 		ff_xfer(0x3f, zeros, TOUCH_RX_LEN, rx);
 		mutex_unlock(&touch_spi_lock);
@@ -450,7 +453,12 @@ static void touch_poll_work(struct work_struct *w)
 			pr_info("bad touch hdr %02x %02x\n", rx[0], rx[1]);
 		}
 	}
-	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
+	/* Keep full scan rate through release and closely spaced taps.
+	 * GPIO14 is polled, so never defer the first contact indefinitely. */
+	polls++;
+	queue_delayed_work(system_freezable_wq, &touch_poll_dw,
+			   msecs_to_jiffies(touch_active ||
+					    time_before(jiffies, touch_until) ? 4 : 16));
 }
 
 static void touch_hw_unmap(void)
@@ -573,6 +581,7 @@ static int __init cannon_touch_init(void)
 	if (ret)
 		goto unmap;
 
+	touch_until = jiffies + msecs_to_jiffies(160);
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
 	pr_info("FT8719 ready (fw %u bytes)\n", focaltech_fw_len);
 	return 0;
