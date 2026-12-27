@@ -3,7 +3,7 @@
 static u32 lens_score(void)
 {
 	unsigned int active = source->pix.width * 5 / 4;
-	unsigned int pitch = meter_base ? 5056 : active;
+	unsigned int pitch = meter_base && ultra_hd ? 5056 : active;
 	u32 energy = 0, light = 0;
 
 	for (int y = 180; y < 540; y += 4)

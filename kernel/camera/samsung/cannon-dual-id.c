@@ -48,9 +48,9 @@ static bool hd_main;
 module_param(hd_main, bool, 0400);
 MODULE_PARM_DESC(hd_main, "Use the GM1ST rear camera for 720p recording");
 /* Set under camera_lock, only while the Samsung worker owns capture. */
-static bool full_hd, ultra_hd, direct_uhd;
+static bool full_hd, ultra_hd, direct_camsv;
 struct cam_shot;
-static int consume_uhd(struct device *, struct cam_shot *, struct i2c_adapter *,
+static int consume_camsv(struct device *, struct cam_shot *, struct i2c_adapter *,
 		       u16, u32, u64);
 static unsigned int hd_frames;
 module_param(hd_frames, uint, 0400);

@@ -511,18 +511,19 @@ close:
 static unsigned long camera_nv12_frames;
 module_param(camera_nv12_frames, ulong, 0444);
 
-/* One full-height CRZO YUYV strip. RDMA0 uses byte offsets, WROT0
+/* One CRZO YUYV strip. RDMA0 uses byte offsets, WROT0
  * uses separate, full-width Y and UV strides. Two 320px transactions
- * stay inside the MDP line store. Only the six fixed columns are legal.
+ * stay inside the MDP line store. FHD uses two rows of tiles.
  */
-static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop)
+static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, u32 top)
 {
-	const u32 h = 2160, w = 320, pitch = 1408;
+	const u32 h = width == 1920 ? 540 : width * 9 / 16, w = 320, pitch = 1408;
 	const u32 wh = h << 16 | w, hw = w << 16 | h;
 	struct mdp_source in = { packed, pitch, pitch * h };
 	int ret;
 
-	if (!packed || packed > U32_MAX - pitch * h || x > 3200 || x % 640 ||
+	if (!packed || packed > U32_MAX - pitch * h || x > width - 640 || x % 640 ||
+	    (top && (width != 1920 || top != 540)) ||
 	    crop > 64 || crop % 32 || mdp_wedged || !mdp_guard ||
 	    read_core_uv() < mdp_min_uv || mr(MDP_LARB) ||
 	    clk_get_rate(mdp_clk) != mdp_hz)
@@ -530,7 +531,7 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop)
 	ret = mdp_reset();
 	if (ret)
 		return ret;
-	mdp_frame(&in, dst, 3840, 3840 * h);
+	mdp_frame(&in, dst, width, width * (width * 9 / 16));
 	mw(0x3f08, 0);
 	mw(0x3108, packed + pitch * h);
 	mw(0x3060, pitch);
@@ -549,7 +550,7 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop)
 			.offset = 2 * (crop + i), .fetch = wh, .roi = wh,
 		};
 
-		ret = image_strip(&s, x + i, x + i, h);
+		ret = image_strip(&s, top * width + x + i, top / 2 * width + x + i, h);
 		if (ret)
 			break;
 	}
@@ -567,17 +568,18 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop)
  * or changing VENC ownership. The producer joins its worker before
  * returning, including on partial frame errors.
  */
-int cannon_uhd_nv12(struct device *dev, struct vb2_buffer *vb,
-		    int (*run)(void *, const struct cannon_blit *), void *ctx)
+int cannon_camera_nv12(struct device *dev, struct vb2_buffer *vb,
+		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width)
 {
-	const u32 bytes = 3840 * 2160 * 3 / 2;
-	struct cannon_blit b = { .strip = camera_strip };
+	const u32 bytes = width * (width * 9 / 16) * 3 / 2;
+	struct cannon_blit b = { .strip = camera_strip, .width = width };
 	struct image_map wr = {};
 	struct device_node *np;
 	struct platform_device *larb;
 	int ret = -EAGAIN;
 
-	if (!mdp || vb2_plane_size(vb, 0) < bytes + SZ_64K ||
+	if ((width != 1280 && width != 1920 && width != 3840) ||
+	    !mdp || vb2_plane_size(vb, 0) < bytes + SZ_64K ||
 	    !of_device_is_compatible(dev->of_node, "mediatek,mt6853-dip"))
 		return ret;
 	guard(mutex)(&mdp_engine);
@@ -612,4 +614,4 @@ unmap:
 		camera_nv12_frames++;
 	return ret;
 }
-EXPORT_SYMBOL_GPL(cannon_uhd_nv12);
+EXPORT_SYMBOL_GPL(cannon_camera_nv12);

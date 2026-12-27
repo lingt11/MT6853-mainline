@@ -73,7 +73,7 @@ static int tg_capture(struct device *dev, struct link_ctx *ctx, u32 expected)
 			.addr = ctx->addr, .dual = true,
 			.deliver = hd_frames ? queue_hd : deliver_frame,
 			.count = hd_frames,
-			.consume = direct_uhd ? consume_uhd : NULL,
+			.consume = direct_camsv ? consume_camsv : NULL,
 			.drop_late = full_hd || ultra_hd,
 			.meter = hd_frames ? meter_hd : NULL,
 			.publish = hd_frames ? publish_hd : NULL,

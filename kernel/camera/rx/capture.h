@@ -176,7 +176,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 	if (m->pitch < bytes || m->height > s->capacity / m->pitch ||
 	    s->capacity != ((m->dual || m->count) ? SHOT_LARGE : SHOT_SIZE))
 		goto release;
-	if (m->count && m->width == 4000) {
+	if (m->count && (m->width == 4000 || m->consume)) {
 		ret = cannon_second_slot(owner, s);
 		if (ret)
 			goto release;
