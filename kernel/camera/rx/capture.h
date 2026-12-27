@@ -171,26 +171,23 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		goto unlock;
 	mod = owner->driver->owner;
 	s = dev_get_drvdata(owner);
-	if (!s || !s->buf || s->used || !try_module_get(mod))
+	if (!s || s->used || !try_module_get(mod))
 		goto unlock;
-	if (m->pitch < bytes || m->height > s->capacity / m->pitch ||
-	    s->capacity != ((m->dual || m->count) ? SHOT_LARGE : SHOT_SIZE))
+	if (!m->pitch || m->pitch < bytes || !m->height || m->height > SHOT_LARGE / m->pitch)
 		goto release;
-	if (m->count && (m->width == 4000 || m->consume)) {
-		ret = cannon_second_slot(owner, s);
-		if (ret)
-			goto release;
+	ret = cannon_alloc_ring(owner, s, (size_t)m->pitch * m->height,
+				m->consume ? 3 : m->count && m->width == 4000 ? 2 : 1);
+	if (ret)
+		goto release;
+	ret = -EIO;
+	if (s->alternate) {
 		if (m->consume) {
-			ret = cannon_second_slot(owner, s->alternate);
-			if (ret)
-				goto release;
 			q.slot[2] = lower_32_bits(s->alternate->alternate->dma + SHOT_PAD);
 			q.held = U32_MAX;
 			raw_spin_lock_init(&q.ring_lock);
 		}
 		q.slot[0] = lower_32_bits(s->dma + SHOT_PAD);
 		q.slot[1] = lower_32_bits(s->alternate->dma + SHOT_PAD);
-		ret = -EIO;
 	}
 	s->used = true;
 	irq = platform_get_irq(to_platform_device(owner), 0);

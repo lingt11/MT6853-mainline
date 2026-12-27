@@ -10,9 +10,10 @@
 #include <linux/scatterlist.h>
 
 #include "shot.h"
-static int check_pages(struct device *dev, struct iommu_domain *domain, struct cam_shot *shot)
+static int check_pages(struct device *dev, struct iommu_domain *domain,
+		       struct cam_shot *shot, size_t capacity)
 {
-	const size_t len = SHOT_LARGE + 2 * SHOT_PAD;
+	const size_t len = capacity + 2 * SHOT_PAD;
 	struct sg_table sgt = {};
 	struct sg_page_iter it;
 	dma_addr_t dma;
@@ -61,21 +62,29 @@ free_buf:
 /* Called with the CAMSV device locked before the first DMA submission.
  * All slots belong to the mapping driver even on a failed drain.
  */
-int cannon_second_slot(struct device *dev, struct cam_shot *shot)
+int cannon_alloc_ring(struct device *dev, struct cam_shot *shot, size_t bytes, u32 slots)
 {
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	struct cam_shot *alt;
 	int ret;
 
-	if (shot->alternate || !domain || !iommu_is_dma_domain(domain))
+	if (!bytes || bytes > SHOT_LARGE || !slots || slots > 3 ||
+	    shot->buf || !domain || !iommu_is_dma_domain(domain))
 		return -EINVAL;
-	alt = devm_kzalloc(dev, sizeof(*alt), GFP_KERNEL);
-	if (!alt)
-		return -ENOMEM;
-	ret = check_pages(dev, domain, alt);
-	if (!ret)
-		shot->alternate = alt;
-	return ret;
+
+	/* Link only verified slots. map_remove owns any partial ring. */
+	for (u32 i = 0; i < slots; i++) {
+		struct cam_shot *next = i ? devm_kzalloc(dev, sizeof(*next), GFP_KERNEL) : shot;
+
+		if (!next)
+			return -ENOMEM;
+		ret = check_pages(dev, domain, next, PAGE_ALIGN(bytes));
+		if (ret)
+			return ret;
+		if (i)
+			shot->alternate = next;
+		shot = next;
+	}
+	return 0;
 }
 
 static int map_probe(struct platform_device *pdev)
@@ -127,7 +136,7 @@ static int map_probe(struct platform_device *pdev)
 	if ((port & 0xff01) != 1 || (limit & 63) != 6)
 		ret = -EIO;
 	else
-		ret = check_pages(dev, domain, shot);
+		ret = 0;
 	if (!ret) {
 		shot->larb = base;
 		shot->supplier = larb;
@@ -143,8 +152,8 @@ static void map_remove(struct platform_device *pdev)
 {
 	struct cam_shot *shot = platform_get_drvdata(pdev);
 
-	if (shot->buf) {
-		for (struct cam_shot *s = shot; s; s = s->alternate)
+	if (shot->supplier) {
+		for (struct cam_shot *s = shot; s && s->buf; s = s->alternate)
 			dma_free_coherent(&pdev->dev, s->capacity + 2 * SHOT_PAD,
 					  s->buf, s->dma);
 		pm_runtime_put_sync(&shot->supplier->dev);

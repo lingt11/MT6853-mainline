@@ -35,6 +35,8 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
 
 ### 主摄和前摄实时 ISP
 
+CAMSV 按传感器实际输入行距乘行数分配各帧缓冲区，向上按页对齐，每帧前后各预留 64 KiB。直连使用三个独立映射，逐页核对 IOMMU 地址，停流并确认 DMA 排空后释放。
+
 同步构建并加载 `cannon_dip` 和 `cannon_camera`。四颗摄像头按流独占同一个 DIP。四路 720p、主摄和前摄的 1080p、主摄的 2160p 均默认对 NV12 和 YUYV 请求加速。使用 `accelerate=0` 可禁用。直连不可用时按需分配 RAW10 暂存区。测光、对焦和 RAW 输出保持原路径。
 
 超广角 OV8856 和微距 HI259 的 720p NV12 保留整个水平视场。DIP IMGI 按 2048 字节行距直接读取 CAMSV 三缓冲，从奇数行开始将 BGGR 对齐到 GRBG。OV8856 从第 153 行取 1632×918，HI259 从第 151 行取 1600×900，行号从零开始。每帧按三列两排读取六块 704×720 RAW10。MDP 将有效区域拼入可复用的 NV12 中间缓冲区，再用同一套缩放相位一次缩放至 1280×720，写入相机导出的 DMA-BUF。硬件读写中间帧，CPU 无需复制图像。YUYV 和软件兼容路径仍使用 [Bayer 单元压紧](samsung/cam2-raw.h)。
