@@ -4,7 +4,7 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[面板时序补丁](display/refresh.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[面板时序补丁](display/refresh.patch)、[外围时钟补丁](idle-gates.patch)、[UFS 空闲门控补丁](ufs-idle.patch) 和[异常恢复补丁](reliability.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
 
 保留 `clk_ignore_unused`，新增外设需在设备树中声明时钟依赖。最终设备树的 `linux,initrd-end` 须与压缩后的 initramfs 长度匹配。
 
@@ -39,6 +39,10 @@ bash kernel/gpu/build-modules.sh "$KDIR"
 - 四个相机各自提供一个固定的 V4L2 输入，索引为 0。使用 `VIDIOC_ENUMINPUT` 获取名称，读取 `V4L2_CID_CAMERA_ORIENTATION` 区分前后摄，通过 `V4L2_EVENT_CTRL` 订阅控制变化。选择不同镜头时打开相应的视频节点。
 - `/sys/class/power_supply/battery/power_now` 和 battery 对应的 hwmon `power1_input` 以微瓦表示电池端净功率。驱动按相邻采样的电压和电流计算，正值表示充入，负值表示放电。插电时该值不代表整机输入功率。
 
-## 看门狗状态
+## 异常恢复
 
-通过 `/sys/class/watchdog/watchdog0/` 的 `identity`、`state`、`timeout`、`bootstatus` 和 `nowayout` 属性查询硬件看门狗，无需打开设备文件。启用这些只读属性不会自动启动看门狗。直接打开 `/dev/watchdog0` 可能开始倒计时，需要由负责定时喂狗的程序管理。
+启动器提供匹配的保留内存时，ramoops 记录内核控制台和异常信息。重启后可在 `/sys/fs/pstore/` 查找可恢复的记录。留存取决于复位方式和启动器对该内存的处理，不能保证跨重启保留。记录可能含敏感信息，仅供管理员访问。
+
+Cannon 默认由内核维护 30 秒硬件看门狗。`/sys/class/watchdog/watchdog0/hardware_running` 读取硬件使能位。内核代管时 `state` 可以显示 `inactive`，`timeleft` 不代表硬件剩余时间。打开 `/dev/watchdog0` 将接管喂狗责任。需要关闭自动启动时使用内核参数 `mtk_wdt.cannon_autostart=0`。
+
+硬锁死触发 panic，重启延时由 `panic=` 指定。软锁死、工作队列停滞和持续阻塞的任务只记录告警。未启用通用 hung task 检测时，Cannon 使用独立的有限容量表跟踪不可中断等待，不改变外置模块依赖的任务结构。

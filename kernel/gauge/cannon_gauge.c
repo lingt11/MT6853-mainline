@@ -7,7 +7,11 @@ static const enum power_supply_property fields[] = {
 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_NOW, POWER_SUPPLY_PROP_CHARGE_COUNTER,
-	POWER_SUPPLY_PROP_CURRENT_AVG
+	POWER_SUPPLY_PROP_CURRENT_AVG, POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_ENERGY_NOW, POWER_SUPPLY_PROP_ENERGY_FULL,
+	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN, POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+	POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW, POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
+	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
 };
 #include "cannon_profiles.h"
 
@@ -198,6 +202,62 @@ static void refresh(struct work_struct *work)
 	schedule_delayed_work(&poll_work, 15 * HZ);
 }
 
+/* Integrate the battery0 25 C reference curve. Use the same fractional
+ * discharge as the coulomb counter, including a partial first segment.
+ * Coordinates are 0.1 mAh and 0.1 mV. The result is in uWh.
+ */
+static int energy_uwh(int left, int capacity)
+{
+	const u16 (*curve)[3] = profiles[1];
+	int end = curve[99][0];
+	int q = div_s64((s64)(capacity - left) * end, capacity);
+	s64 area = 0;
+	int i;
+
+	for (i = 1; i < 100; i++) {
+		int a = curve[i-1][0], b = curve[i][0];
+		int v = curve[i-1][1], w = curve[i][1];
+
+		if (b <= a || q >= b)
+			continue;
+		if (q > a) {
+			v += (w - v) * (q - a) / (b - a);
+			a = q;
+		}
+		area += (s64)(v + w) * (b - a);
+	}
+	return div64_s64(area * capacity, (s64)end * 20000);
+}
+
+static int estimate_seconds(enum power_supply_property prop,
+			    union power_supply_propval *val)
+{
+	union power_supply_propval v;
+	bool avg = prop == POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG ||
+		   prop == POWER_SUPPLY_PROP_TIME_TO_FULL_AVG;
+	bool filling = prop == POWER_SUPPLY_PROP_TIME_TO_FULL_NOW ||
+		       prop == POWER_SUPPLY_PROP_TIME_TO_FULL_AVG;
+	int ua, left;
+
+	if (power_supply_get_property(charger, POWER_SUPPLY_PROP_STATUS, &v) ||
+	    v.intval != (filling ? POWER_SUPPLY_STATUS_CHARGING :
+				   POWER_SUPPLY_STATUS_DISCHARGING))
+		return -ENODATA;
+	if (!avg && power_supply_get_property_direct(bat, POWER_SUPPLY_PROP_CURRENT_NOW, &v))
+		return -ENODATA;
+	guard(mutex)(&sample_lock);
+	if (!anchored || ktime_to_ms(ktime_get_boottime()) - prev_ms > 30000 ||
+	    (avg && !avg_valid))
+		return -ENODATA;
+	ua = avg ? avg_ua : v.intval;
+	/* Ignore near-zero net current and opposite-direction samples. */
+	if (filling ? ua < 50000 : ua > -50000)
+		return -ENODATA;
+	left = filling ? full_uah - remaining : remaining;
+	val->intval = div64_s64((s64)left * 3600, filling ? ua : -(s64)ua);
+	return 0;
+}
+
 static int read_field(struct power_supply *psy, const struct power_supply_ext *ext,
 		      void *data, enum power_supply_property p,
 		      union power_supply_propval *val)
@@ -219,6 +279,31 @@ static int read_field(struct power_supply *psy, const struct power_supply_ext *e
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = full_uah;
 		break;
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		if (pct < 0)
+			return -ENODATA;
+		val->intval = pct == 100 ? POWER_SUPPLY_CAPACITY_LEVEL_FULL :
+			      pct >= 80 ? POWER_SUPPLY_CAPACITY_LEVEL_HIGH :
+			      pct <= 5 ? POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL :
+			      pct <= 15 ? POWER_SUPPLY_CAPACITY_LEVEL_LOW :
+					  POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
+		break;
+	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+		val->intval = energy_uwh(DESIGN_UAH, DESIGN_UAH);
+		break;
+	case POWER_SUPPLY_PROP_ENERGY_FULL:
+		val->intval = energy_uwh(full_uah, full_uah);
+		break;
+	case POWER_SUPPLY_PROP_ENERGY_NOW:
+		if (pct < 0)
+			return -ENODATA;
+		val->intval = energy_uwh(READ_ONCE(remaining), full_uah);
+		break;
+	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
+	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW:
+	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
+	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
+		return estimate_seconds(p, val);
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		if (!READ_ONCE(avg_valid))
 			return -ENODATA;

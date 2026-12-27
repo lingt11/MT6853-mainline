@@ -17,6 +17,12 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/gauge" \
 
 可在加载时通过只读参数 full_uah 指定独立测得的满充容量，单位为微安时，范围 1000000 至 5000000。未提供时按设计容量 5000000 计算。此参数同时用于剩余电量初值、满电校准和百分比换算，设计容量保持不变。没有可靠完整周期测量时请保持默认值。
 
+## 标准电量属性
+
+`energy_now`、`energy_full` 和 `energy_full_design` 单位为微瓦时，按原厂 25 °C 放电曲线积分估算。`capacity_level` 表示电量档位。
+
+`time_to_empty_now` 和 `time_to_empty_avg` 以秒表示按当前或平均净放电电流估算的剩余时间。`time_to_full_now` 和 `time_to_full_avg` 按充电电流外推至满容量，不预测充电策略暂停时间。电流小于 50 mA、方向不匹配、采样过期或停充时不提供对应估值。
+
 ## Arch 正常重启
 
 将匹配当前内核的 cannon_gauge.ko 和校验清单一起更新到持久模块目录和对应的 gauge.sha256。将 userspace/arch/load-gauge 安装为 /usr/local/lib/cannon-std/load-gauge，将 userspace/arch/save-gauge 安装为 /usr/local/lib/cannon-std/save-gauge，将 userspace/arch/gauge-save.conf 安装为 /etc/systemd/system/cannon-gauge.service.d/save.conf，然后执行 systemctl daemon-reload。原加载顺序不变。

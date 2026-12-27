@@ -1,0 +1,194 @@
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -206,12 +206,38 @@
+ 	return 0;
+ }
+ 
++#include <linux/platform_device.h>
++#include <linux/pstore_ram.h>
++#include <linux/of.h>
++#include <linux/kmsg_dump.h>
++
++/* Only the lower 512 KiB of the LK pstore block. Earlycon owns 0x4d09f000. */
++static bool cannon_pstore_ok __initdata;
++
++static int __init cannon_ramoops_init(void)
++{
++	const struct ramoops_platform_data pdata = {
++		.mem_address = 0x4d010000, .mem_size = SZ_512K,
++		.record_size = SZ_128K, .console_size = SZ_256K,
++		.max_reason = KMSG_DUMP_OOPS,
++	};
++	struct platform_device *pdev;
++
++	if (!IS_ENABLED(CONFIG_PSTORE_RAM) || !cannon_pstore_ok ||
++	    !of_machine_is_compatible("xiaomi,cannon"))
++		return 0;
++	pdev = platform_device_register_data(NULL, "ramoops", PLATFORM_DEVID_NONE,
++					     &pdata, sizeof(pdata));
++	return PTR_ERR_OR_ZERO(pdev);
++}
++device_initcall(cannon_ramoops_init);
++
+ static int __init cannon_import_memory(const void *fdt)
+ {
+ 	const fdt32_t *reg;
+ 	int i, j, node, rsv, len, count;
+ 	unsigned int nr = 0, added = 0;
+-	bool pstore = false;
++	bool pstore = false, matched = false;
+ 	if (fdt_check_header(fdt) || fdt_totalsize(fdt) > sizeof(cannon_lk_fdt))
+ 		return -1;
+ 	node = fdt_path_offset(fdt, "/memory");
+@@ -235,6 +261,10 @@
+ 			u64 s = fdt64_ld((const fdt64_t *)(reg + j + 2));
+ 			if (a == 0x4d010000 && s == 0xe0000)
+ 				pstore = true;
++			if (a == 0x4d010000 && s == 0xe0000 &&
++			    !fdt_node_check_compatible(fdt, node, "mediatek,pstore") &&
++			    fdt_getprop(fdt, node, "no-map", NULL))
++				matched = true;
+ 			if (cannon_exclude(&nr, a, s))
+ 				return -1;
+ 		}
+@@ -257,6 +287,7 @@
+ 		if (j == nr && !memblock_add(a, b - a))
+ 			added += (b - a) >> 20;
+ 	}
++	cannon_pstore_ok = matched;
+ 	return added;
+ }
+ 
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -90,3 +90,4 @@
+ 
+ # for cleaning
+ subdir- += vdso vdso32
++obj-y += cannon-stall.o
+--- /dev/null
++++ b/arch/arm64/kernel/cannon-stall.c
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Monitor long D-state waits without changing the external module task ABI. */
++#include <linux/init.h>
++#include <linux/hash.h>
++#include <linux/of.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/debug.h>
++#include <linux/workqueue.h>
++
++struct cannon_wait {
++	u64 birth;
++	unsigned long switches, since;
++	pid_t pid;
++	bool reported;
++};
++
++static struct cannon_wait waits[256];
++static void cannon_check_waits(struct work_struct *work)
++{
++	struct task_struct *group, *t;
++	unsigned int reports = 0;
++
++	rcu_read_lock();
++	for_each_process_thread(group, t) {
++		unsigned int state = READ_ONCE(t->__state);
++		struct cannon_wait *entry;
++		unsigned long switches;
++
++		if (!(state & TASK_UNINTERRUPTIBLE) ||
++		    (state & (TASK_WAKEKILL | TASK_NOLOAD | TASK_FROZEN)))
++			continue;
++		switches = READ_ONCE(t->nvcsw) + READ_ONCE(t->nivcsw);
++		if (!switches)
++			continue;
++		/* A collision discards an observation, never reports a new task. */
++		entry = &waits[hash_32(t->pid, 8)];
++		if (entry->pid != t->pid || entry->birth != t->start_time ||
++		    entry->switches != switches) {
++			*entry = (struct cannon_wait) {
++				.pid = t->pid, .birth = t->start_time,
++				.switches = switches, .since = jiffies,
++			};
++			continue;
++		}
++		if (entry->reported || time_before(jiffies, entry->since + 120 * HZ))
++			continue;
++		entry->reported = true;
++		pr_warn("cannon: task %d blocked at least 120 seconds\n", t->pid);
++		sched_show_task(t);
++		if (++reports == 3)
++			break;
++	}
++	rcu_read_unlock();
++	queue_delayed_work(system_freezable_wq, to_delayed_work(work), 30 * HZ);
++}
++
++static DECLARE_DELAYED_WORK(cannon_wait_work, cannon_check_waits);
++
++static int __init cannon_wait_init(void)
++{
++	if (!IS_ENABLED(CONFIG_DETECT_HUNG_TASK) && of_machine_is_compatible("xiaomi,cannon"))
++		queue_delayed_work(system_freezable_wq, &cannon_wait_work, 30 * HZ);
++	return 0;
++}
++late_initcall(cannon_wait_init);
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -518,6 +518,26 @@
+ 	.restart	= mtk_wdt_restart,
+ };
+ 
++/* The core's state file reflects userspace ownership, not WDT_MODE. */
++static ssize_t hardware_running_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct watchdog_device *wdd = dev_get_drvdata(dev);
++	struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
++
++	return sysfs_emit(buf, "%u\n", !!(readl(wdt->wdt_base + WDT_MODE) & WDT_MODE_EN));
++}
++static DEVICE_ATTR_RO(hardware_running);
++
++static struct attribute *cannon_wdt_attrs[] = {
++	&dev_attr_hardware_running.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(cannon_wdt);
++
++static bool cannon_autostart = true;
++module_param(cannon_autostart, bool, 0444);
++
+ static int mtk_wdt_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -585,10 +605,27 @@
+ 
+ 	mtk_wdt_init(&mtk_wdt->wdt_dev);
+ 
++	if (of_machine_is_compatible("xiaomi,cannon"))
++		mtk_wdt->wdt_dev.groups = cannon_wdt_groups;
++
++	/* Keep the watchdog core responsible until a userspace open. */
++	if (IS_ENABLED(CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED) && cannon_autostart &&
++	    of_machine_is_compatible("xiaomi,cannon") &&
++	    !watchdog_hw_running(&mtk_wdt->wdt_dev)) {
++		err = mtk_wdt_start(&mtk_wdt->wdt_dev);
++		if (err)
++			return err;
++		set_bit(WDOG_HW_RUNNING, &mtk_wdt->wdt_dev.status);
++	}
++	if (of_machine_is_compatible("xiaomi,cannon"))
++		watchdog_stop_on_unregister(&mtk_wdt->wdt_dev);
+ 	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
+ 	err = devm_watchdog_register_device(dev, &mtk_wdt->wdt_dev);
+-	if (unlikely(err))
++	if (unlikely(err)) {
++		if (of_machine_is_compatible("xiaomi,cannon"))
++			mtk_wdt_stop(&mtk_wdt->wdt_dev);
+ 		return err;
++	}
+ 
+ 	mtk_wdt->reboot_nb.notifier_call = mtk_wdt_reboot_notify;
+ 	mtk_wdt->reboot_nb.priority = 128;
