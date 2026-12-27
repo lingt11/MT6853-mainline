@@ -57,6 +57,12 @@ NV12 直连时 MDP RSZ 以单位比例和四分之一行相位进行轻度纵向
 
 两个开关默认开启，可在各模块的 sysfs parameters 目录分别调整。`cannon_camera/lens_shading` 控制亮度校正，首次开流时关闭则需重新开流才能读取网格。`lsc_mask` 的位序同白平衡，`lsc_frames` 统计处理帧数。`cannon_video/camera_nr` 控制硬件滤波，`filtered_frames` 统计滤波后的直连帧。
 
+### 动态亮度曲线
+
+四摄 NV12 直连在自动曝光时使用 MDP TDSHP 亮度直方图调整中间调。每次测光检查统计总量，限制调整幅度并抑制高光过曝时的提亮。手动曝光或统计不完整时，在测光时停用曲线。ARM64 NEON 与镜头阴影校正共用一次原位处理，保持黑白端点和 UV 不变，不依赖标定网格。
+
+`/sys/module/cannon_camera/parameters/auto_gamma` 默认开启。同目录的 `tone_strength` 表示曲线强度（−16 至 32，0 为关闭），`tone_updates` 和 `tone_frames` 分别统计强度变化次数和应用曲线的帧数。
+
 ### 硬件分块与缩放
 
 超广角 OV8856 和微距 HI259 的 720p NV12 保留整个水平视场。DIP IMGI 按 2048 字节行距直接读取 CAMSV 三缓冲，从奇数行开始将 BGGR 对齐到 GRBG。OV8856 从第 153 行取 1632×918，HI259 从第 151 行取 1600×900，行号从零开始。每帧按三列两排读取六块 704×720 RAW10。MDP 将有效区域拼入可复用的 NV12 中间缓冲区，再用同一套缩放相位一次缩放至 1280×720，写入相机导出的 DMA-BUF。硬件读写中间帧，CPU 无需复制图像。YUYV 和软件兼容路径仍使用 [Bayer 单元压紧](samsung/cam2-raw.h)。

@@ -81,9 +81,13 @@ static inline u32 mesh_mix(u32 a, u32 b, u32 f)
 	return (a * (256 - f) + b * f + 128) >> 8;
 }
 
-/* In-place, limited-range Y only. Sample bilinear gains every 16x8
- * pixels. No copy, extra image plane or access after vb2 completion. */
-static void shade_luma(u8 *dst, u32 w, u32 h)
+static unsigned long tone_frames;
+module_param(tone_frames, ulong, 0444);
+
+/* In-place limited-range Y, with optional bilinear shading every 16x8.
+ * Curve x + strength*x*(219-x)/32768, x = Y - 16.
+ * The x*(219-x) term fits signed 16 bits and both endpoints remain fixed. */
+static void shade_luma(u8 *dst, u32 w, u32 h, int strength)
 {
 #ifdef CONFIG_KERNEL_MODE_NEON
 	const bool front = mesh_id == FRONT_3L6;
@@ -95,21 +99,28 @@ static void shade_luma(u8 *dst, u32 w, u32 h)
 	u16 xs[240];
 	u8 gains[240];
 
-	if (!READ_ONCE(lens_shading) || !may_use_simd() || w > 3840 || w % 16 || h % 8)
+	const bool shade = active_mesh && READ_ONCE(lens_shading);
+
+	if ((!shade && !strength) || !may_use_simd() || w > 3840 || w % 16 || h % 8)
 		return;
-	for (u32 x = 0; x < w / 16; x++)
-		xs[x] = mesh_axis(x * 16 + 8, w, cw, fw);
+	if (!shade)
+		memset(gains, 128, sizeof(gains));
+	else
+		for (u32 x = 0; x < w / 16; x++)
+			xs[x] = mesh_axis(x * 16 + 8, w, cw, fw);
 	for (u32 y = 0; y < h; y += 8) {
-		u32 v = mesh_axis(y + 4, h, ch, fh);
-		const u16 *a = active_mesh->gain[v >> 8], *b = active_mesh->gain[(v >> 8) + 1];
-		u16 row[15];
+		if (shade) {
+			u32 v = mesh_axis(y + 4, h, ch, fh);
+			const u16 *a = active_mesh->gain[v >> 8], *b = active_mesh->gain[(v >> 8) + 1];
+			u16 row[15];
 
-		for (int i = 0; i < 15; i++)
-			row[i] = mesh_mix(a[i], b[i], v & 255);
-		for (u32 x = 0; x < w / 16; x++) {
-			u32 j = xs[x] >> 8;
+			for (int i = 0; i < 15; i++)
+				row[i] = mesh_mix(a[i], b[i], v & 255);
+			for (u32 x = 0; x < w / 16; x++) {
+				u32 j = xs[x] >> 8;
 
-			gains[x] = mesh_mix(row[j], row[j + 1], xs[x] & 255);
+				gains[x] = mesh_mix(row[j], row[j + 1], xs[x] & 255);
+			}
 		}
 		scoped_ksimd() {
 			for (u32 i = 0; i < 8; i++) {
@@ -121,6 +132,7 @@ static void shade_luma(u8 *dst, u32 w, u32 h)
 					".arch_extension simd\n"
 					"movi v4.16b, #16\n"
 					"movi v5.16b, #219\n"
+					"dup v6.8h, %w[t]\n"
 					"1: ld1r {v1.16b}, [%[g]], #1\n"
 					"ld1 {v0.16b}, [%[p]]\n"
 					"uqsub v0.16b, v0.16b, v4.16b\n"
@@ -129,15 +141,28 @@ static void shade_luma(u8 *dst, u32 w, u32 h)
 					"uqrshrn v0.8b, v2.8h, #7\n"
 					"uqrshrn2 v0.16b, v3.8h, #7\n"
 					"umin v0.16b, v0.16b, v5.16b\n"
-					"add v0.16b, v0.16b, v4.16b\n"
+					"cbz %w[t], 2f\n"
+					"sub v1.16b, v5.16b, v0.16b\n"
+					"umull v2.8h, v0.8b, v1.8b\n"
+					"umull2 v3.8h, v0.16b, v1.16b\n"
+					"sqrdmulh v2.8h, v2.8h, v6.8h\n"
+					"sqrdmulh v3.8h, v3.8h, v6.8h\n"
+					"xtn v1.8b, v2.8h\n"
+					"xtn2 v1.16b, v3.8h\n"
+					"add v0.16b, v0.16b, v1.16b\n"
+					"2: add v0.16b, v0.16b, v4.16b\n"
 					"st1 {v0.16b}, [%[p]], #16\n"
 					"subs %w[n], %w[n], #1\n"
 					"b.ne 1b\n"
 					: [p] "+&r" (p), [g] "+&r" (g), [n] "+&r" (count)
-					: : "memory", "cc", "v0","v1","v2","v3","v4","v5");
+					: [t] "r" (strength)
+					: "memory", "cc", "v0","v1","v2","v3","v4","v5","v6");
 			}
 		}
 	}
-	lsc_frames++;
+	if (shade)
+		lsc_frames++;
+	if (strength)
+		tone_frames++;
 #endif
 }

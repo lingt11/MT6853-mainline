@@ -24,6 +24,44 @@ static bool hw_meter(u32 *mean, u32 *clipped)
 	return true;
 }
 
+static bool auto_gamma = true;
+static int tone_strength;
+static unsigned long tone_updates;
+module_param(auto_gamma, bool, 0644);
+module_param(tone_strength, int, 0444);
+module_param(tone_updates, ulong, 0444);
+
+/* Use only complete, normalized TDSHP histograms. Avoid changing the
+ * response during manual exposure or while a frame is in flight. */
+static void update_tone(bool measured, u32 luma, u32 highlights)
+{
+	int target = 0, next;
+
+	if (!isp_ops || !meter_base)
+		return;
+	if (measured && READ_ONCE(auto_gamma)) {
+		u32 shadows = bins[0] + bins[1] + bins[2];
+		u32 total = 0;
+
+		for (int i = 0; i < ARRAY_SIZE(bins); i++)
+			total += bins[i];
+		target = clamp((116 - (int)luma) / 2, -16, 32);
+		if (shadows > total / 10 && luma < 160)
+			target = max(target, 12);
+		if (highlights >= 96)
+			target = min(target, 0);
+		if (abs(target - tone_strength) < 3)
+			return;
+		next = tone_strength + clamp(target - tone_strength, -6, 6);
+	} else {
+		next = 0;
+	}
+	if (next == tone_strength)
+		return;
+	tone_strength = next;
+	tone_updates++;
+}
+
 static void balance(u32 r, u32 g, u32 b, u32 valid)
 {
 	typeof(&cannon_dip_balance) set;

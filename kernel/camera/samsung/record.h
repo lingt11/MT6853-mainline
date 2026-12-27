@@ -125,8 +125,9 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 	} else
 		cannon_pack10(dst, scratch, HD_BYTES / 5);
 ready:
-	if (active_mesh && source->pix.pixelformat == V4L2_PIX_FMT_NV12)
-		shade_luma(dst, source->pix.width, source->pix.height);
+	if (source->pix.pixelformat == V4L2_PIX_FMT_NV12)
+		shade_luma(dst, source->pix.width, source->pix.height,
+			   slot && READ_ONCE(auto_gamma) ? tone_strength : 0);
 	vb2_set_plane_payload(vb, 0, source->pix.sizeimage);
 	vb->timestamp = stamp;
 	b->vb.sequence = frame - 1;
@@ -241,15 +242,18 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 	balance(r, g, b, valid);
 manual:
 	if (v4l2_ctrl_g_ctrl(source->ae) == V4L2_EXPOSURE_MANUAL) {
+		update_tone(false, 0, 0);
 		lines = v4l2_ctrl_g_ctrl(source->exposure);
 		gain = v4l2_ctrl_g_ctrl(source->gain);
 		goto apply;
 	}
 	mean = sum / 4800;
 	if (hw_meter(&luma, &highlights)) {
-		/* Output luma is gamma encoded. Use it only as a highlight guard. */
+		update_tone(true, luma, highlights);
 		if (luma > 210 || highlights >= 96)
 			clipped = max(clipped, 96U);
+	} else {
+		update_tone(false, 0, 0);
 	}
 	if (source->wide) {
 		u32 base = source->macro ? 64 : 128;
@@ -336,6 +340,7 @@ static void hd_worker(struct work_struct *work)
 
 	mutex_lock(&camera_lock);
 	active_mesh = NULL;
+	tone_strength = 0;
 	red_q8 = blue_q8 = 256;
 	memset(bins, 0, sizeof(bins));
 	ultra_hd = standard && n->rear && !n->wide && n->pix.width == 3840;
