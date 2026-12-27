@@ -110,7 +110,11 @@ static int overlay;
 static struct clk_lookup *lookup;
 static struct clk_hw mfg_clk_hw;
 static struct generic_pm_domain mfg_pd;
-static bool pd_off = false;
+static bool pd_off = true;
+static unsigned long power_downs, power_ups, power_errors;
+module_param(power_downs, ulong, 0444);
+module_param(power_ups, ulong, 0444);
+module_param(power_errors, ulong, 0444);
 module_param(pd_off, bool, 0644);
 
 extern int cannon_pmic_read16(u16 reg);
@@ -318,6 +322,36 @@ static const struct clk_ops mfg_clk_ops = {
 
 /* ---- MFG power domains ---- */
 
+/* MT6853 MFG1 connects the shader islands to the system interconnect. */
+static int mfg_protect(void)
+{
+	static const struct {
+		u16 set, ack;
+		u32 mask;
+	} steps[] = {
+		{ 0x2a8, 0x258, BIT(21) },
+		{ 0x714, 0x724, BIT(5) | BIT(6) },
+		{ 0x2a0, 0x228, BIT(21) | BIT(22) },
+		{ 0x714, 0x724, BIT(7) },
+	};
+	u32 v;
+	int i;
+
+	writel(BIT(12), aux10215 + 0x4c);
+	if (readl_poll_timeout(aux10215 + 0x4c, v, (v & 0x1800) == BIT(12),
+			       5, 10000))
+		return -ETIMEDOUT;
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		u32 mask = steps[i].mask;
+
+		writel(mask, infra + steps[i].set);
+		if (readl_poll_timeout(infra + steps[i].ack, v,
+				       (v & mask) == mask, 5, 10000))
+			return -ETIMEDOUT;
+	}
+	return 0;
+}
+
 static int mfg_domain_on(int id)
 {
 	void __iomem *r = spm + SPM_PWR_CON(id);
@@ -338,8 +372,10 @@ static int mfg_domain_on(int id)
 	if (readl_poll_timeout(r, v, !(v & BIT(12)), 10, 10000))
 		return -ETIMEDOUT;
 	if (id == 1) {
-		if ((readl(aux10215 + 0x4c) & 0x1800) != 0x1800)
-			return -EIO;
+		writel(0x1800, aux10215 + 0x4c);
+		if (readl_poll_timeout(aux10215 + 0x4c, v,
+				       (v & 0x1800) == 0x1800, 5, 10000))
+			return -ETIMEDOUT;
 		writel(0x600000, infra + 0x2a4);
 		writel(0x80, infra + 0x718);
 		writel(0x200000, infra + 0x2ac);
@@ -359,11 +395,14 @@ static int mfg_domain_off(int id)
 	void __iomem *r = spm + SPM_PWR_CON(id);
 	u32 bit = BIT(id + 2), v;
 
+	if (id == 1 && mfg_protect())
+		return -ETIMEDOUT;
 	writel(readl(r) | BIT(8), r);
-	udelay(5);
+	if (readl_poll_timeout(r, v, v & BIT(12), 5, 10000))
+		return -ETIMEDOUT;
 	writel(readl(r) | BIT(1), r);
-	writel(readl(r) & ~BIT(0), r);
 	writel(readl(r) | BIT(4), r);
+	writel(readl(r) & ~BIT(0), r);
 	writel(readl(r) & ~BIT(2), r);
 	writel(readl(r) & ~BIT(3), r);
 	if (readl_poll_timeout(spm + SPM_PWR_STATUS, v, !(v & bit), 10, 10000) ||
@@ -394,7 +433,7 @@ static void mfg_external_cg(void)
 	writel(v, mfgcfg + 0x24);
 }
 
-static int mfg_pd_power_on(struct generic_pm_domain *pd)
+static int mfg_pd_power_on_raw(struct generic_pm_domain *pd)
 {
 	static const int ids[] = { 0, 1, 2, 3, 5 };
 	u32 v;
@@ -452,13 +491,41 @@ static int mfg_pd_power_off_raw(struct generic_pm_domain *pd)
 	return 0;
 }
 
+static int mfg_pd_power_on(struct generic_pm_domain *pd)
+{
+	int ret = mfg_pd_power_on_raw(pd);
+
+	if (!ret)
+		WRITE_ONCE(power_ups, power_ups + 1);
+	else
+		WRITE_ONCE(power_errors, power_errors + 1);
+	return ret;
+}
+
 static int mfg_pd_power_off(struct generic_pm_domain *pd)
 {
-	if (!pd_off) {
-		pr_debug("cannon-mfg: runtime power off disabled\n");
+	int ret, restore;
+
+	if (!READ_ONCE(pd_off))
+		return -EBUSY;
+
+	ret = mfg_pd_power_off_raw(pd);
+	if (!ret) {
+		WRITE_ONCE(power_downs, power_downs + 1);
 		return 0;
 	}
-	return mfg_pd_power_off_raw(pd);
+
+	/* genpd keeps the domain active after a failed power-off. */
+	WRITE_ONCE(power_errors, power_errors + 1);
+	if (ret == -EBUSY) {
+		mfg_external_cg();
+		return ret;
+	}
+	WRITE_ONCE(pd_off, false);
+	restore = mfg_pd_power_on_raw(pd);
+	pr_err("cannon-mfg: disabling idle power-down, error=%d restore=%d\n",
+	       ret, restore);
+	return restore ?: ret;
 }
 
 static int __init bind_gpu(void)
@@ -559,7 +626,14 @@ static int __init bind_gpu(void)
 	 */
 	{
 		int off_ret = mfg_pd_power_off_raw(&mfg_pd);
-		int on_ret = mfg_pd_power_on(&mfg_pd);
+		int on_ret = mfg_pd_power_on_raw(&mfg_pd);
+
+		if (off_ret)
+			WRITE_ONCE(pd_off, false);
+		if (on_ret) {
+			err = on_ret;
+			goto err_sym;
+		}
 
 		pr_info("cannon-mfg: GPU power cycle off=%d on=%d\n",
 			off_ret, on_ret);
