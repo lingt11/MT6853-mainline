@@ -1,10 +1,16 @@
 --- bmi270_core.c
 +++ bmi270_core.c
-@@ -161,4 +161,12 @@
+@@ -161,4 +161,18 @@
  	struct mutex mutex;
  	bool steps_enabled;
++	struct delayed_work motion_work;
++	unsigned int motion_mask;
++	bool motion_valid, motion_sent[2];
++	s16 motion_prev[3];
++	u16 motion_threshold[2];
++	s64 motion_since[2], motion_period[2];
 +	struct delayed_work step_work;
-+	bool step_events, step_stopped;
++	bool step_events, events_stopped;
 +	u16 step_last;
 +	unsigned int step_interval, step_pending;
 +	struct delayed_work drain;
@@ -13,7 +19,27 @@
 +	s64 last_ns;
  
  	/*
-@@ -433,5 +441,7 @@
+@@ -376,9 +390,11 @@
+ };
+ 
++#include "bmi220-motion.inc"
++
+ static int bmi270_write_feature_reg(struct bmi270_data *data,
+ 				    enum bmi270_feature_reg_id id,
+ 				    u16 val)
+ {
+-	const struct bmi270_feature_reg *reg = &bmi270_feature_regs[id];
++	const struct bmi270_feature_reg *reg = feature_address(data, id);
+ 	int ret;
+ 
+@@ -396,5 +412,5 @@
+ 				   u16 *val)
+ {
+-	const struct bmi270_feature_reg *reg = &bmi270_feature_regs[id];
++	const struct bmi270_feature_reg *reg = feature_address(data, id);
+ 	int ret;
+ 
+@@ -433,5 +449,7 @@
  
  	guard(mutex)(&data->mutex);
 -	if (data->steps_enabled)
@@ -22,7 +48,7 @@
 +	if (data->steps_enabled == !!val)
  		return 0;
  
-@@ -443,5 +453,9 @@
+@@ -443,5 +461,9 @@
  		return ret;
  
 -	data->steps_enabled = true;
@@ -33,7 +59,7 @@
 +	}
  	return 0;
  }
-@@ -457,7 +471,9 @@
+@@ -457,7 +479,9 @@
  		return ret;
  
 -	*val = sign_extend32(le16_to_cpu(steps_count), 15);
@@ -44,21 +70,44 @@
 +#include "bmi220-steps.inc"
  
  static int bmi270_int_map_reg(enum bmi270_irq_pin pin)
-@@ -478,4 +494,6 @@
+@@ -478,4 +502,6 @@
  
  	guard(mutex)(&data->mutex);
 +	if (!data->trig)
 +		return step_events_set(data, state);
  	if (!data->steps_enabled)
  		return -EINVAL;
-@@ -859,4 +877,6 @@
+@@ -629,4 +655,7 @@
+ 	guard(mutex)(&data->mutex);
+ 
++	if (chan_type == IIO_ACCEL && data->motion_mask)
++		return -EBUSY;
++
+ 	for (i = 0; i < bmi270_scale_item.num; i++) {
+ 		if (bmi270_scale_item.tbl[i].uscale != uscale)
+@@ -679,4 +708,6 @@
+ }
+ 
++#include "bmi220-detect.inc"
++
+ static int bmi270_set_odr(struct bmi270_data *data, int chan_type, int odr,
+ 			  int uodr)
+@@ -702,4 +733,7 @@
+ 
+ 	guard(mutex)(&data->mutex);
++
++	if (chan_type == IIO_ACCEL && data->motion_mask)
++		return -EBUSY;
+ 
+ 	for (i = 0; i < bmi270_odr_item.num; i++) {
+@@ -859,4 +893,6 @@
  }
  
 +#include "bmi220-fifo.inc"
 +
  static int bmi270_get_data(struct bmi270_data *data, int chan_type, int axis,
  			   int *val)
-@@ -882,5 +902,12 @@
+@@ -882,5 +918,12 @@
  	guard(mutex)(&data->mutex);
  
 +	if (chan_type == IIO_ANGL_VEL && !data->trig) {
@@ -71,14 +120,14 @@
 +		ret = gyro_set(data, false) ?: ret;
  	if (ret)
  		return ret;
-@@ -922,5 +949,5 @@
+@@ -922,5 +965,5 @@
  		return ret ? ret : IIO_VAL_INT_PLUS_MICRO;
  	case IIO_CHAN_INFO_ENABLE:
 -		*val = data->steps_enabled ? 1 : 0;
 +		*val = READ_ONCE(data->steps_enabled);
  		return IIO_VAL_INT;
  	default:
-@@ -952,8 +979,9 @@
+@@ -952,8 +995,9 @@
  		return bmi270_enable_steps(data, val);
  	case IIO_CHAN_INFO_PROCESSED: {
 +		guard(mutex)(&data->mutex);
@@ -90,14 +139,23 @@
 +			return -EBUSY;
  		/* Clear step counter value */
  		return bmi270_update_feature_reg(data, BMI270_SC_26_REG,
-@@ -1070,4 +1098,6 @@
+@@ -1046,4 +1090,6 @@
+ 	struct bmi270_data *data = iio_priv(indio_dev);
+ 
++	if (!data->trig && data->chip_info->chip_id == 0x26 && chan->type == IIO_ACCEL)
++		return motion_set(data, chan, state);
+ 	switch (type) {
+ 	case IIO_EV_TYPE_MAG_ADAPTIVE:
+@@ -1070,4 +1116,8 @@
  	guard(mutex)(&data->mutex);
  
++	if (!data->trig && data->chip_info->chip_id == 0x26 && chan->type == IIO_ACCEL)
++		return !!(data->motion_mask & motion_bit(chan));
 +	if (!data->trig && chan->type == IIO_STEPS)
 +		return data->step_events;
  	reg = bmi270_int_map_reg(data->irq_pin);
  	if (reg < 0)
-@@ -1133,4 +1163,12 @@
+@@ -1133,4 +1183,12 @@
  
  	if (type == IIO_EV_TYPE_CHANGE) {
 +		if (!data->trig) {
@@ -110,7 +168,14 @@
 +		}
  		if (!in_range(val, 0, BMI270_STEP_COUNTER_MAX + 1))
  			return -EINVAL;
-@@ -1191,4 +1229,8 @@
+@@ -1143,4 +1201,6 @@
+ 	}
+ 
++	if (data->motion_mask)
++		return -EBUSY;
+ 	reg = bmi270_motion_reg(type, info);
+ 	if (reg < 0)
+@@ -1191,4 +1251,8 @@
  
  	if (type == IIO_EV_TYPE_CHANGE) {
 +		if (!data->trig) {
@@ -119,7 +184,7 @@
 +		}
  		ret = bmi270_read_feature_reg(data, BMI270_SC_26_REG, &regval);
  		if (ret)
-@@ -1557,5 +1599,6 @@
+@@ -1557,5 +1621,6 @@
  		return dev_err_probe(dev, ret, "Failed to enable accelerometer and gyroscope");
  
 -	ret = regmap_set_bits(regmap, BMI270_ACC_CONF_REG,
@@ -127,7 +192,7 @@
 +				   BMI270_ACC_CONF_ODR_MSK | BMI270_ACC_CONF_BWP_MSK,
  			      FIELD_PREP(BMI270_ACC_CONF_ODR_MSK,
  					 BMI270_ACC_CONF_ODR_100HZ) |
-@@ -1565,7 +1608,8 @@
+@@ -1565,7 +1630,8 @@
  		return dev_err_probe(dev, ret, "Failed to configure accelerometer");
  
 -	ret = regmap_set_bits(regmap, BMI270_GYR_CONF_REG,
@@ -138,12 +203,13 @@
 +					 BMI270_ACC_CONF_ODR_100HZ) |
  			      FIELD_PREP(BMI270_GYR_CONF_BWP_MSK,
  					 BMI270_GYR_CONF_BWP_NORMAL_MODE));
-@@ -1631,5 +1675,16 @@
+@@ -1631,5 +1697,17 @@
  		return ret;
  
 -	ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
 +	if (!data->trig) {
 +		indio_dev->available_scan_masks = fifo_masks;
++		INIT_DELAYED_WORK(&data->motion_work, motion_poll);
 +		data->step_interval = 1;
 +		INIT_DELAYED_WORK(&data->step_work, step_poll);
 +		INIT_DELAYED_WORK(&data->drain, fifo_drain);
@@ -156,13 +222,13 @@
 +		ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
  					      iio_pollfunc_store_time,
  					      bmi270_trigger_handler, NULL);
-@@ -1637,5 +1692,8 @@
+@@ -1637,5 +1715,8 @@
  		return ret;
  
 -	return devm_iio_device_register(dev, indio_dev);
 +	ret = devm_iio_device_register(dev, indio_dev);
 +	if (ret || data->trig)
 +		return ret;
-+	return devm_add_action_or_reset(dev, step_stop, data);
++	return devm_add_action_or_reset(dev, events_stop, data);
  }
  EXPORT_SYMBOL_NS_GPL(bmi270_core_probe, "IIO_BMI270");

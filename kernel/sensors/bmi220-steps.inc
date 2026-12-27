@@ -32,7 +32,7 @@ static int step_events_set(struct bmi270_data *d, bool enable)
 	int count, ret;
 
 	lockdep_assert_held(&d->mutex);
-	if (d->step_stopped)
+	if (d->events_stopped)
 		return -ENODEV;
 	if (d->step_events == enable)
 		return 0;
@@ -53,13 +53,21 @@ static int step_events_set(struct bmi270_data *d, bool enable)
 	return 0;
 }
 
-static void step_stop(void *ptr)
+static void events_stop(void *ptr)
 {
 	struct bmi270_data *d = ptr;
 
 	scoped_guard(mutex, &d->mutex) {
-		d->step_stopped = true;
+		d->events_stopped = true;
+		if (d->motion_mask & BMI270_MOTION_XYZ_MSK)
+			bmi270_update_feature_reg(d, BMI270_ANYMO2_REG,
+						  BMI270_FEAT_MOTION_ENABLE_MSK, 0);
+		if (d->motion_mask & BIT(3))
+			bmi270_update_feature_reg(d, BMI270_NOMO2_REG,
+						  BMI270_FEAT_MOTION_ENABLE_MSK, 0);
+		d->motion_mask = 0;
 		d->step_events = false;
 	}
 	cancel_delayed_work_sync(&d->step_work);
+	cancel_delayed_work_sync(&d->motion_work);
 }
