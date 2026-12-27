@@ -6,6 +6,7 @@ struct hd_buffer {
 };
 
 #include "yuyv.h"
+#include "cam2-raw.h"
 #include "../isp/dip-camera.h"
 static const struct cannon_dip_ops *isp_ops;
 static DEFINE_MUTEX(stream_lock);
@@ -63,12 +64,13 @@ static int publish_hd(u32 frame, u64 stamp)
 	dst = vb2_plane_vaddr(vb, 0);
 	if (!dst)
 		return -EFAULT;
-	if (source->wide)
-		make_wide_yuv(dst, scratch, source->macro, source->pix.pixelformat == V4L2_PIX_FMT_NV12);
-	else if (standard) {
+	if (standard) {
+		/* Wait for the SOF check before doing any resampling. */
+		if (source->wide)
+			cam2_compact(scratch, source->macro);
 		if (!isp_ops || isp_ops->convert(scratch, HD_BYTES, dst,
 						 vb2_plane_size(vb, 0)))
-			make_yuv(dst, scratch, source->rear,
+			make_yuv(dst, scratch, source->wide || source->rear,
 				 source->pix.pixelformat == V4L2_PIX_FMT_NV12);
 	} else
 		cannon_pack10(dst, scratch, HD_BYTES / 5);
@@ -173,11 +175,12 @@ static void hd_worker(struct work_struct *work)
 			line_count = min_t(u32, line_count, 6380);
 		gain_code = v4l2_ctrl_g_ctrl(n->gain);
 	}
-	if (n->pdev && !quarantined && standard && !n->wide &&
+	if (n->pdev && !quarantined && standard &&
 	    (n->pix.pixelformat == V4L2_PIX_FMT_NV12 ||
 	     n->pix.pixelformat == V4L2_PIX_FMT_YUYV)) {
 		isp_ops = symbol_get(cannon_dip_hd);
-		if (isp_ops && isp_ops->begin(n->rear, n->pix.pixelformat == V4L2_PIX_FMT_NV12)) {
+		if (isp_ops && isp_ops->begin(n->wide || n->rear,
+					      n->pix.pixelformat == V4L2_PIX_FMT_NV12)) {
 			symbol_put(cannon_dip_hd);
 			isp_ops = NULL;
 		}

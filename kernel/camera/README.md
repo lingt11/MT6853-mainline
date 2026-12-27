@@ -35,7 +35,9 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
 
 ### 主摄和前摄实时 ISP
 
-同步构建并加载 `cannon_dip` 和 `cannon_camera`。主摄 GRBG 和前摄 GBRG 共用一个 DIP，按流独占。V4L2 的 720p 和 1080p NV12 和 YUYV 默认请求加速。使用 `accelerate=0` 可禁用。未加载匹配的驱动、开流自检失败或转换异常时，相机从保留的 RAW10 副本重做整帧。测光、对焦、RAW 输出、广角和微距保持原路径。
+同步构建并加载 `cannon_dip` 和 `cannon_camera`。四颗摄像头按流独占同一个 DIP。四路 720p 及主摄、前摄的 1080p 均默认对 NV12 和 YUYV 请求加速。使用 `accelerate=0` 可禁用。未加载匹配的驱动、开流自检失败或转换异常时，相机从保留的 RAW10 副本重做整帧。测光、对焦和 RAW 输出保持原路径。
+
+超广角和微距沿用原有取景范围。驱动从 BGGR 奇数行开始成对取行，确认帧完整后，在私有缓冲区[按 Bayer 单元压紧 RAW10](samsung/cam2-raw.h)，将行距从 2048 字节缩为 1600 字节。结果与主摄同为 GRBG，可复用 720p 的 DIP 和软件转换路径。
 
 [实时转换](isp/dip-hd.h) 在 720p 下每帧只向 DIP 专用缓冲区拷贝一次 RAW10。IMGI 保持 1600 字节行距，通过 TDRI 偏移读取左右两块，每块 704×720，起点为 0 和 720 字节。每块在接缝侧多取 64 像素供去马赛克使用，最终各保留 640 像素。硬件通过 G2CX、C42、YNR 输出选择和 BS_D1 将 YUV422 写到 LARB9 端口 8 的 CRZO 缓冲区。内核在 CPU 上按两行缓存、拼接并转换为有限范围 BT.601，NV12 额外做垂直色度平均。支持时使用 ARM64 NEON 加速上述转换。
 
