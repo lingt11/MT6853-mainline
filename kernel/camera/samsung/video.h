@@ -6,6 +6,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-fh.h>
+#include <media/v4l2-event.h>
 #include "../rx/session.h"
 
 struct cannon_node {
@@ -116,7 +117,37 @@ static int cannon_size(struct file *file, void *priv, struct v4l2_frmsizeenum *s
 	return 0;
 }
 
+/* Each video node has one fixed sensor. Switching cameras means opening
+ * another node, never changing the active CAMSV route while streaming.
+ */
+static int cannon_enum_input(struct file *file, void *priv, struct v4l2_input *in)
+{
+	struct cannon_node *n = video_drvdata(file);
+
+	if (in->index)
+		return -EINVAL;
+	in->type = V4L2_INPUT_TYPE_CAMERA;
+	strscpy(in->name, n->vdev.name, sizeof(in->name));
+	return 0;
+}
+
+static int cannon_get_input(struct file *file, void *priv, unsigned int *index)
+{
+	*index = 0;
+	return 0;
+}
+
+static int cannon_set_input(struct file *file, void *priv, unsigned int index)
+{
+	return index ? -EINVAL : 0;
+}
+
 static const struct v4l2_ioctl_ops cannon_ioctl = {
+	.vidioc_enum_input = cannon_enum_input,
+	.vidioc_g_input = cannon_get_input,
+	.vidioc_s_input = cannon_set_input,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 	.vidioc_querycap = cannon_query,
 	.vidioc_enum_fmt_vid_cap = cannon_enum,
 	.vidioc_enum_framesizes = cannon_size,
@@ -263,7 +294,16 @@ static int probe_cam(struct platform_device *pdev)
 		return ret;
 	}
 	if (scene) {
-		v4l2_ctrl_handler_init(&n->ctrls, 8);
+		struct v4l2_ctrl *orientation;
+
+		v4l2_ctrl_handler_init(&n->ctrls, 9);
+		orientation = v4l2_ctrl_new_std_menu(&n->ctrls, NULL,
+				V4L2_CID_CAMERA_ORIENTATION,
+				V4L2_CAMERA_ORIENTATION_EXTERNAL, 0,
+				(main || wide) ? V4L2_CAMERA_ORIENTATION_BACK :
+						 V4L2_CAMERA_ORIENTATION_FRONT);
+		if (orientation)
+			orientation->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 		if (standard && hd_frames) {
 			n->awb = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_AUTO_WHITE_BALANCE, 0, 1, 1, 1);
 			n->red = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_RED_BALANCE, 128, 512, 1, 256);

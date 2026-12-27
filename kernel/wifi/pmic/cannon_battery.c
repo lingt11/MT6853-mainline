@@ -127,18 +127,29 @@ static int sample_current(int *ua, s32 *car)
 static int get(struct power_supply *psy, enum power_supply_property prop,
 	       union power_supply_propval *val)
 {
-	int v, t, ref, err = 0;
+	int v, t, ref, ua, err = 0;
 	mutex_lock(&lock);
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		err=sample_current(&val->intval, NULL);
 		break;
+	case POWER_SUPPLY_PROP_POWER_NOW:
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		v = adc(0);
 		if (v < 13000 || v > 24500)
 			err = -ENODATA;
-		else
-			val->intval = (u64)v * 6300000 >> 15;
+		else {
+			int uv = (u64)v * 6300000 >> 15;
+
+			if (prop == POWER_SUPPLY_PROP_VOLTAGE_NOW)
+				val->intval = uv;
+			else {
+				/* Net battery power in uW, positive into the cell. */
+				err = sample_current(&ua, NULL);
+				if (!err)
+					val->intval = div_s64((s64)uv * ua, 1000000);
+			}
+		}
 		break;
 	case POWER_SUPPLY_PROP_ONLINE:
 		v = rd(0xa88);
@@ -161,7 +172,8 @@ static int get(struct power_supply *psy, enum power_supply_property prop,
 	return err;
 }
 static const enum power_supply_property bp[] = {
-	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CURRENT_NOW
+	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_POWER_NOW
 };
 static const enum power_supply_property usb_props[] = { POWER_SUPPLY_PROP_ONLINE };
 static const struct power_supply_desc bdesc = {

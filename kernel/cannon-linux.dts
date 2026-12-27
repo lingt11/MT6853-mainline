@@ -159,6 +159,17 @@
   cpu6: cpu@600 { capacity-dmips-mhz = <1024>; device_type = "cpu"; compatible = "arm,cortex-a76"; reg = <0x600>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_B>, <&CLUSTEROFF_B>; };
   cpu7: cpu@700 { capacity-dmips-mhz = <1024>; device_type = "cpu"; compatible = "arm,cortex-a76"; reg = <0x700>; enable-method = "psci"; cpu-idle-states = <&CPUOFF_B>, <&CLUSTEROFF_B>; };
  };
+ pmu {
+  compatible = "arm,armv8-pmuv3";
+  interrupts = <1 7 4>;
+ };
+
+ dsu-pmu {
+  compatible = "arm,dsu-pmu";
+  interrupts = <0 18 4>;
+  cpus = <&cpu0 &cpu1 &cpu2 &cpu3 &cpu4 &cpu5 &cpu6 &cpu7>;
+ };
+
  gic: interrupt-controller@c000000 {
   compatible = "arm,gic-v3";
   #interrupt-cells = <3>;

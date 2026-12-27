@@ -38,3 +38,9 @@ bash kernel/gpu/build-modules.sh "$KDIR"
 - [Wi-Fi](wifi/) 和 [蓝牙](bt/) 依赖厂商连接栈。WLAN 在既有移植补丁之后应用 [calibration.patch](wifi/calibration.patch)，启用 CFG_WLAN_ASSISTANT_NVRAM。再应用 [default-ps.patch](wifi/default-ps.patch)，注册无线设备时保留 cfg80211 的默认省电标志。站点模式下默认使用固件 Fast PSP，仍接受 NetworkManager 和 iw 的显式设置。[GNSS](gnss/) 与 [FM](fm/) 需要在同一次 WMT 构建中启用对应功能。
 - [传感器](sensors/)的硬件总线也为[音频功放](audio/amp/)提供 I²C6，先注册总线，再加载功放。
 - [相机接收端](camera/rx/)与[视频编解码](video/)依赖整机设备树中的电源域、时钟及内存映射。设备树和模块需成套部署。
+
+## 标准硬件接口
+
+- CPU PMUv3 和 DynamIQ DSU 使用 Linux perf 子系统。按 `/sys/bus/event_source/devices/` 中的设备名和事件列表选择计数器。DSU 统计整个共享单元，不能按单个进程归因。
+- 四个相机各自提供一个固定的 V4L2 输入，索引为 0。使用 `VIDIOC_ENUMINPUT` 获取名称，读取 `V4L2_CID_CAMERA_ORIENTATION` 区分前后摄，通过 `V4L2_EVENT_CTRL` 订阅控制变化。选择不同镜头时打开相应的视频节点。
+- `/sys/class/power_supply/battery/power_now` 和 battery 对应的 hwmon `power1_input` 以微瓦表示电池端净功率。驱动按相邻采样的电压和电流计算，正值表示充入，负值表示放电。插电时该值不代表整机输入功率。
