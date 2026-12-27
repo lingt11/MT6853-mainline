@@ -27,6 +27,8 @@
 #define MCUCFG_DIV_BASE	0x0c53a000
 #define CKDIV1_LL	0x2a0
 #define CKDIV1_L	0x2a4
+extern struct mutex cannon_fhctl_lock;
+
 #define FHCTL_BASE	0x1000ce00
 #define FH_BASE_STEP	0x14
 #define FH_CFG(id)	(0x3c + FH_BASE_STEP * (id))
@@ -254,6 +256,7 @@ static int cannon_fh_hop(struct cannon_cluster *c, u32 dds)
 	unsigned long flags;
 	u32 mon = 0;
 
+	mutex_lock(&cannon_fhctl_lock);
 	local_irq_save(flags);
 	writel((readl(c->pll) & FH_DDS_MASK) | FH_PLL_TGL_ORG,
 	       cannon_fhctl + FH_DDS(id));
@@ -275,6 +278,7 @@ static int cannon_fh_hop(struct cannon_cluster *c, u32 dds)
 	       cannon_fhctl + FH_HP_EN);
 	mb();
 	local_irq_restore(flags);
+	mutex_unlock(&cannon_fhctl_lock);
 	if (mon != dds) {
 		pr_err("cannon-cpufreq: FHCTL%d hop timeout target %x mon %x\n",
 		       id, dds, mon);
@@ -284,11 +288,12 @@ static int cannon_fh_hop(struct cannon_cluster *c, u32 dds)
 }
 
 /* Vendor sequence: split dividers before changing PLL, merge them after. */
-static void cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
+static int cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
 {
 	unsigned int cur_pos = cannon_get_posdiv(c);
 	unsigned int cur_clk = cannon_get_clkdiv(c);
 	u32 vco, dds;
+	int ret;
 
 	pr_debug("cannon-cpufreq: %s setfreq %u -> %u (pos %u->%u clk %u->%u)\n",
 		 c->name, cannon_hw_freq(c), o->freq_khz, cur_pos, o->pos_div,
@@ -300,12 +305,19 @@ static void cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o
 
 	vco = o->freq_khz * o->pos_div * o->clk_div;
 	dds = ((vco / 1000) << 14) / 26;
-	cannon_fh_hop(c, dds & FH_DDS_MASK);
+	ret = cannon_fh_hop(c, dds & FH_DDS_MASK);
+	if (ret)
+		return ret;
 
 	if (cur_clk > o->clk_div)
 		cannon_set_clkdiv(c, o->clk_div);
 	if (cur_pos > o->pos_div)
 		cannon_set_posdiv(c, o->pos_div);
+
+	if ((readl(c->pll) & FH_DDS_MASK) != dds ||
+	    cannon_get_posdiv(c) != o->pos_div || cannon_get_clkdiv(c) != o->clk_div)
+		return -EIO;
+	return 0;
 }
 
 /* ---- PMIC voltage access ---- */
@@ -531,15 +543,28 @@ static int cannon_cpufreq_target(struct cpufreq_policy *policy,
 		ret = cur_volt;
 		goto out;
 	}
-	if (use_voltage && o->volt > cur_volt) {
+	if (o->volt > cur_volt) {
+		if (!use_voltage) {
+			ret = -EPERM;
+			goto out;
+		}
 		ret = cannon_set_volt(c, o->volt);
 		if (ret)
 			goto out;
+		cur_volt = cannon_vproc_read(c);
+		if (cur_volt < (int)o->volt) {
+			ret = cur_volt < 0 ? cur_volt : -EIO;
+			pr_err_ratelimited("cannon-cpufreq: %s VPROC %d below %u, refusing transition\n",
+					   c->name, cur_volt, o->volt);
+			goto out;
+		}
 	}
-	if (cannon_opp_index(c, cannon_hw_freq(c)) != index)
-		cannon_set_freq(c, o);
-	cur_volt = cannon_vproc_read(c);
-	if (cur_volt >= 0 && use_voltage && o->volt < cur_volt)
+	if (cannon_opp_index(c, cannon_hw_freq(c)) != index) {
+		ret = cannon_set_freq(c, o);
+		if (ret)
+			goto out;
+	}
+	if (use_voltage && o->volt < cur_volt)
 		ret = cannon_set_volt(c, o->volt);
 out:
 	mutex_unlock(&cannon_cpufreq_lock);
@@ -628,8 +653,10 @@ static int __init cannon_cpufreq_register(void)
 	clusters[1].vsram_elr = VSRAM_PROC1_ELR;
 	clusters[1].vsram_da = VSRAM_PROC1_DA;
 
+	mutex_lock(&cannon_fhctl_lock);
 	cannon_fhctl_init_one(0);
 	cannon_fhctl_init_one(1);
+	mutex_unlock(&cannon_fhctl_lock);
 	for (i = 0; i < 2; i++) {
 		struct cannon_cluster *c = &clusters[i];
 		unsigned int j;

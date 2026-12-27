@@ -48,6 +48,8 @@
 #define SPM_PWR_STATUS_2ND	0x170
 #define SPM_PWR_CON(id)		(0x308 + 4 * (id))
 #define MFGCFG_BASE		0x13fbf000
+extern struct mutex cannon_fhctl_lock;
+
 #define FHCTL_BASE		0x1000ce00
 #define FH_BASE_STEP		0x14
 #define FH_CFG(id)		(0x3c + FH_BASE_STEP * (id))
@@ -173,6 +175,7 @@ static int mfg_fh_hop(u32 dds)
 	unsigned long flags;
 	u32 mon = 0;
 
+	mutex_lock(&cannon_fhctl_lock);
 	local_irq_save(flags);
 	writel((readl(apmixed + MFGPLL_CON1) & FH_DDS_MASK) | FH_PLL_TGL_ORG,
 	       fhctl + FH_DDS(MFG_FH_ID));
@@ -195,6 +198,7 @@ static int mfg_fh_hop(u32 dds)
 	       fhctl + FH_HP_EN);
 	mb();
 	local_irq_restore(flags);
+	mutex_unlock(&cannon_fhctl_lock);
 	if (mon != dds) {
 		pr_err("cannon-mfg: FHCTL hop timeout target %x mon %x\n",
 		       dds, mon);
@@ -609,12 +613,14 @@ static int __init bind_gpu(void)
 	}
 
 	/* Initialise FHCTL for the MFGPLL (id 6). */
+	mutex_lock(&cannon_fhctl_lock);
 	writel(readl(fhctl + FH_CLK_CON) | BIT(MFG_FH_ID), fhctl + FH_CLK_CON);
 	writel(readl(fhctl + FH_RST_CON) & ~BIT(MFG_FH_ID), fhctl + FH_RST_CON);
 	writel(readl(fhctl + FH_RST_CON) | BIT(MFG_FH_ID), fhctl + FH_RST_CON);
 	writel(0, fhctl + FH_CFG(MFG_FH_ID));
 	writel(0, fhctl + FH_UPDNLMT(MFG_FH_ID));
 	writel(0, fhctl + FH_DDS(MFG_FH_ID));
+	mutex_unlock(&cannon_fhctl_lock);
 
 	/* Switch MFGPLL to posdiv 4 at 390 MHz while parked on the ref clock. */
 	writel(TOP_MFG_PLL_SEL, topckg + TOP_CLK_CFG_4_CLR);

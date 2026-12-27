@@ -10,6 +10,12 @@
 #include <linux/reboot.h>
 #include <linux/workqueue.h>
 
+/* CPU and MFG share FHCTL enable, reset and slope registers.
+ * Leaf lock: no regulator, CCF or power-domain calls while held.
+ */
+DEFINE_MUTEX(cannon_fhctl_lock);
+EXPORT_SYMBOL_GPL(cannon_fhctl_lock);
+
 #define SIP_VCOREFS 0xc2000226
 #define SPM_FLAGS 0x600
 #define COMMON BIT(10)
