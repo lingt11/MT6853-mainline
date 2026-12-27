@@ -6,6 +6,10 @@
 #define HD_Y_STRIDE (2 * HD_HALF)
 #define HD_Y_SIZE (HD_Y_STRIDE * CRZO_HEIGHT)
 
+#ifdef CONFIG_KERNEL_MODE_NEON
+#include "dip-neon.h"
+#endif
+
 static inline u8 limited_y(unsigned int y)
 {
 	return 16 + (y * 219 + 127) / 255;
@@ -21,6 +25,24 @@ static inline u8 limited_c(unsigned int c)
  */
 static void crzo_store(struct cannon_dip *dip, u8 *dst, unsigned int x, bool nv12)
 {
+#ifdef CONFIG_KERNEL_MODE_NEON
+	if (may_use_simd()) {
+		const u8 *src = dip->strip_cache + (x ? 2 * CRZO_OVERLAP : 0);
+
+		scoped_ksimd() {
+			for (unsigned int y = 0; y < CRZO_HEIGHT; y += 2) {
+				unsigned int pos = y * HD_Y_STRIDE + x;
+				u8 *uv = dst + HD_Y_SIZE + y / 2 * HD_Y_STRIDE + x;
+
+				memcpy(dip->strip_cache, dip->nv12.cpu + y * CRZO_PITCH,
+					       2 * CRZO_PITCH);
+				crzo_neon_pair(src,
+					       dst + (nv12 ? pos : 2 * pos), uv, nv12);
+			}
+		}
+		return;
+	}
+#endif
 	for (unsigned int y = 0; y < CRZO_HEIGHT; y += 2) {
 		u8 *a = dip->strip_cache + (x ? 2 * CRZO_OVERLAP : 0);
 		const u8 *b = a + CRZO_PITCH;
