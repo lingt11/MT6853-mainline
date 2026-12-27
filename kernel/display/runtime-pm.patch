@@ -1,0 +1,281 @@
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -8,6 +8,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/soc/mediatek/mtk-mmsys.h>
+ #include <linux/soc/mediatek/mtk-mutex.h>
+@@ -930,7 +931,18 @@
+ {
+ 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+ 						 mutex[mutex->id]);
+-	return clk_prepare_enable(mtx->clk);
++	int ret;
++
++	if (mtx->data != &mt6853_mutex_driver_data)
++		return clk_prepare_enable(mtx->clk);
++
++	ret = pm_runtime_resume_and_get(mtx->dev);
++	if (ret < 0)
++		return ret;
++	ret = clk_prepare_enable(mtx->clk);
++	if (ret)
++		pm_runtime_put(mtx->dev);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
+ 
+@@ -939,6 +951,8 @@
+ 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+ 						 mutex[mutex->id]);
+ 	clk_disable_unprepare(mtx->clk);
++	if (mtx->data == &mt6853_mutex_driver_data)
++		pm_runtime_put(mtx->dev);
+ }
+ EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
+ 
+@@ -1180,7 +1194,10 @@
+ 	if (ret)
+ 		dev_dbg(dev, "No mediatek,gce-client-reg!\n");
+ 
++	mtx->dev = dev;
+ 	platform_set_drvdata(pdev, mtx);
++	if (mtx->data == &mt6853_mutex_driver_data)
++		return devm_pm_runtime_enable(dev);
+ 
+ 	return 0;
+ }
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2015 MediaTek Inc.
+  */
+ 
++#include <linux/pm_runtime.h>
+ #include "phy-mtk-mipi-dsi.h"
+ 
+ inline struct mtk_mipi_tx *mtk_mipi_tx_from_clk_hw(struct clk_hw *hw)
+@@ -162,6 +163,14 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to register PLL\n");
+ 
++	/* The PHY core samples parent runtime PM at phy_create() time.
++	 * Hold DISP for the full phy_power_on()/phy_power_off() interval. */
++	if (mipi_tx->driver_data == &mt6853_mipitx_data) {
++		ret = devm_pm_runtime_enable(dev);
++		if (ret)
++			return ret;
++	}
++
+ 	phy = devm_phy_create(dev, NULL, &mtk_mipi_tx_ops);
+ 	if (IS_ERR(phy))
+ 		return dev_err_probe(dev, PTR_ERR(phy), "Failed to create MIPI D-PHY\n");
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -13,6 +13,8 @@
+ #include <linux/of_platform.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ #include <linux/units.h>
+ 
+@@ -247,6 +249,9 @@
+ 	bool bridge_powered;
+ 	bool ddp_powered;
+ 	bool power_on_failed;
++	int runtime_irq;
++	bool boot_ref;
++	bool domain_synced;
+ 	bool enabled;
+ 	bool lanes_ready;
+ 	u32 irq_data;
+@@ -750,16 +755,22 @@
+ 	if (dsi->driver_data->fixed_data_rate)
+ 		dsi->data_rate = dsi->driver_data->fixed_data_rate;
+ 
++	if (dsi->runtime_irq) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to set data rate: %d\n", ret);
+-		return ret;
++		goto err_runtime;
+ 	}
+ 
+ 	ret = phy_power_on(dsi->phy);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to power on DSI PHY: %d\n", ret);
+-		return ret;
++		goto err_runtime;
+ 	}
+ 
+ 	ret = clk_prepare_enable(dsi->engine_clk);
+@@ -791,6 +802,12 @@
+ 	mtk_dsi_config_vdo_timing(dsi);
+ 	mtk_dsi_set_interrupt_enable(dsi);
+ 
++	if (dsi->runtime_irq)
++		enable_irq(dsi->runtime_irq);
++	if (dsi->boot_ref) {
++		dsi->boot_ref = false;
++		pm_runtime_put_noidle(dev);
++	}
+ 	dsi->refcount = 1;
+ 	dsi->power_on_failed = false;
+ 	return 0;
+@@ -798,6 +815,9 @@
+ 	clk_disable_unprepare(dsi->engine_clk);
+ err_phy_power_off:
+ 	phy_power_off(dsi->phy);
++err_runtime:
++	if (dsi->runtime_irq)
++		pm_runtime_put(dev);
+ 	return ret;
+ }
+ 
+@@ -826,12 +846,34 @@
+ 	/* set the lane number as 0 to pull down mipi */
+ 	writel(0, dsi->regs + DSI_TXRX_CTRL);
+ 
++	if (dsi->runtime_irq) {
++		writel(0, dsi->regs + DSI_INTEN);
++		disable_irq(dsi->runtime_irq);
++	}
+ 	mtk_dsi_disable(dsi);
+ 
+ 	clk_disable_unprepare(dsi->engine_clk);
+ 	clk_disable_unprepare(dsi->digital_clk);
+ 
+ 	phy_power_off(dsi->phy);
++	if (dsi->runtime_irq) {
++		/* Cannon binds CAMSV and VDEC on demand. Their idle nodes
++		 * can defer provider sync forever. Drop the boot hold only
++		 * after DRM has completed its first shutdown, with our DSI
++		 * reference still live. Genpd checks all consumers and children.
++		 */
++		if (!dsi->domain_synced) {
++			struct device_node *np;
++
++			np = of_parse_phandle(dsi->host.dev->of_node, "power-domains", 0);
++			if (of_device_is_compatible(np, "mediatek,mt6853-power-controller")) {
++				of_genpd_sync_state(np);
++				dsi->domain_synced = true;
++			}
++			of_node_put(np);
++		}
++		pm_runtime_put(dsi->host.dev);
++	}
+ 
+ 	dsi->lanes_ready = false;
+ }
+@@ -1300,11 +1342,10 @@
+ 
+ 	guard(mutex)(&dsi->power_lock);
+ 	/*
+-	 * A failed Cannon modeset can still call the downstream panel hooks.
+-	 * Do not touch its unpowered host in that case. Leave legacy/off-mode
+-	 * transfer behavior unchanged when there is no known power failure.
++	 * Panel callbacks may run after a failed modeset or after the final
++	 * runtime put. Neither path may read registers in an unpowered DISP.
+ 	 */
+-	if (dsi->power_on_failed && !dsi->refcount &&
++	if ((dsi->runtime_irq || dsi->power_on_failed) && !dsi->refcount &&
+ 	    of_machine_is_compatible("xiaomi,cannon"))
+ 		return -EHOSTDOWN;
+ 
+@@ -1377,6 +1418,14 @@
+ 	.transfer = mtk_dsi_host_transfer,
+ };
+ 
++static void mtk_dsi_drop_boot_ref(void *data)
++{
++	struct mtk_dsi *dsi = data;
++
++	if (dsi->boot_ref)
++		pm_runtime_put_sync(dsi->host.dev);
++}
++
+ static int mtk_dsi_probe(struct platform_device *pdev)
+ {
+ 	struct mtk_dsi *dsi;
+@@ -1429,12 +1478,33 @@
+ 
+ 	platform_set_drvdata(pdev, dsi);
+ 
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6853-dsi") &&
++	    of_machine_is_compatible("xiaomi,cannon")) {
++		/* Keep the bootloader scanout alive until DRM takes ownership. */
++		ret = devm_pm_runtime_enable(dev);
++		if (ret)
++			return ret;
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			return ret;
++		dsi->boot_ref = true;
++		ret = devm_add_action_or_reset(dev, mtk_dsi_drop_boot_ref, dsi);
++		if (ret)
++			return ret;
++		ret = devm_request_irq(dev, irq_num, mtk_dsi_irq, IRQF_NO_AUTOEN,
++				       dev_name(dev), dsi);
++		if (ret)
++			return ret;
++		dsi->runtime_irq = irq_num;
++	}
++
+ 	ret = mipi_dsi_host_register(&dsi->host);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Failed to register DSI host\n");
+ 
+-	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dsi_irq,
+-			       IRQF_TRIGGER_NONE, dev_name(&pdev->dev), dsi);
++	if (!dsi->runtime_irq)
++		ret = devm_request_irq(dev, irq_num, mtk_dsi_irq,
++				       IRQF_TRIGGER_NONE, dev_name(dev), dsi);
+ 	if (ret) {
+ 		mipi_dsi_host_unregister(&dsi->host);
+ 		return dev_err_probe(&pdev->dev, ret, "Failed to request DSI irq\n");
+--- a/drivers/clk/mediatek/clk-mt6853-mm.c
++++ b/drivers/clk/mediatek/clk-mt6853-mm.c
+@@ -29,13 +29,31 @@
+ 	.sta_ofs = 0x1a0,
+ };
+ 
++/* These gates are also used by the DISP power controller itself.
++ * Never resume DISP recursively from a clock status query or read
++ * the unpowered register bank. Let CCF report its enable count. */
++static int mt6853_mm_enable(struct clk_hw *hw)
++{
++	return mtk_clk_gate_ops_setclr.enable(hw);
++}
++
++static void mt6853_mm_disable(struct clk_hw *hw)
++{
++	mtk_clk_gate_ops_setclr.disable(hw);
++}
++
++static const struct clk_ops mt6853_mm_ops = {
++	.enable = mt6853_mm_enable,
++	.disable = mt6853_mm_disable,
++};
++
+ #define GATE_MM0(_id, _name, _parent, _shift)	\
+ 	GATE_MTK(_id, _name, _parent, &mm0_cg_regs, _shift, \
+-		 &mtk_clk_gate_ops_setclr)
++		 &mt6853_mm_ops)
+ 
+ #define GATE_MM1(_id, _name, _parent, _shift)	\
+ 	GATE_MTK(_id, _name, _parent, &mm1_cg_regs, _shift, \
+-		 &mtk_clk_gate_ops_setclr)
++		 &mt6853_mm_ops)
+ 
+ static const struct mtk_gate mm_clks[] = {
+ 	/* MM0 */

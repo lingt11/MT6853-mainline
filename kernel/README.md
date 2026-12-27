@@ -4,7 +4,9 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch) 和 [USB 中断补丁](usb-irq.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch) 和 [显示电源管理补丁](display/runtime-pm.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+
+显示电源管理补丁让 DSI、MIPI-TX 和显示互斥控制器按需持有 DISP 电源域。DRM 首次关闭显示管线时，驱动解除启动阶段的供电保持。相机、编解码器或其他消费者仍在工作时，内核会继续供电。仅将背光亮度调为零不会关闭显示管线。MT6853 多媒体门控时钟的状态查询使用内核引用计数，避免访问断电寄存器。
 
 从仓库根目录构建外置模块。令 `KDIR` 指向已完整构建的内核目录，`VENDOR_SRC` 指向含 `drivers/misc/mediatek` 的厂商源码根目录。两者都用绝对路径。
 
