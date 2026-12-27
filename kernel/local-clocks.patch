@@ -1,0 +1,200 @@
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -35,6 +35,7 @@
+ obj-$(CONFIG_COMMON_CLK_MT6797_VDECSYS) += clk-mt6797-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT6797_VENCSYS) += clk-mt6797-venc.o
+ obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-video.o
++obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-cannon.o
+ obj-$(CONFIG_COMMON_CLK_MT6853_MMSYS) += clk-mt6853-mm.o clk-mt6853-cam.o
+ obj-$(CONFIG_COMMON_CLK_MT2701) += clk-mt2701.o
+ obj-$(CONFIG_COMMON_CLK_MT2701_AUDSYS) += clk-mt2701-aud.o
+--- a/drivers/clk/mediatek/clk-mt6853-cam.c
++++ b/drivers/clk/mediatek/clk-mt6853-cam.c
+@@ -52,6 +52,7 @@
+ static const struct gate_bit cam_bits[] = {
+ 	{ "cam_m_larb13", 0 }, { "cam_m_larb14", 2 },
+ 	{ "cam_m_ccu_gals", 18 }, { "cam_m_cam2mm_gals", 19 },
++	{ "cam_m_seninf", 8 }, { "cam_m_capture", 6 },
+ };
+ 
+ static const struct gate_bit img1_bits[] = {
+@@ -104,6 +105,8 @@
+ 			return -ENOMEM;
+ 		g->base = base;
+ 		g->mask = BIT(gates[i].bit);
++		if (bank == &cam_bank && gates[i].bit == 6)
++			g->mask |= BIT(7) | GENMASK(12, 10);
+ 		g->hw.init = &init;
+ 		ret = devm_clk_hw_register(dev, &g->hw);
+ 		if (ret)
+--- a/drivers/clk/mediatek/clk-mt6853-video.c
++++ b/drivers/clk/mediatek/clk-mt6853-video.c
+@@ -29,9 +29,11 @@
+ static void video_gate_off(struct clk_hw *hw)
+ {
+ 	struct video_gate *g = container_of(hw, struct video_gate, hw);
++	u32 status;
+ 
+ 	writel(g->mask, g->base + g->clear);
+-	readl(g->base);
++	if (readl_poll_timeout_atomic(g->base, status, !(status & g->mask), 1, 100))
++		pr_warn_ratelimited("%s: gate close timeout\n", clk_hw_get_name(hw));
+ }
+ 
+ static const struct clk_ops video_gate_ops = {
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6853-cannon.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/platform_device.h>
++
++struct cannon_gate {
++	struct clk_hw hw;
++	void __iomem *status;
++	u32 mask, owned;
++	bool mdp;
++};
++
++/* Preserve gates that were already on at the first acquire. MDP is
++ * accessible only while the caller holds SMI and the MDP power domain.
++ * Never read it from debugfs or the unused-clock sweep.
++ */
++static void gate_off(struct clk_hw *hw)
++{
++	struct cannon_gate *g = container_of(hw, struct cannon_gate, hw);
++	u32 val;
++
++	if (!g->owned)
++		return;
++	writel(g->owned, g->status + (g->mdp ? 4 : 8));
++	if (readl_poll_timeout_atomic(g->status, val,
++				      (val & g->owned) == g->owned, 1, 100))
++		pr_warn_ratelimited("%s: gate close timeout\n", clk_hw_get_name(hw));
++	g->owned = 0;
++}
++
++static int gate_on(struct clk_hw *hw)
++{
++	struct cannon_gate *g = container_of(hw, struct cannon_gate, hw);
++	u32 val;
++
++	g->owned = readl(g->status) & g->mask;
++	if (!g->owned)
++		return 0;
++	writel(g->owned, g->status + (g->mdp ? 8 : 4));
++	if (!readl_poll_timeout_atomic(g->status, val, !(val & g->mask), 1, 1000))
++		return 0;
++	gate_off(hw);
++	return -ETIMEDOUT;
++}
++
++static const struct clk_ops ops = {
++	.enable = gate_on,
++	.disable = gate_off,
++};
++
++static const struct {
++	const char *name;
++	u8 bank;
++	u32 mask;
++} leaves[] = {
++	{ "cannon_i2c5", 0, BIT(0) },
++	{ "cannon_i2c7", 0, BIT(1) },
++	{ "cannon_i2c8", 0, BIT(2) },
++	{ "cannon_i2c9", 0, BIT(3) },
++	{ "cannon_i2c1", 1, BIT(0) },
++	{ "cannon_i2c2", 1, BIT(1) },
++	{ "cannon_i2c4", 1, BIT(2) },
++	{ "cannon_i2c6", 2, BIT(0) },
++	{ "cannon_mdp0", 3, BIT(0) | BIT(1) | GENMASK(11, 6) | BIT(15) | BIT(17) },
++};
++
++static int cannon_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct clk_hw_onecell_data *data;
++	void __iomem *banks[4];
++	int i, ret;
++
++	if (!of_machine_is_compatible("xiaomi,cannon"))
++		return -ENODEV;
++	for (i = 0; i < ARRAY_SIZE(banks); i++) {
++		static const phys_addr_t status[] = {
++			0x11d04e00, 0x11d23e00, 0x11f01e00, 0x1f000100,
++		};
++
++		banks[i] = devm_ioremap(dev, status[i], 12);
++		if (!banks[i])
++			return -ENOMEM;
++	}
++	data = devm_kzalloc(dev, struct_size(data, hws, ARRAY_SIZE(leaves)), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	data->num = ARRAY_SIZE(leaves);
++	for (i = 0; i < data->num; i++) {
++		struct cannon_gate *g;
++		const struct clk_parent_data parent = { .index = leaves[i].bank == 3 };
++		struct clk_init_data init = {
++			.name = leaves[i].name, .ops = &ops,
++			.parent_data = &parent, .num_parents = 1,
++			.flags = CLK_IGNORE_UNUSED,
++		};
++
++		g = devm_kzalloc(dev, sizeof(*g), GFP_KERNEL);
++		if (!g)
++			return -ENOMEM;
++		g->hw.init = &init;
++		g->mask = leaves[i].mask;
++		g->mdp = leaves[i].bank == 3;
++		g->status = banks[leaves[i].bank];
++		ret = devm_clk_hw_register(dev, &g->hw);
++		if (ret)
++			return ret;
++		data->hws[i] = &g->hw;
++	}
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
++}
++
++static const struct of_device_id cannon_match[] = {
++	{ .compatible = "xiaomi,cannon-local-clocks" }, {}
++};
++
++static struct platform_driver cannon_driver = {
++	.probe = cannon_probe,
++	.driver = {
++		.name = "cannon-local-clocks", .of_match_table = cannon_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(cannon_driver);
++
++/* Shared with early CPU voltage control. Keep each successful reference
++ * for the lifetime of the board, including if another lookup fails.
++ * The modem and connectivity inputs remain under firmware control.
++ */
++static int __init cannon_pmic_clocks(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "xiaomi,cannon-local-clocks");
++	const char * const names[] = { "pmic-ap", "pmic-tmr", "spmi" };
++	int i;
++
++	if (!np)
++		return 0;
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		struct clk *clk = of_clk_get_by_name(np, names[i]);
++		int ret = IS_ERR(clk) ? PTR_ERR(clk) : clk_prepare_enable(clk);
++
++		if (ret) {
++			if (!IS_ERR(clk))
++				clk_put(clk);
++			pr_err("cannon: cannot hold %s (%d)\n", names[i], ret);
++		}
++	}
++	of_node_put(np);
++	return 0;
++}
++late_initcall(cannon_pmic_clocks);

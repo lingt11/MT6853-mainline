@@ -10,7 +10,8 @@
 
 struct sensor_bus {
 	struct i2c_adapter adap;
-	void __iomem *io, *wrap, *gpio;
+	void __iomem *io, *gpio;
+	struct clk *leaf;
 	bool amp;
 };
 
@@ -77,9 +78,8 @@ static int sensor_fifo(void __iomem *io, struct i2c_msg *m, int n)
 static int sensor_xfer(struct i2c_adapter *adap, struct i2c_msg *msg, int n)
 {
 	struct sensor_bus *b = i2c_get_adapdata(adap);
-	u32 mask = BIT(0);
 	u32 lines = 3U << (b->amp ? 13 : 3);
-	u32 mode, gated, v;
+	u32 mode;
 	int ret = check_msg(b, msg, n);
 
 	if (ret)
@@ -88,16 +88,11 @@ static int sensor_xfer(struct i2c_adapter *adap, struct i2c_msg *msg, int n)
 	if ((mode & 255) != 0x11 ||
 	    (readl(b->gpio + 0x230) & lines) != lines)
 		return -EBUSY;
-	gated = readl(b->wrap + 0xe00) & mask;
-	if (gated)
-		writel(mask, b->wrap + 0xe04);
-	ret = readl_poll_timeout(b->wrap + 0xe00, v, !(v & mask), 5, 1000);
-	if (!ret)
-		ret = sensor_fifo(b->io, msg, n);
-	if (gated) {
-		writel(mask, b->wrap + 0xe08);
-		readl(b->wrap + 0xe00);
-	}
+	ret = clk_prepare_enable(b->leaf);
+	if (ret)
+		return ret;
+	ret = sensor_fifo(b->io, msg, n);
+	clk_disable_unprepare(b->leaf);
 	return ret;
 }
 
@@ -142,9 +137,12 @@ static int sensor_probe(struct platform_device *pdev)
 	if (IS_ERR(b->io))
 		return PTR_ERR(b->io);
 	b->amp = res->start == 0x11f00000;
-	b->wrap = devm_ioremap(dev, b->amp ? 0x11f01000 : 0x11d23000, 4096);
+
+	ret = cannon_bus_gate(dev, &b->leaf, b->amp ? 7 : 4);
+	if (ret)
+		return ret;
 	b->gpio = devm_ioremap(dev, 0x10005000, 4096);
-	if (!b->wrap || !b->gpio)
+	if (!b->gpio)
 		return -ENOMEM;
 	b->adap.owner = THIS_MODULE;
 	b->adap.algo = &sensor_algo;

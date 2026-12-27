@@ -23,6 +23,8 @@ static int samsung_gate(struct i2c_adapter *ad, u16 addr, bool enable)
 
 static int tg_capture(struct device *dev, struct link_ctx *ctx, u32 expected)
 {
+	struct clk *leaf;
+	int gate_ret;
 	const u32 clocks = BIT(6) | BIT(7) | GENMASK(12, 10);
 	void __iomem *cam, *sv;
 	u32 en, sen, x, y, state, clk, idle;
@@ -38,7 +40,9 @@ static int tg_capture(struct device *dev, struct link_ctx *ctx, u32 expected)
 	if (!sv)
 		return -ENOMEM;
 
-	writel(clocks, cam + 8);
+	gate_ret = cannon_clk_hold(&leaf, CANNON_CAM, 5, 0);
+	if (gate_ret)
+		return gate_ret;
 	if (readl(cam) & clocks)
 		goto gate;
 	en = readl(sv + 0x10);
@@ -97,7 +101,7 @@ restore:
 	    readl(sv + 0x138) != x || readl(sv + 0x13c) != y)
 		ret = -EIO;
 gate:
-	writel(clocks, cam + 4);
+	cannon_clk_drop(leaf);
 	if ((readl(cam) & clocks) != clocks)
 		ret = -EIO;
 	return ret;

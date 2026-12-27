@@ -7,7 +7,6 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include "curve.inc"
-#include "../cannon-clocks.h"
 static struct clk *supply_clk;
 static DEFINE_MUTEX(lock);
 static struct backlight_device *bdev;
@@ -207,7 +206,8 @@ static const struct backlight_ops bl_ops = {
 static void release(void)
 {
 	if (bus) iounmap(bus);
-	if (wrap) iounmap(wrap);
+	if (!IS_ERR_OR_NULL(leaf))
+		clk_put(leaf);
 	cannon_clk_drop(supply_clk);
 	release_mem_region(0x11d01000, 0x1000);
 }
@@ -226,10 +226,14 @@ static int __init start(void)
 		release();
 		return clkret;
 	}
-	wrap = ioremap(0x11d04000, 4096);
+	leaf = cannon_clk_get(CANNON_LOCAL, 1);
+	if (IS_ERR(leaf)) {
+		release();
+		return PTR_ERR(leaf);
+	}
 	bus = ioremap(0x11d01000, 4096);
 	gpio = ioremap(0x10005000, 4096);
-	if (!gpio || !wrap || !bus) {
+	if (!gpio || !bus) {
 		if (gpio) iounmap(gpio);
 		release();
 		return -ENOMEM;

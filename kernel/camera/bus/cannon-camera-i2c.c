@@ -11,7 +11,8 @@
 
 struct cam_bus {
 	struct i2c_adapter adap;
-	void __iomem *io, *wrap, *gpio;
+	void __iomem *io, *gpio;
+	struct clk *leaf;
 	bool power;
 	u8 samsung, scl, gate;
 };
@@ -127,9 +128,8 @@ static int cam_fifo(void __iomem *io, struct i2c_msg *m, int n)
 static int cam_xfer(struct i2c_adapter *adap, struct i2c_msg *msg, int n)
 {
 	struct cam_bus *b = i2c_get_adapdata(adap);
-	u32 mask = BIT(b->gate);
 	u32 lines = 3U << (b->scl % 32);
-	u32 mode, gated, v;
+	u32 mode;
 	int ret = check_msg(b, msg, n);
 
 	if (ret)
@@ -138,16 +138,11 @@ static int cam_xfer(struct i2c_adapter *adap, struct i2c_msg *msg, int n)
 	if ((mode & 255) != 0x11 ||
 	    (readl(b->gpio + 0x200 + 16 * (b->scl / 32)) & lines) != lines)
 		return -EBUSY;
-	gated = readl(b->wrap + 0xe00) & mask;
-	if (gated)
-		writel(mask, b->wrap + 0xe04);
-	ret = readl_poll_timeout(b->wrap + 0xe00, v, !(v & mask), 5, 1000);
-	if (!ret)
-		ret = cam_fifo(b->io, msg, n);
-	if (gated) {
-		writel(mask, b->wrap + 0xe08);
-		readl(b->wrap + 0xe00);
-	}
+	ret = clk_prepare_enable(b->leaf);
+	if (ret)
+		return ret;
+	ret = cam_fifo(b->io, msg, n);
+	clk_disable_unprepare(b->leaf);
 	return ret;
 }
 
@@ -198,15 +193,18 @@ static int cam_probe(struct platform_device *pdev)
 		b->samsung = main ? 0x10 : 0x2d;
 		b->scl = main ? 101 : 105;
 		b->gate = main ? 1 : 2;
-		b->wrap = devm_ioremap(dev, 0x11d23000, 4096);
+
 	} else {
 		b->power = res->start == 0x11d03000;
 		b->scl = b->power ? 141 : 113;
 		b->gate = b->power ? 3 : 2;
-		b->wrap = devm_ioremap(dev, 0x11d04000, 4096);
+
 	}
+	ret = cannon_bus_gate(dev, &b->leaf, b->samsung ? 4 + b->gate : b->gate);
+	if (ret)
+		return ret;
 	b->gpio = devm_ioremap(dev, 0x10005000, 4096);
-	if (!b->wrap || !b->gpio)
+	if (!b->gpio)
 		return -ENOMEM;
 	b->adap.owner = THIS_MODULE;
 	b->adap.algo = &cam_algo;

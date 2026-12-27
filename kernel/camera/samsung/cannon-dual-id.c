@@ -2,6 +2,7 @@
 /* On-demand V4L2 camera capture. */
 #include "../camera.h"
 #include <linux/clk.h>
+#include "../../cannon-clocks.h"
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>

@@ -4,6 +4,7 @@
  * engines use M4U0's single translated 32-bit domain. No display routing.
  */
 #include <linux/ioport.h>
+#include "../cannon-clocks.h"
 #include <linux/highmem.h>
 #include <linux/scatterlist.h>
 #include <linux/dma-mapping.h>
@@ -22,7 +23,8 @@ static struct platform_device *encoder_larb;
 static void __iomem *mdp_base;
 static struct clk *mdp_clk, *mdp_old, *mdp_slow;
 static bool mdp_enabled;
-static u32 mdp_gated, mdp_rport, mdp_wport;
+static struct clk *mdp_leaf;
+static u32 mdp_rport, mdp_wport;
 static bool mdp_wedged, mdp_limits;
 static u32 mdp_ostd_r, mdp_ostd_w, mdp_min_uv;
 static unsigned long mdp_hz;
@@ -60,11 +62,8 @@ static void mdp_close(void)
 		mr(0x2208);
 		mdp_limits = false;
 	}
-	if (mdp_gated) {
-		mw(0x104, mdp_gated);
-		mr(0x100);
-		mdp_gated = 0;
-	}
+	cannon_clk_drop(mdp_leaf);
+	mdp_leaf = NULL;
 	if (mdp_old && clk_is_match(clk_get_parent(mdp_clk), mdp_slow) &&
 	    clk_set_parent(mdp_clk, mdp_old))
 		pr_err("cannon-mdp: cannot restore MDP parent\n");
@@ -164,8 +163,10 @@ static int mdp_start(struct platform_device *larb, struct device *dma_dev)
 	ret = -EIO;
 	if (!mdp_hz || clk_get_rate(mdp_clk) != mdp_hz)
 		goto fail;
-	mdp_gated = mr(0x100) & MDP_GATES;
-	mw(0x108, mdp_gated);
+	ret = cannon_clk_hold(&mdp_leaf, CANNON_LOCAL, 8, mdp_hz);
+	if (ret)
+		goto fail;
+	ret = -EIO;
 	if (mr(0x100) & MDP_GATES)
 		goto fail;
 	mdp_rport = mr(MDP_RPORT);

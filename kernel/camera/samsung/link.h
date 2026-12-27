@@ -113,6 +113,8 @@ undo:
 
 static int ov_open_link(struct device *dev, struct i2c_adapter *ad)
 {
+	struct clk *leaf;
+	int gate_ret;
 	/* Vendor defaults without per-device atag,devinfo trims. */
 	static const struct {
 		u8 off;
@@ -158,7 +160,9 @@ static int ov_open_link(struct device *dev, struct i2c_adapter *ad)
 		goto out;
 	if ((readl(cam) & GENMASK(12, 10)) != GENMASK(12, 10))
 		goto out;
-	writel(BIT(8), cam + 8);
+	gate_ret = cannon_clk_hold(&leaf, CANNON_CAM, 4, 0);
+	if (gate_ret)
+		goto out;
 	if (readl(cam) & BIT(8))
 		goto gate;
 	dev_info(dev, "CSI idle ANA=%08x bias=%08x CSI=%08x\n",
@@ -181,7 +185,7 @@ restore:
 	dev_info(dev, "CSI restored ANA=%08x bias=%08x ret=%d\n",
 		 readl(a), readl(a + 0x20), ret);
 gate:
-	writel(BIT(8), cam + 4);
+	cannon_clk_drop(leaf);
 	if (!(readl(cam) & BIT(8)))
 		ret = -EIO;
 out:

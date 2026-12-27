@@ -185,13 +185,13 @@
   interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
   clock-frequency = <13000000>;
  };
- clk26m: clock-26m { compatible = "fixed-clock"; #clock-cells = <0>; clock-frequency = <26000000>; clock-output-names = "clk26m"; };
+ clk26m: clock-26m { phandle = <0xe>; compatible = "fixed-clock"; #clock-cells = <0>; clock-frequency = <26000000>; clock-output-names = "clk26m"; };
  uart0: serial@11002000 {
   status = "disabled";
   compatible = "mediatek,mt6577-uart";
   reg = <0 0x11002000 0 0x1000>;
   interrupts = <0 109 4>;
-  clocks = <&clk26m>, <&clk26m>;
+  clocks = <&topckgen 21>, <&infracfg 20>;
   clock-names = "baud", "bus";
  };
  tphy@11e40000 {
@@ -329,6 +329,7 @@
  };
 
 	topckgen: syscon@10000000 {
+		phandle = <0x10>;
 		compatible = "mediatek,mt8192-topckgen", "syscon";
 		reg = <0 0x10000000 0 0x1000>;
 		#clock-cells = <1>;
@@ -341,6 +342,7 @@
 	};
 
 	infracfg: syscon@10001000 {
+		phandle = <0xf>;
 		compatible = "mediatek,mt8192-infracfg", "syscon";
 		reg = <0 0x10001000 0 0x1000>;
 		#clock-cells = <1>;
@@ -590,7 +592,7 @@
 		reg = <0 0x14003000 0 0x1000>;
 		mediatek,larb-id = <0>;
 		mediatek,smi = <&smi_common>;
-		clocks = <&clk26m>, <&clk26m>;
+		clocks = <&mmsys 17>, <&mmsys 11>;
 		clock-names = "apb", "smi";
 		power-domains = <&disp_pm 0>;
 	};
@@ -600,7 +602,7 @@
 		reg = <0 0x14004000 0 0x1000>;
 		mediatek,larb-id = <1>;
 		mediatek,smi = <&smi_common>;
-		clocks = <&clk26m>, <&clk26m>;
+		clocks = <&mmsys 17>, <&mmsys 11>;
 		clock-names = "apb", "smi";
 		power-domains = <&disp_pm 0>;
 	};
@@ -699,6 +701,14 @@
 		clock-names = "main", "mm";
 	};
 
+
+	cannon-clocks {
+		compatible = "xiaomi,cannon-local-clocks";
+		#clock-cells = <1>;
+		clocks = <&topckgen 36>, <&topckgen 5>, <&infracfg 1>,
+			 <&infracfg 0>, <&topckgen 56>;
+		clock-names = "i2c", "mdp", "pmic-ap", "pmic-tmr", "spmi";
+	};
 
 };
 

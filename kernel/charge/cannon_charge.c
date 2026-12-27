@@ -7,21 +7,21 @@
 #include <linux/delay.h>
 #include "../cannon-clocks.h"
 static struct clk *supply_clk;
-static void __iomem *wrap, *bus;
-static bool gated;
+static void __iomem *bus;
+static struct clk *leaf;
+static bool opened;
 static int bus_open(void)
 {
-	u32 v;
-	gated = readl(wrap + 0xe00) & 1;
-	if (gated)
-		writel(1, wrap + 0xe04);
-	return readl_poll_timeout(wrap + 0xe00, v, !(v & 1), 5, 1000);
+	int ret = clk_prepare_enable(leaf);
+
+	opened = !ret;
+	return ret;
 }
 static void bus_close(void)
 {
-	if (gated) {
-		writel(1, wrap + 0xe08);
-		readl(wrap + 0xe00);
+	if (opened) {
+		clk_disable_unprepare(leaf);
+		opened = false;
 	}
 }
 #include "pio.inc"
@@ -42,8 +42,8 @@ static void cleanup(void)
 	if (fled_ready)
 		device_remove_groups(parent, fled_groups);
 	stop_guard();
-	if (wrap)
-		iounmap(wrap);
+	if (!IS_ERR_OR_NULL(leaf))
+		clk_put(leaf);
 	if (bus)
 		iounmap(bus);
 	cannon_clk_drop(supply_clk);
@@ -66,10 +66,14 @@ static int __init start(void)
 		cleanup();
 		return clkret;
 	}
-	wrap = ioremap(0x11d04000, 0x1000);
+	leaf = cannon_clk_get(CANNON_LOCAL, 0);
+	if (IS_ERR(leaf)) {
+		cleanup();
+		return PTR_ERR(leaf);
+	}
 	bus = ioremap(0x11d00000, 0x1000);
 	gpio = ioremap(0x10005000, 0x1000);
-	if (!wrap || !bus || !gpio) {
+	if (!bus || !gpio) {
 		if (gpio)
 			iounmap(gpio);
 		cleanup();
@@ -77,7 +81,6 @@ static int __init start(void)
 	}
 	pins = (readl(gpio + 0x3d0) >> 12) & 255;
 	iounmap(gpio);
-	pr_info("cannon-chg: pins=%02x gate=%x\n", pins, readl(wrap + 0xe00));
 	ret = bus_open();
 	if (!ret) {
 		pr_info("cannon-chg: start=%x mask=%x irq=%x ctrl=%x timing=%x lt=%x hs=%x div=%x io=%x fifo=%x\n",

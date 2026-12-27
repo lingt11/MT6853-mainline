@@ -5,21 +5,22 @@
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/delay.h>
-static void __iomem *wrap, *bus;
-static bool gated;
+#include "../cannon-clocks.h"
+static void __iomem *bus;
+static struct clk *leaf;
+static bool opened;
 static int bus_open(void)
 {
-	u32 v;
-	gated = readl(wrap + 0xe00) & 2;
-	if (gated)
-		writel(2, wrap + 0xe04);
-	return readl_poll_timeout(wrap + 0xe00, v, !(v & 2), 5, 1000);
+	int ret = clk_prepare_enable(leaf);
+
+	opened = !ret;
+	return ret;
 }
 static void bus_close(void)
 {
-	if (gated) {
-		writel(2, wrap + 0xe08);
-		readl(wrap + 0xe00);
+	if (opened) {
+		clk_disable_unprepare(leaf);
+		opened = false;
 	}
 }
 #include "pio.inc"
