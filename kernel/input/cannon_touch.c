@@ -18,6 +18,8 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/interrupt.h>
+#include <linux/irqdomain.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/jiffies.h>
@@ -419,10 +421,55 @@ static void touch_handle_report(const u8 *rx)
 static void touch_poll_work(struct work_struct *w);
 static DECLARE_DELAYED_WORK(touch_poll_dw, touch_poll_work);
 
+/* GPIO14 stays in input mode while SPI4 is idle. The pinctrl driver
+ * owns the mapping and the chained EINT controller. */
+static unsigned int touch_irq;
+static atomic_t edge_pending = ATOMIC_INIT(0);
+static bool irq_monitor;
+static bool use_irq = true;
+module_param(use_irq, bool, 0444);
+module_param(irq_monitor, bool, 0444);
+
+static irqreturn_t touch_edge(int irq, void *data)
+{
+	atomic_set(&edge_pending, 1);
+	mod_delayed_work(system_freezable_wq, &touch_poll_dw, 0);
+	return IRQ_HANDLED;
+}
+
+static void touch_request_irq(void)
+{
+	struct device_node *np;
+	struct irq_domain *domain;
+	unsigned int irq;
+
+	if (!use_irq)
+		return;
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-pinctrl");
+	if (!np)
+		return;
+	domain = irq_find_host(np);
+	of_node_put(np);
+	if (!domain)
+		return;
+	irq = irq_find_mapping(domain, 14);
+	if (irq && !request_irq(irq, touch_edge, IRQF_TRIGGER_FALLING,
+				"cannon-touch", touch_input))
+		touch_irq = irq;
+}
+
 static void touch_poll_work(struct work_struct *w)
 {
+	bool edge = atomic_xchg(&edge_pending, 0);
 	u32 di = readl(gpio + 0x200);
-	bool irq_ready = !((di >> 14) & 1);
+	bool irq_ready = !(di & BIT(14));
+	unsigned int delay;
+
+	/* Keep polling until an edge actually delivers a valid report.
+	 * Return to polling if the idle watchdog finds a missed assertion. */
+	if (irq_ready && !edge && !touch_active &&
+	    time_after_eq(jiffies, touch_until))
+		WRITE_ONCE(irq_monitor, false);
 
 	/*
 	 * The command interrupt is not always raised for the final release
@@ -431,7 +478,7 @@ static void touch_poll_work(struct work_struct *w)
 	 * reads without a valid data packet; only the interrupt path treats a
 	 * bad CRC as a forced release.
 	 */
-	if (irq_ready || touch_active) {
+	if (edge || irq_ready || touch_active) {
 		u8 zeros[TOUCH_RX_LEN] = { 0 };
 		u8 rx[TOUCH_RX_LEN] = { 0 };
 		u16 crc;
@@ -448,17 +495,20 @@ static void touch_poll_work(struct work_struct *w)
 			if (irq_ready && touch_active)
 				touch_report_release_all();
 		} else if ((rx[0] & 0xf0) == 0x90) {
+			if (edge)
+				WRITE_ONCE(irq_monitor, true);
 			touch_handle_report(rx);
 		} else if (debug && irq_ready) {
 			pr_info("bad touch hdr %02x %02x\n", rx[0], rx[1]);
 		}
 	}
-	/* Keep full scan rate through release and closely spaced taps.
-	 * GPIO14 is polled, so never defer the first contact indefinitely. */
+	/* An edge queued during SPI must take precedence over this timer. */
 	polls++;
+	delay = READ_ONCE(irq_monitor) ? 120 : 16;
+	if (touch_active || time_before(jiffies, touch_until))
+		delay = 4;
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw,
-			   msecs_to_jiffies(touch_active ||
-					    time_before(jiffies, touch_until) ? 4 : 16));
+			   msecs_to_jiffies(delay));
 }
 
 static void touch_hw_unmap(void)
@@ -582,6 +632,7 @@ static int __init cannon_touch_init(void)
 		goto unmap;
 
 	touch_until = jiffies + msecs_to_jiffies(160);
+	touch_request_irq();
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw, msecs_to_jiffies(4));
 	pr_info("FT8719 ready (fw %u bytes)\n", focaltech_fw_len);
 	return 0;
@@ -596,6 +647,8 @@ free_input:
 
 static void __exit cannon_touch_exit(void)
 {
+	if (touch_irq)
+		free_irq(touch_irq, touch_input);
 	cancel_delayed_work_sync(&touch_poll_dw);
 	if (touch_input) {
 		input_unregister_device(touch_input);
