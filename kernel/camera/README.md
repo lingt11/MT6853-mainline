@@ -27,10 +27,12 @@ NV12 队列为 HEVC 末尾色度行预留空间。有效尺寸和 bytesused 保�
 
 在 cam-pm.patch 和 [mt6853-video.patch](../video/mt6853-video.patch) 之后应用 [isp-pm.patch](isp-pm.patch)，将 [isp-pm.dtsi](isp-pm.dtsi) 合入同一设备树。ISP 和 ISP2 对应显示域的子域 4 和 5。两组门控都使用 img1_sel 作为父时钟，ISP2 的电源时钟使用 img2_sel。ISP 使用 MM_2 两步总线保护，ISP2 只操作 SRAM 隔离。电源域默认关闭。
 
-在相机和视频 SMI 补丁之后应用 [dip-smi.patch](isp/dip-smi.patch)，应用 [GCE 补丁](isp/gce.patch)，启用 `CONFIG_MTK_CMDQ_MBOX=m` 和 `CONFIG_MTK_CMDQ=m` 并构建内核及模块。最后合入 [dip.dtsi](isp/dip.dtsi)，保留已有的显示、相机和视频 LARB 列表。使用下列命令单独构建 DIP 模块。
+在相机和视频 SMI 补丁之后应用 [dip-smi.patch](isp/dip-smi.patch)。保留基础配置中的内置 DRM 和 MMSYS，关闭内核树中的 `CONFIG_MTK_CMDQ_MBOX` 和 `CONFIG_MTK_CMDQ`。将 CMDQ 配成模块会使 MMSYS 和显示驱动也变成模块。合入 [dip.dtsi](isp/dip.dtsi) 时保留已有的显示、相机和视频 LARB 列表。已有动态 GCE 设备树覆盖层的系统应避免重复注册邮箱节点。
+
+从仓库根目录运行以下命令。`KDIR` 指向已编译的完整内核源码树，输出目录须不存在。脚本仅在输出目录中应用 [GCE 补丁](isp/gce.patch)，将 `cannon_gce.ko`、`cannon_cmdq.ko` 和 `cannon_dip.ko` 一起构建。安装时三个模块须配套使用。
 
 ```sh
-make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
+kernel/camera/isp/build.sh "$KDIR" "$PWD/cannon-isp-build"
 ```
 
 ### 主摄和前摄实时 ISP
