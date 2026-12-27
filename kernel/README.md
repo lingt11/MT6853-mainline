@@ -4,7 +4,7 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[外围时钟补丁](idle-gates.patch) 和 [UFS 空闲门控补丁](ufs-idle.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
 
 MT6853 的 UFS 驱动按 Auto-Hibern8 定时器向上取整到毫秒，再加 5 毫秒设置时钟门控延迟。当前设备的链路定时器为 1 毫秒，门控延迟配置为 6 毫秒，实际执行受内核时钟节拍和工作队列调度影响。未启用自动链路休眠时保留 10 毫秒默认值。
 
@@ -44,3 +44,9 @@ bash kernel/gpu/build-modules.sh "$KDIR"
 - CPU PMUv3 和 DynamIQ DSU 使用 Linux perf 子系统。按 `/sys/bus/event_source/devices/` 中的设备名和事件列表选择计数器。DSU 统计整个共享单元，不能按单个进程归因。
 - 四个相机各自提供一个固定的 V4L2 输入，索引为 0。使用 `VIDIOC_ENUMINPUT` 获取名称，读取 `V4L2_CID_CAMERA_ORIENTATION` 区分前后摄，通过 `V4L2_EVENT_CTRL` 订阅控制变化。选择不同镜头时打开相应的视频节点。
 - `/sys/class/power_supply/battery/power_now` 和 battery 对应的 hwmon `power1_input` 以微瓦表示电池端净功率。驱动按相邻采样的电压和电流计算，正值表示充入，负值表示放电。插电时该值不代表整机输入功率。
+
+## 看门狗状态
+
+通过 `/sys/class/watchdog/watchdog0/` 的 `identity`、`state`、`timeout`、`bootstatus` 和 `nowayout` 属性查询硬件看门狗，无需打开设备文件。启用这些只读属性不会自动启动看门狗。直接打开 `/dev/watchdog0` 可能开始倒计时，需要由负责定时喂狗的程序管理。
+
+Cannon 的 DSI 管线串联 OVL0_2L 和 OVL0，只有前者向 DRM 报告垂直同步。显示同步补丁关闭下游 OVL0 遗留的帧完成中断，保留两级图层处理。面板模式、像素时钟和翻页接口不变。

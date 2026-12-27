@@ -2,6 +2,7 @@
 #include <linux/vmalloc.h>
 #include <media/videobuf2-vmalloc.h>
 #include <media/videobuf2-v4l2.h>
+#include <media/media-device.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-ioctl.h>
@@ -11,6 +12,9 @@
 
 struct cannon_node {
 	struct v4l2_device v4l;
+	struct media_device media;
+	struct media_entity sensor, receiver;
+	struct media_pad sensor_pad, rx_pads[2], capture_pad;
 	struct video_device vdev;
 	struct platform_device *pdev;
 	struct v4l2_pix_format pix;
@@ -26,6 +30,7 @@ struct cannon_node {
 	bool rear, wide, macro;
 	u32 reads;
 };
+#include "topology.h"
 #include "selection.h"
 static DEFINE_MUTEX(camera_lock);
 
@@ -35,7 +40,7 @@ static int cannon_query(struct file *file, void *priv, struct v4l2_capability *c
 
 	strscpy(cap->driver, "cannon-samsung", sizeof(cap->driver));
 	strscpy(cap->card, n->vdev.name, sizeof(cap->card));
-	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", n->macro ? "cannon-macro" : n->wide ? "cannon-wide" : n->rear ? "cannon-rear" : "cannon-front");
+	strscpy(cap->bus_info, n->media.bus_info, sizeof(cap->bus_info));
 	return 0;
 }
 
@@ -251,6 +256,7 @@ static void release_node(struct v4l2_device *v)
 {
 	struct cannon_node *n = container_of(v, struct cannon_node, v4l);
 
+	cannon_graph_cleanup(n);
 	if (scene)
 		v4l2_ctrl_handler_free(&n->ctrls);
 	kfree(n);
@@ -300,6 +306,10 @@ static int probe_cam(struct platform_device *pdev)
 		kfree(n);
 		return ret;
 	}
+	n->media.dev = &pdev->dev;
+	snprintf(n->media.bus_info, sizeof(n->media.bus_info), "platform:%s",
+		 macro ? "cannon-macro" : wide ? "cannon-wide" : main ? "cannon-rear" : "cannon-front");
+	media_device_init(&n->media);
 	if (scene) {
 		struct v4l2_ctrl *orientation;
 
@@ -354,11 +364,22 @@ static int probe_cam(struct platform_device *pdev)
 	snprintf(n->vdev.name, sizeof(n->vdev.name), "Cannon %s %s",
 		 macro ? "HI259 Macro" : wide ? "OV8856 Wide" : main ? "GM1ST" : "3L6", "live");
 	video_set_drvdata(&n->vdev, n);
-	ret = hd_frames ? hd_init(n) : 0;
+	ret = cannon_graph_init(n);
+	if (!ret && hd_frames)
+		ret = hd_init(n);
 	if (!ret) {
 		ret = video_register_device(&n->vdev, VFL_TYPE_VIDEO, macro ? 5 : wide ? 4 : -1);
 		if (ret && hd_frames)
 			vb2_queue_release(&n->queue);
+		if (!ret) {
+			ret = cannon_graph_publish(n);
+			if (ret) {
+				if (hd_frames)
+					vb2_video_unregister_device(&n->vdev);
+				else
+					video_unregister_device(&n->vdev);
+			}
+		}
 	}
 	if (ret) {
 		v4l2_device_unregister(&n->v4l);
@@ -382,6 +403,7 @@ static void remove_cam(struct platform_device *pdev)
 	mutex_lock(&camera_lock);
 	n->pdev = NULL;
 	mutex_unlock(&camera_lock);
+	media_device_unregister(&n->media);
 	v4l2_device_unregister(v);
 	v4l2_device_put(v);
 }

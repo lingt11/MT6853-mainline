@@ -1,0 +1,52 @@
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -154,10 +154,12 @@
+ 
+ /*
+  * struct mtk_disp_ovl - DISP_OVL driver structure
++ * @secondary: downstream overlay sharing another vblank source
+  * @crtc: associated crtc to report vblank events to
+  * @data: platform data
+  */
+ struct mtk_disp_ovl {
++	bool secondary;
+ 	struct drm_crtc			*crtc;
+ 	struct clk			*clk;
+ 	void __iomem			*regs;
+@@ -171,6 +173,15 @@
+ {
+ 	struct mtk_disp_ovl *priv = dev_id;
+ 
++	/* Only the first overlay is the CRTC vblank source on Cannon.
++	 * A pending bootloader IRQ can arrive before the first modeset.
++	 */
++	if (priv->secondary) {
++		writel(0, priv->regs + DISP_REG_OVL_INTEN);
++		writel(0, priv->regs + DISP_REG_OVL_INTSTA);
++		return IRQ_HANDLED;
++	}
++
+ 	/* Clear frame completion interrupt */
+ 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+ 
+@@ -260,6 +271,12 @@
+ void mtk_ovl_start(struct device *dev)
+ {
+ 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
++
++	/* OVL0_2L drives vblank. Do not inherit a second frame IRQ on OVL0. */
++	if (ovl->secondary) {
++		writel(0, ovl->regs + DISP_REG_OVL_INTEN);
++		writel(0, ovl->regs + DISP_REG_OVL_INTSTA);
++	}
+ 
+ 	if (ovl->data->smi_id_en) {
+ 		unsigned int reg;
+@@ -635,6 +652,7 @@
+ #endif
+ 
+ 	priv->data = of_device_get_match_data(dev);
++	priv->secondary = of_device_is_compatible(dev->of_node, "mediatek,mt6853-disp-ovl");
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,

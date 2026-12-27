@@ -142,3 +142,9 @@ IMGI 和 IMG3O 格式字段分别位于 0x1050 的位 4–0 和 0x1054 的位 16
 在设置格式之后、分配缓冲区之前，用 `VIDIOC_G_SELECTION` 查询 `CROP_BOUNDS`、`CROP_DEFAULT` 和 `CROP`。主摄 4K 允许通过 `VIDIOC_S_SELECTION` 在 4000×3000 输入上平移固定的 3840×2160 窗口。横向为 0 至 160，按 16 像素向下对齐。纵向为 0 至 840，按 2 行向下对齐。以返回的矩形为准。其他模式的取景框固定，重新设置格式会恢复默认取景框。
 
 同步更新 cannon_camera 和 cannon_dip，确保硬件直通、测光与软件转换使用同一取景框。主摄软件短闪见 [MT6360](../charge/FLASH.md)。
+
+## Media Controller
+
+每颗相机注册一个独立的 `/dev/mediaN`，通过 `media-ctl -d /dev/mediaN -p` 查看固定的传感器、SENINF / CAMSV 接收端及对应视频节点。按 model 或与 V4L2 一致的 bus_info 匹配，不依赖设备编号。两条数据链路均为 enabled 和 immutable。
+
+拓扑描述每颗相机的逻辑路径。实际接收资源仍由驱动分时使用，不能据此判断四路可同时采集。格式、取景和流控制仍在 `/dev/videoN` 完成。驱动没有开放独立的传感器子设备控制或可编程 ISP 路由。
