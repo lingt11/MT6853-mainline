@@ -5,6 +5,7 @@
  * module reference and serializes the entire stream with camera_lock.
  */
 struct vb2_buffer;
+int cannon_dip_balance(u32 red, u32 blue);
 struct cannon_dip_ops {
 	int (*begin)(bool rear, bool nv12);
 	int (*convert)(const u8 *src, size_t bytes, u8 *dst, size_t capacity);
@@ -13,6 +14,6 @@ struct cannon_dip_ops {
 };
 extern const struct cannon_dip_ops cannon_dip_hd, cannon_dip_uhd;
 /* A synchronously leased CAMSV slot, never a user address. */
-int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
-		     struct vb2_buffer *vb, u32 width);
+int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
+		     struct vb2_buffer *vb, u32 width, u32 *hist);
 #endif

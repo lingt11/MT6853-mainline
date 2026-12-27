@@ -14,7 +14,7 @@ struct cannon_node {
 	struct platform_device *pdev;
 	struct v4l2_pix_format pix;
 	struct v4l2_ctrl_handler ctrls;
-	struct v4l2_ctrl *exposure, *gain, *ae, *af, *focus;
+	struct v4l2_ctrl *exposure, *gain, *ae, *af, *focus, *awb, *red, *blue;
 	struct vb2_queue queue;
 	struct mutex queue_lock, read_lock;
 	struct list_head queued;
@@ -263,8 +263,13 @@ static int probe_cam(struct platform_device *pdev)
 		return ret;
 	}
 	if (scene) {
-		v4l2_ctrl_handler_init(&n->ctrls, 5);
-		if (hd_frames && !wide)
+		v4l2_ctrl_handler_init(&n->ctrls, 8);
+		if (standard && hd_frames) {
+			n->awb = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_AUTO_WHITE_BALANCE, 0, 1, 1, 1);
+			n->red = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_RED_BALANCE, 128, 512, 1, 256);
+			n->blue = v4l2_ctrl_new_std(&n->ctrls, NULL, V4L2_CID_BLUE_BALANCE, 128, 512, 1, 256);
+		}
+		if (hd_frames && (!wide || standard))
 			n->ae = v4l2_ctrl_new_std_menu(&n->ctrls, NULL, V4L2_CID_EXPOSURE_AUTO,
 				V4L2_EXPOSURE_MANUAL, 0, auto_exposure ?
 				V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL);

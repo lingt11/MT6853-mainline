@@ -43,11 +43,11 @@ static int lens_meter(struct i2c_adapter *ad, int frame)
 		lens.weak = 0;
 		lens.automatic = true;
 		lens.peak = 0;
-		lens.best = 448;
+		lens.best = factory_af ? infinity_code : 448;
 		lens.step = 60;
-		lens.end = 800;
+		lens.end = lens.near;
 		lens.next = max(frame + 3, 15);
-		return lens_move(ad, 320);
+		return lens_move(ad, lens.far);
 	}
 	if (!lens.step || frame < lens.next)
 		return 0;
@@ -63,8 +63,8 @@ static int lens_meter(struct i2c_adapter *ad, int frame)
 		return lens_move(ad, pos);
 	if (lens.step == 60) {
 		lens.step = 15;
-		lens.end = min(800, lens.best + 45);
-		return lens_move(ad, max(320, lens.best - 45));
+		lens.end = min(lens.near, lens.best + 45);
+		return lens_move(ad, max(lens.far, lens.best - 45));
 	}
 	lens.step = 0;
 	lens.next = frame + 30;

@@ -3,6 +3,30 @@
  * Only the leased, domain-checked CAMSV path can bypass IMGI staging.
  */
 #include "dip-mdp.h"
+
+/* Scale the two chromatic rows of the signed Q9 demosaic correction.
+ * The common pre-DM attenuation and green row remain unchanged. */
+int cannon_dip_balance(u32 red, u32 blue)
+{
+	guard(mutex)(&dip_lock);
+	if (!stream || stream->failed || stream->quarantined || !dip_idle(stream))
+		return -EBUSY;
+	if (red < 128 || red > 512 || blue < 128 || blue > 512)
+		return -ERANGE;
+	for (int i = 0; i + 5 < ARRAY_SIZE(stream->regs); i++) {
+		if (stream->regs[i].offset != 0x3040)
+			continue;
+		stream->regs[i].value = ((-4U * red & 0x1fff) << 16) | (6 * red);
+		stream->regs[i+4].value = (-4U * blue & 0x1fff) << 16;
+		stream->regs[i+5].value = 6 * blue;
+		for (int j = 0; j < 6; j++)
+			stream->cq->ccm[j] = cpu_to_le32(stream->regs[i+j].value);
+		return 0;
+	}
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(cannon_dip_balance);
+
 #define HD_RAW_STRIDE (2 * HD_HALF * 5 / 4)
 #define HD_Y_STRIDE (2 * HD_HALF)
 #define HD_Y_SIZE (HD_Y_STRIDE * CRZO_HEIGHT)
@@ -93,7 +117,7 @@ static void dip_store_work(struct work_struct *work)
 
 	if (s->blit) {
 		s->err = s->blit->strip(s->packed + s->skip * CRZO_PITCH, s->blit->dst, s->x, s->crop,
-				       s->blit->width, s->top);
+				       s->blit->width, s->top, s->blit->hist);
 		return;
 	}
 	crzo_store(s->dip, s->plane, s->dst, s->x, s->nv12, 3840, 2160,
@@ -217,18 +241,18 @@ static int dip_blit(void *src, const struct cannon_blit *blit)
 
 static int dip_nv12(const u8 *src, size_t bytes, struct vb2_buffer *vb)
 {
-	typeof(&cannon_camera_mdp) run;
+	typeof(&cannon_camera_hist) run;
 	int ret;
 
 	guard(mutex)(&dip_lock);
 	if (!stream || !stream_nv12 || stream->quarantined || stream->failed ||
 	    !src || !vb || bytes != 4800U * 2160 || stream->layout.plane[0].rows != 2160)
 		return -EINVAL;
-	run = symbol_get(cannon_camera_mdp);
+	run = symbol_get(cannon_camera_hist);
 	if (!run)
 		return -ENODEV;
-	ret = run(stream->dev, vb, dip_blit, (void *)src, 3840, 0);
-	symbol_put(cannon_camera_mdp);
+	ret = run(stream->dev, vb, dip_blit, (void *)src, 3840, 0, NULL);
+	symbol_put(cannon_camera_hist);
 	if (ret == -EHWPOISON)
 		dip_quarantine(stream, ret);
 	return ret;
@@ -241,10 +265,10 @@ module_param(camsv_direct_frames, ulong, 0444);
  * CAMSV slot until the final DIP event and LARB drain, including on
  * fallback. Leave both domains pinned if hardware cannot be stopped.
  */
-int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
-		     struct vb2_buffer *vb, u32 width)
+int cannon_camera_metered(struct device *owner, dma_addr_t dma, size_t capacity,
+		     struct vb2_buffer *vb, u32 width, u32 *hist)
 {
-	typeof(&cannon_camera_mdp) run;
+	typeof(&cannon_camera_hist) run;
 	struct dip_crzo_tile *tile;
 	struct cannon_dip *dip;
 	struct iommu_domain *domain;
@@ -275,7 +299,7 @@ int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
 			return -ENOMEM;
 		memset(dip->cam2.cpu + pixels * 3 / 2, 0xa5, SZ_64K);
 	}
-	run = symbol_get(cannon_camera_mdp);
+	run = symbol_get(cannon_camera_hist);
 	if (!run)
 		return -ENODEV;
 	tile = (void *)dip->tiles;
@@ -287,8 +311,8 @@ int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
 	dip->regs[4].value = (stride & ~DIP_FIELD) | pitch;
 	dip->cq->planes[0].stride = cpu_to_le32(dip->regs[4].value);
 	dip->camsv = true;
-	ret = run(dip->dev, vb, dip_blit, NULL, width, aux ? dip->cam2.dma : 0);
-	symbol_put(cannon_camera_mdp);
+	ret = run(dip->dev, vb, dip_blit, NULL, width, aux ? dip->cam2.dma : 0, hist);
+	symbol_put(cannon_camera_hist);
 	if (ret == -EHWPOISON || dip->quarantined || !dip_idle(dip) ||
 	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2)) {
 		dip_quarantine(dip, -EIO);
@@ -315,7 +339,7 @@ int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
 		camsv_direct_frames++;
 	return ret;
 }
-EXPORT_SYMBOL_GPL(cannon_camera_camsv);
+EXPORT_SYMBOL_GPL(cannon_camera_metered);
 
 static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 {

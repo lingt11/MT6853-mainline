@@ -14,7 +14,7 @@ static int lens_read(struct i2c_adapter *ad, u8 reg)
 /* Serialized by camera_lock. DW9800W on the rear module only. */
 static struct {
 	bool active, automatic;
-	int pos, best, next, end, step, weak;
+	int pos, best, next, end, step, weak, far, near;
 	u32 peak;
 } lens;
 
@@ -58,7 +58,13 @@ static int lens_start(struct i2c_adapter *ad)
 	if (lens_write(ad, 2, 2) || lens_write(ad, 6, 0x40) || lens_write(ad, 7, 0x60))
 		return -EIO;
 	usleep_range(100, 200);
-	return lens_move(ad, 448);
+	lens.far = 320;
+	lens.near = 800;
+	if (factory_af) {
+		lens.far = max(320, infinity_code - 40);
+		lens.near = min(800, macro_code + 40);
+	}
+	return lens_move(ad, factory_af ? infinity_code : 448);
 }
 
 static int lens_stop(struct i2c_adapter *ad)

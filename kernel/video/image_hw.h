@@ -515,7 +515,7 @@ module_param(camera_nv12_frames, ulong, 0444);
  * uses separate, full-width Y and UV strides. Two 320px transactions
  * stay inside the MDP line store. FHD uses two rows of tiles.
  */
-static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, u32 top)
+static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, u32 top, u32 *hist)
 {
 	const bool aux = cam2_width(width);
 	const u32 step = aux ? 544 : 640;
@@ -554,7 +554,21 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, 
 			.offset = 2 * (crop + i), .fetch = wh, .roi = wh,
 		};
 
+		/* MT6853 TDSHP ADL uses 17 weighted luma bins per strip.
+		 * Reset the write bank only while the engine is idle. */
+		if (hist) {
+			mmask(0xc100, 4, 0);
+			for (int j = 0; j < 17; j++)
+				mw(0xc200 + 4 * j, 0);
+		}
 		ret = image_strip(&s, top * width + x + i, top / 2 * width + x + i, h);
+		if (hist) {
+			/* The read bank skips 0xc088. Do not read a busy engine. */
+			if (!ret)
+				for (int j = 0; j < 17; j++)
+					hist[j] += mr(0xc06c + 4 * (j + (j >= 7)));
+			mmask(0xc100, 4, 4);
+		}
 		if (ret)
 			break;
 	}
@@ -572,12 +586,13 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, 
  * or changing VENC ownership. The producer joins its worker before
  * returning, including on partial frame errors.
  */
-int cannon_camera_mdp(struct device *dev, struct vb2_buffer *vb,
-		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width, dma_addr_t intermediate)
+int cannon_camera_hist(struct device *dev, struct vb2_buffer *vb,
+		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width, dma_addr_t intermediate,
+		    u32 *hist)
 {
 	const bool aux = cam2_width(width);
 	const u32 bytes = aux ? 1280 * 720 * 3 / 2 : width * (width * 9 / 16) * 3 / 2;
-	struct cannon_blit b = { .strip = camera_strip, .width = width };
+	struct cannon_blit b = { .strip = camera_strip, .width = width, .hist = hist };
 	struct image_map wr = {};
 	struct device_node *np;
 	struct platform_device *larb;
@@ -637,4 +652,4 @@ unmap:
 		camera_nv12_frames++;
 	return ret;
 }
-EXPORT_SYMBOL_GPL(cannon_camera_mdp);
+EXPORT_SYMBOL_GPL(cannon_camera_hist);

@@ -1,0 +1,71 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* One active camera. Each DMA lease is held through the metering pass. */
+static u32 bins[17], red_q8, blue_q8;
+static unsigned long hist_frames, wb_updates, exposure_updates;
+module_param(hist_frames, ulong, 0444);
+module_param(wb_updates, ulong, 0444);
+module_param(exposure_updates, ulong, 0444);
+
+static bool hw_meter(u32 *mean, u32 *clipped)
+{
+	u32 width = source->wide ? (source->macro ? 1600 : 1632) : source->pix.width;
+	u32 total = 0;
+	u64 sum = 0;
+
+	for (int i = 0; i < ARRAY_SIZE(bins); i++) {
+		total += bins[i];
+		sum += (u64)i * bins[i];
+	}
+	if (total != width * (width * 9 / 16) * 16)
+		return false;
+	*mean = div_u64(sum * 16, total);
+	*clipped = div_u64(4800ULL * bins[16], total);
+	hist_frames++;
+	return true;
+}
+
+static void balance(u32 r, u32 g, u32 b, u32 valid)
+{
+	typeof(&cannon_dip_balance) set;
+	u32 red = red_q8, blue = blue_q8;
+
+	if (!source->awb || !isp_ops)
+		return;
+	if (!v4l2_ctrl_g_ctrl(source->awb)) {
+		red = v4l2_ctrl_g_ctrl(source->red);
+		blue = v4l2_ctrl_g_ctrl(source->blue);
+	} else if (valid >= 240) {
+		red = (3 * red + clamp(256 * g / r, 128U, 512U) + 2) / 4;
+		blue = (3 * blue + clamp(256 * g / b, 128U, 512U) + 2) / 4;
+	}
+	set = symbol_get(cannon_dip_balance);
+	if (set) {
+		if (!set(red, blue)) {
+			red_q8 = red;
+			blue_q8 = blue;
+			wb_updates++;
+		}
+		symbol_put(cannon_dip_balance);
+	}
+}
+
+static int cam2_exposure(struct i2c_adapter *ad, u32 lines, u32 gain)
+{
+	int ret;
+
+	if (!source->macro) {
+		ret = ofilm_exposure(ad, lines, gain, write_byte);
+		if (!ret && (get_id(ad, 0x36, 0x3501) != lines << 4 ||
+			     get_id(ad, 0x36, 0x3508) != gain))
+			ret = -EIO;
+		return ret;
+	}
+	/* HI259 page 20, release group hold even on a failed write. */
+	ret = macro_write(ad, 3, 0) ?: macro_write(ad, 0x1f, 1) ?:
+	      macro_write(ad, 3, 0x20) ?: macro_write(ad, 0x22, lines >> 8) ?:
+	      macro_write(ad, 0x23, lines & 255) ?: macro_write(ad, 0x60, 16384 / gain - 17) ?:
+	      macro_write(ad, 0x61, 0);
+	if (macro_write(ad, 3, 0) || macro_write(ad, 0x1f, 0))
+		return -EIO;
+	return ret;
+}

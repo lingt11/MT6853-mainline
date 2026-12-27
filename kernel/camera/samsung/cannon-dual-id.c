@@ -73,6 +73,7 @@ module_param(auto_exposure, bool, 0400);
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame);
 static int publish_hd(u32 frame, u64 stamp);
 static int queue_hd(const u8 *, u32, u32, u32);
+#include "factory.h"
 #include "focus.h"
 #include "stream.h"
 
@@ -157,8 +158,10 @@ static int acquire_cam(struct platform_device *pdev)
 	usleep_range(2000, 2500);
 	id = get_id(ad, addr, 0);
 	ret = id < 0 ? id : id == (main ? 0xf8d1 : 0x30c6) ? 0 : -ENODEV;
-	if (!ret && main && hd_frames)
+	if (!ret && main && hd_frames) {
+		read_factory(ad);
 		ret = lens_start(ad);
+	}
 	if (!ret)
 		ret = samsung_start(dev, ad, addr);
 	if (lens.active && lens_stop(ad) && !ret)

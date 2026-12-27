@@ -15,9 +15,11 @@ static inline u32 cam2_split(u32 width)
 }
 
 struct cannon_blit {
-	int (*strip)(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, u32 top);
+	int (*strip)(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, u32 top, u32 *hist);
 	u32 dst, width;
+	u32 *hist;
 };
-int cannon_camera_mdp(struct device *dev, struct vb2_buffer *vb,
-		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width, dma_addr_t intermediate);
+int cannon_camera_hist(struct device *dev, struct vb2_buffer *vb,
+		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width, dma_addr_t intermediate,
+		    u32 *hist);
 #endif

@@ -14,7 +14,7 @@ static struct cannon_node *source;
 static struct hd_buffer *pending;
 static u8 *scratch, *incoming;
 static const u8 *meter_base;
-static typeof(&cannon_camera_camsv) process_slot;
+static typeof(&cannon_camera_metered) process_slot;
 static unsigned long camsv_staged_frames;
 module_param(camsv_staged_frames, ulong, 0444);
 static u32 publish_seq;
@@ -22,6 +22,7 @@ static u64 publish_stamp;
 static int publish_status;
 static bool cancelled;
 #include "autofocus.h"
+#include "meter.h"
 
 static struct hd_buffer *next_buffer(struct cannon_node *n)
 {
@@ -81,7 +82,8 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 		return -EFAULT;
 	if (slot) {
 		int ret = process_slot(owner, slot->dma + SHOT_PAD, slot->capacity, vb,
-				       source->wide ? (source->macro ? 1600 : 1632) : source->pix.width);
+				       source->wide ? (source->macro ? 1600 : 1632) : source->pix.width,
+				       (frame - 1) % 6 ? NULL : bins);
 
 		if (!ret)
 			goto ready;
@@ -171,9 +173,10 @@ static int consume_camsv(struct device *owner, struct cam_shot *slot,
 
 	if (READ_ONCE(cancelled))
 		return -ECANCELED;
+	memset(bins, 0, sizeof(bins));
 	meter_base = slot->buf + SHOT_PAD + (ultra_hd ? 420 * 5056 + 100 : 0);
 	ret = convert_hd(frame, stamp, owner, slot);
-	if (!ret && !source->wide)
+	if (!ret && scene)
 		ret = meter_hd(ad, addr, frame);
 	meter_base = NULL;
 	return ret;
@@ -185,34 +188,88 @@ static int consume_camsv(struct device *owner, struct cam_shot *slot,
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
 	const u8 *p = meter_base ?: scratch;
-	const u32 pitch = source->pix.width * 5 / 4;
+	const bool aux = source->wide && meter_base;
+	const bool rear = source->rear || source->wide;
+	const u32 pitch = aux ? 2048 : meter_base && ultra_hd ? 5056 : source->pix.width * 5 / 4;
+	const u32 width = aux ? (source->macro ? 1600 : 1632) : source->pix.width;
+	u32 r = 0, g = 0, b = 0, valid = 0, luma, highlights;
 	const u32 step = ultra_hd ? 959 : source->rear ? (full_hd ? 1919 : 1959) : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
 	u16 histogram[64] = {};
 	int ret = 0;
 
-	if (source->rear) {
+	if (!scene || !source->ae)
+		return 0;
+	if (source->rear && !source->wide) {
 		ret = lens_meter(ad, frame);
 		if (ret)
 			return ret;
 	}
+	if ((frame - 1) % 6 && v4l2_ctrl_g_ctrl(source->ae) != V4L2_EXPOSURE_MANUAL)
+		return 0;
+	if ((frame - 1) % 6)
+		goto manual;
+	if (!p)
+		return 0;
+	if (aux)
+		p += (source->macro ? 151 : 153) * pitch;
+	/* Centre 80x60 samples on complete Bayer cells, including 918-line crops. */
+	for (u32 y = 0; y < 60; y++) {
+		const u8 *row = p + ((2 * y + 1) * (width * 9 / 16) / 240) * 2 * pitch;
+
+		for (u32 x = 0; x < 80; x++) {
+			u32 cell = (2 * x + 1) * width / 320;
+			u32 a = cam2_pair(row, cell), d = cam2_pair(row + pitch, cell);
+			u32 v = ((a & 1023) + (d >> 10)) / 2;
+			u32 rv = rear ? a >> 10 : d & 1023;
+			u32 bv = rear ? d & 1023 : a >> 10;
+
+			histogram[v >> 4]++;
+			sum += v;
+			clipped += v > 985;
+			if (min3(rv, bv, v) > 80 && max3(rv, bv, v) < 960 &&
+			    max3(rv, bv, v) - 64 < 3 * (min3(rv, bv, v) - 64)) {
+				r += rv - 64;
+				g += v - 64;
+				b += bv - 64;
+				valid++;
+			}
+		}
+	}
+	if (frame == 1 && source->rear && !source->wide && factory_wb) {
+		red_q8 = reference_r;
+		blue_q8 = reference_b;
+	}
+	balance(r, g, b, valid);
+manual:
 	if (v4l2_ctrl_g_ctrl(source->ae) == V4L2_EXPOSURE_MANUAL) {
 		lines = v4l2_ctrl_g_ctrl(source->exposure);
 		gain = v4l2_ctrl_g_ctrl(source->gain);
 		goto apply;
 	}
-	if ((frame - 1) % 6)
-		return 0;
-	for (u32 y = 0; y < source->pix.height; y += source->pix.height / 60)
-		for (u32 x = 0; x < pitch; x += pitch / 80) {
-			const u8 *q = p + y * (meter_base && ultra_hd ? 5056 : pitch) + x;
-			u32 v = q[0] | ((q[1] & 3) << 8);
-
-			histogram[v >> 4]++;
-			sum += v;
-			clipped += v > 985;
-		}
 	mean = sum / 4800;
+	if (hw_meter(&luma, &highlights)) {
+		/* Output luma is gamma encoded. Use it only as a highlight guard. */
+		if (luma > 210 || highlights >= 96)
+			clipped = max(clipped, 96U);
+	}
+	if (source->wide) {
+		u32 base = source->macro ? 64 : 128;
+		u32 max_lines = source->macro ? 1446 : OFILM_EXP_MAX;
+		u32 max_gain = source->macro ? 512 : 1920;
+		u32 old = line_count * gain_code;
+
+		if (mean >= 240 && mean <= 310 && clipped < 96)
+			return 0;
+		goal = clamp(old * 210 / max(8, (int)mean - 64), old / 2, old * 2);
+		if (clipped >= 96)
+			goal = min(goal, old * 3 / 4);
+		lines = clamp(goal / base, source->macro ? 4U : 6U, max_lines);
+		gain = clamp(DIV_ROUND_CLOSEST(goal, lines), base, max_gain);
+		if (!source->macro)
+			gain &= ~1U;
+		goto apply;
+	}
 	if (source->rear) {
 		/* Protect the brightest 2% without chasing isolated hot pixels. */
 		u32 total = 0, old = line_count * gain_code;
@@ -246,12 +303,20 @@ apply:
 		lines = min(lines, 6380U);
 	if (lines == line_count && gain == gain_code)
 		return 0;
+	if (source->wide) {
+		ret = cam2_exposure(ad, lines, gain);
+		if (ret)
+			return ret;
+		goto applied;
+	}
 	if (lines != line_count)
 		ret = send_reg(ad, addr, 0x0202, lines, false);
 	if (!ret && gain != gain_code)
 		ret = send_reg(ad, addr, 0x0204, gain, false);
 	if (ret || get_id(ad, addr, 0x0202) != lines || get_id(ad, addr, 0x0204) != gain)
 		return -EIO;
+applied:
+	exposure_updates++;
 	line_count = lines;
 	gain_code = gain;
 	return 0;
@@ -272,6 +337,8 @@ static void hd_worker(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&camera_lock);
+	red_q8 = blue_q8 = 256;
+	memset(bins, 0, sizeof(bins));
 	ultra_hd = standard && n->rear && !n->wide && n->pix.width == 3840;
 	full_hd = standard && !n->wide && n->pix.width == 1920;
 	if (scene) {
@@ -292,7 +359,7 @@ static void hd_worker(struct work_struct *work)
 		}
 	}
 	if (isp_ops && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
-		process_slot = symbol_get(cannon_camera_camsv);
+		process_slot = symbol_get(cannon_camera_metered);
 	direct_camsv = !!process_slot;
 	if (!direct_camsv && !scratch) {
 		scratch = vzalloc(source->wide ? 720U * 2048 : HD_BYTES);
@@ -304,7 +371,7 @@ static void hd_worker(struct work_struct *work)
 	else
 		ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
 	if (direct_camsv) {
-		symbol_put(cannon_camera_camsv);
+		symbol_put(cannon_camera_metered);
 		process_slot = NULL;
 		direct_camsv = false;
 	} else if (ultra_hd) {
