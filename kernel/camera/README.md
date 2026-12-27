@@ -143,8 +143,10 @@ IMGI 和 IMG3O 格式字段分别位于 0x1050 的位 4–0 和 0x1054 的位 16
 
 同步更新 cannon_camera 和 cannon_dip，确保硬件直通、测光与软件转换使用同一取景框。主摄软件短闪见 [MT6360](../charge/FLASH.md)。
 
-## Media Controller
+## Media Controller 和子设备
 
-每颗相机注册一个独立的 `/dev/mediaN`，通过 `media-ctl -d /dev/mediaN -p` 查看固定的传感器、SENINF / CAMSV 接收端及对应视频节点。按 model 或与 V4L2 一致的 bus_info 匹配，不依赖设备编号。两条数据链路均为 enabled 和 immutable。
+每颗相机注册一个独立的 `/dev/mediaN`。用 `media-ctl -d /dev/mediaN -p` 查看传感器 → SENINF / CAMSV → Cannon ISP → 视频节点。按 model、bus_info 和实体名称匹配节点，编号可能随启动顺序变化。
 
-拓扑描述每颗相机的逻辑路径。实际接收资源仍由驱动分时使用，不能据此判断四路可同时采集。格式、取景和流控制仍在 `/dev/videoN` 完成。驱动没有开放独立的传感器子设备控制或可编程 ISP 路由。
+标准录像模式为每路提供两个 `/dev/v4l-subdevN`。传感器端可查询 RAW10 格式、曝光和模拟增益。ISP 输入端可查询取景框，输出端反映当前视频格式。白平衡控制与视频节点共享。传感器和 ISP 通过只读子设备接口报告当前格式，应用仍在 `/dev/videoN` 上设置格式、取景和启停采集。
+
+媒体图表示固定逻辑路径。ISP 实体包含驱动内的图像处理和格式转换，不能单独启动 DIP 或重接链路。接收资源分时使用，四条路径不能同时采集。

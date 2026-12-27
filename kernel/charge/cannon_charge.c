@@ -33,6 +33,8 @@ static bool otg_busy;
 static bool fled_ready;
 static void cleanup(void)
 {
+	if (flash_registered)
+		led_classdev_flash_unregister(&rear_flash);
 	stop_white();
 	stop_otg();
 	if (fled_ready)
@@ -98,6 +100,7 @@ static int __init start(void)
 			if (!ret) {
 				start_otg();
 				start_white();
+				register_flash();
 			}
 		}
 	}

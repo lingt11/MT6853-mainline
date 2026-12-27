@@ -3,6 +3,7 @@
 #include <media/videobuf2-vmalloc.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/media-device.h>
+#include <media/v4l2-subdev.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-ioctl.h>
@@ -13,7 +14,10 @@
 struct cannon_node {
 	struct v4l2_device v4l;
 	struct media_device media;
-	struct media_entity sensor, receiver;
+	struct media_entity receiver;
+	struct v4l2_subdev sensor, isp;
+	struct v4l2_ctrl_handler sensor_ctrls, isp_ctrls;
+	struct media_pad isp_pads[2];
 	struct media_pad sensor_pad, rx_pads[2], capture_pad;
 	struct video_device vdev;
 	struct platform_device *pdev;
@@ -30,6 +34,7 @@ struct cannon_node {
 	bool rear, wide, macro;
 	u32 reads;
 };
+#include "subdevices.h"
 #include "topology.h"
 #include "selection.h"
 static DEFINE_MUTEX(camera_lock);
@@ -364,6 +369,8 @@ static int probe_cam(struct platform_device *pdev)
 	snprintf(n->vdev.name, sizeof(n->vdev.name), "Cannon %s %s",
 		 macro ? "HI259 Macro" : wide ? "OV8856 Wide" : main ? "GM1ST" : "3L6", "live");
 	video_set_drvdata(&n->vdev, n);
+	if (!hd_frames)
+		mutex_init(&n->queue_lock);
 	ret = cannon_graph_init(n);
 	if (!ret && hd_frames)
 		ret = hd_init(n);

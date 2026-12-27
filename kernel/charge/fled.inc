@@ -136,3 +136,65 @@ int cannon_flash_once(void)
 	return fled_pulse(true, 40);
 }
 EXPORT_SYMBOL_GPL(cannon_flash_once);
+
+#include <linux/led-class-flash.h>
+
+/* FLED1 has a hardware timeout in strobe mode only. Never translate
+ * generic LED triggers or a brightness write into a sustained torch.
+ */
+static int strobe_only(struct led_classdev *led, enum led_brightness level)
+{
+	return level ? -EOPNOTSUPP : 0;
+}
+
+static int strobe_status(struct led_classdev_flash *f, bool *active)
+{
+	int ret;
+
+	guard(mutex)(&state_lock);
+	ret = bus_open();
+	if (!ret)
+		ret = get_reg(0x7e);
+	bus_close();
+	if (ret < 0)
+		return ret;
+	*active = (ret & 6) == 6;
+	return 0;
+}
+
+static int strobe_set(struct led_classdev_flash *f, bool on)
+{
+	bool active;
+	int ret;
+
+	if (on)
+		return cannon_flash_once();
+	/* The common mutex serializes this read after pulse shutdown. */
+	ret = strobe_status(f, &active);
+	return ret ?: (active ? -EBUSY : 0);
+}
+
+static const struct led_flash_ops strobe_ops = {
+	.strobe_set = strobe_set,
+	.strobe_get = strobe_status,
+};
+static struct led_classdev_flash rear_flash = {
+	.led_cdev = {
+		.name = "rear:flash",
+		.flags = LED_DEV_CAP_FLASH | LED_RETAIN_AT_SHUTDOWN | LED_REJECT_NAME_CONFLICT,
+		.max_brightness = 1,
+		.brightness_set_blocking = strobe_only,
+	},
+	.ops = &strobe_ops,
+};
+static bool flash_registered;
+
+static void register_flash(void)
+{
+	int ret = led_classdev_flash_register(parent, &rear_flash);
+
+	if (ret)
+		pr_warn("cannon-fled: flash registration failed (%d)\n", ret);
+	else
+		flash_registered = true;
+}
