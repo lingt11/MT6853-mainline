@@ -59,7 +59,7 @@ free_buf:
 }
 
 /* Called with the CAMSV device locked before the first DMA submission.
- * Both slots belong to the mapping driver even on a failed drain.
+ * All slots belong to the mapping driver even on a failed drain.
  */
 int cannon_second_slot(struct device *dev, struct cam_shot *shot)
 {
@@ -143,14 +143,10 @@ static void map_remove(struct platform_device *pdev)
 {
 	struct cam_shot *shot = platform_get_drvdata(pdev);
 
-	if (shot->alternate) {
-		struct cam_shot *alt = shot->alternate;
-
-		dma_free_coherent(&pdev->dev, alt->capacity + 2 * SHOT_PAD,
-				  alt->buf, alt->dma);
-	}
 	if (shot->buf) {
-		dma_free_coherent(&pdev->dev, shot->capacity + 2 * SHOT_PAD, shot->buf, shot->dma);
+		for (struct cam_shot *s = shot; s; s = s->alternate)
+			dma_free_coherent(&pdev->dev, s->capacity + 2 * SHOT_PAD,
+					  s->buf, s->dma);
 		pm_runtime_put_sync(&shot->supplier->dev);
 		platform_device_put(shot->supplier);
 	}

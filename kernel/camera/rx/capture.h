@@ -10,11 +10,41 @@ struct shot_irq {
 	struct completion done;
 	void __iomem *sv;
 	u32 seen, limit, sof, finished;
-	u32 slot[2];
+	u32 slot[3];
+	raw_spinlock_t ring_lock;
+	u32 writing, ready, held, sequence;
+	u64 ready_ns;
 	u64 stamp[2];
 	u64 first_ns, last_ns, max_gap;
 	int result;
 };
+
+/* IRQ and consumer exchange ownership under ring_lock. When DIP is
+ * slow, recycle the previous unclaimed frame, never its input slot.
+ */
+static void shot_rotate(struct shot_irq *q)
+{
+	u32 next, addr;
+
+	guard(raw_spinlock)(&q->ring_lock);
+	next = (q->writing + 1) % 3;
+	if (next == q->held)
+		next = (next + 1) % 3;
+	addr = q->slot[next];
+	writel(addr, q->sv + 0x420);
+	writel(0x15, q->sv + 0x10);
+	writel(0x40000015, q->sv + 0x10);
+	if (readl(q->sv + 0x420) != addr) {
+		writel(0, q->sv + 0x134);
+		writel(0, q->sv + 0x18);
+		q->result = -EIO;
+		return;
+	}
+	q->ready = q->writing;
+	q->ready_ns = q->last_ns;
+	q->sequence = q->finished;
+	q->writing = next;
+}
 
 static irqreturn_t shot_interrupt(int irq, void *data)
 {
@@ -46,7 +76,9 @@ static irqreturn_t shot_interrupt(int irq, void *data)
 			q->finished++;
 			q->result = 0;
 			/* Stage the next base in blanking, never mid-frame. */
-			if (q->slot[1] && q->finished < q->limit) {
+			if (q->slot[2]) {
+				shot_rotate(q);
+			} else if (q->slot[1] && q->finished < q->limit) {
 				u32 addr = q->slot[q->finished & 1];
 
 				writel(addr, q->sv + 0x420);
@@ -78,6 +110,8 @@ static irqreturn_t shot_interrupt(int irq, void *data)
 struct shot_mode {
 	u32 width, height, pitch, stride_flags, count;
 	bool drop_late;
+	int (*consume)(struct device *, struct cam_shot *, struct i2c_adapter *,
+		       u16, u32, u64);
 	u16 addr;
 	bool dual;
 	int (*deliver)(const u8 *src, u32 pitch, u32 bytes, u32 rows);
@@ -146,6 +180,14 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		ret = cannon_second_slot(owner, s);
 		if (ret)
 			goto release;
+		if (m->consume) {
+			ret = cannon_second_slot(owner, s->alternate);
+			if (ret)
+				goto release;
+			q.slot[2] = lower_32_bits(s->alternate->alternate->dma + SHOT_PAD);
+			q.held = U32_MAX;
+			raw_spin_lock_init(&q.ring_lock);
+		}
 		q.slot[0] = lower_32_bits(s->dma + SHOT_PAD);
 		q.slot[1] = lower_32_bits(s->alternate->dma + SHOT_PAD);
 		ret = -EIO;
@@ -233,6 +275,43 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 				break;
 			}
 			ret = READ_ONCE(q.result);
+			if (q.slot[2]) {
+				u32 index;
+
+				if (ret)
+					break;
+				scoped_guard(raw_spinlock_irqsave, &q.ring_lock) {
+					index = q.sequence == i ? q.ready : U32_MAX;
+					if (index != U32_MAX) {
+						q.held = index;
+						stamp = q.ready_ns;
+					}
+				}
+				if (index == U32_MAX)
+					continue;
+				slot = index == 0 ? s : index == 1 ?
+					s->alternate : s->alternate->alternate;
+				dma_rmb();
+				if (i <= 3 && !memchr_inv(slot->buf + SHOT_PAD, 0xa5, 4096))
+					ret = -ENODATA;
+				else
+					ret = m->consume(owner, slot, ad, m->addr, i, stamp);
+				if (ret == -EHWPOISON) {
+					keep = true;
+					*m->quarantined = true;
+					break;
+				}
+				scoped_guard(raw_spinlock_irqsave, &q.ring_lock)
+					q.held = U32_MAX;
+				if (ret == -ECANCELED) {
+					stopped = true;
+					ret = 0;
+					break;
+				}
+				if (ret)
+					break;
+				continue;
+			}
 			/* Discard a frame if its slot has already been reused.
 			 * Consume one completion per frame, never publish a torn copy.
 			 */

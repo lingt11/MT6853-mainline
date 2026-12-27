@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* A strip starts on a four-pixel RAW10 boundary and retains Bayer phase.
- * Never put a camera or vb2 address into a DIP descriptor.
+ * Only the leased, domain-checked CAMSV path can bypass IMGI staging.
  */
 #include "dip-mdp.h"
 #define HD_RAW_STRIDE (2 * HD_HALF * 5 / 4)
@@ -109,7 +109,7 @@ static void dip_swap_output(struct cannon_dip *dip)
 
 /* FHD retains 640x540 per tile. UHD uses full-height 640x2160 strips.
  * Each inner edge has at least 32 pixels of Bayer context.
- * Only the dedicated IMGI buffer is visible to DIP.
+ * The leased slot uses the same geometry with the CAMSV row pitch.
  */
 static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, u32 height,
 		     const struct cannon_blit *blit)
@@ -136,10 +136,22 @@ static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, 
 
 		for (u32 x = 0; x < width; x += HD_HALF) {
 			u32 crop = x == 0 ? 0 : x + HD_HALF == width ? CRZO_OVERLAP : CRZO_OVERLAP / 2;
-			const u8 *row = src + first * stride + (x - crop) * 5 / 4;
+			u32 left = (x - crop) * 5 / 4;
 
-			for (u32 y = 0; y < rows; y++)
-				memcpy(dip->raw.cpu + y * pitch, row + y * stride, bytes);
+			if (dip->camsv) {
+				/* 80 leading pixels. Keep all six windows inside
+				 * the visible 5000 bytes, excluding line padding. */
+				if (100 + left + bytes > 5000) {
+					ret = -ERANGE;
+					goto out;
+				}
+				tile->raw_offset = cpu_to_le32(100 + left);
+			} else {
+				const u8 *row = src + first * stride + left;
+
+				for (u32 y = 0; y < rows; y++)
+					memcpy(dip->raw.cpu + y * pitch, row + y * stride, bytes);
+			}
 			ret = dip_process(dip);
 			if (ret) {
 				dip->failed = true;
@@ -212,6 +224,73 @@ static int dip_nv12(const u8 *src, size_t bytes, struct vb2_buffer *vb)
 		dip_quarantine(stream, ret);
 	return ret;
 }
+
+static unsigned long camsv_direct_frames;
+module_param(camsv_direct_frames, ulong, 0444);
+
+/* The mapping driver checks every IOVA page at allocation. Hold the
+ * CAMSV slot until the final DIP event and LARB drain, including on
+ * fallback. Leave both domains pinned if hardware cannot be stopped.
+ */
+int cannon_uhd_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
+		     struct vb2_buffer *vb)
+{
+	typeof(&cannon_uhd_nv12) run;
+	struct dip_crzo_tile *tile;
+	struct cannon_dip *dip;
+	struct iommu_domain *domain;
+	u32 base, stride, input;
+	int ret;
+
+	guard(mutex)(&dip_lock);
+	dip = stream;
+	if (!dip || !stream_nv12 || dip->failed || dip->quarantined ||
+	    dip->layout.plane[0].rows != 2160 || !vb || !owner ||
+	    !dma || !IS_ALIGNED(dma, PAGE_SIZE) || capacity < 5056U * 3000 ||
+	    dma > U32_MAX - 5056U * 3000)
+		return -EINVAL;
+	domain = iommu_get_domain_for_dev(owner);
+	if (!domain || !iommu_is_dma_domain(domain) ||
+	    domain != iommu_get_domain_for_dev(dip->dev))
+		return -EXDEV;
+	run = symbol_get(cannon_uhd_nv12);
+	if (!run)
+		return -ENODEV;
+	tile = (void *)dip->tiles;
+	base = dip->regs[0].value;
+	stride = dip->regs[4].value;
+	input = lower_32_bits(dma) + 420 * 5056;
+	dip->regs[0].value = input;
+	dip->regs[4].value = (stride & ~DIP_FIELD) | 5056;
+	dip->cq->planes[0].stride = cpu_to_le32(dip->regs[4].value);
+	dip->camsv = true;
+	ret = run(dip->dev, vb, dip_blit, NULL);
+	symbol_put(cannon_uhd_nv12);
+	if (ret == -EHWPOISON || dip->quarantined || !dip_idle(dip) ||
+	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2)) {
+		dip_quarantine(dip, -EIO);
+		return -EHWPOISON;
+	}
+
+	/* Restore both the hardware and the templates before releasing
+	 * the lease. The next job may use the private packed input. */
+	dip->camsv = false;
+	tile->raw_offset = 0;
+	dip->regs[0].value = base;
+	dip->regs[4].value = stride;
+	dip->cq->planes[0].stride = cpu_to_le32(stride);
+	writel(base, dip->base + DIP_IMGI);
+	writel(0, dip->base + DIP_IMGI + 4);
+	writel(stride, dip->base + DIP_IMGI + DIP_STRIDE);
+	if (readl(dip->base + DIP_IMGI) != base) {
+		dip_quarantine(dip, -EIO);
+		return -EHWPOISON;
+	}
+	if (!ret)
+		camsv_direct_frames++;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cannon_uhd_camsv);
 
 static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 {

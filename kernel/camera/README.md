@@ -45,9 +45,11 @@ make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/camera/isp" modules
 
 主摄 UHD 使用 GM1ST 的 4000×3000 模式，从第 420 行、第 80 列开始取 3840×2160（从零计数）。传感器时钟为 482 MHz，行长 5024，帧长 3198，目标 30 fps。默认分辨率仍为 720p。
 
-CAMSV 在帧完成中断中交替锁存两个独立的 DMA 地址。采集线程在复制前后检查缓冲区是否已被复用。下一帧采集、当前帧 RAW10 裁剪与上一帧的图像处理可以重叠。DIP 每帧读取六条 704×2160 的图像，交替使用两个 CRZO 输出缓冲区，每条保留 640 列。
+主摄 UHD NV12 直连时，CAMSV 在三个 DMA 缓冲区间轮转，跳过处理线程占用的帧。CAMSV 与 DIP 须共享 IOMMU 地址域。DIP IMGI 按 5056 字节行距直接读取 RAW10，基址跳过 420 行，条带偏移包含水平裁剪的 100 字节。无需 CPU 搬运整帧，测光和对焦仍会采样原图。其他 UHD 路径保留双缓冲。DIP 每帧读取六条 704×2160 的图像，交替使用两个 CRZO 输出缓冲区，每条保留 640 列。
 
 4K NV12 路径需要同时加载匹配的 `cannon_video`。DIP 的 G2CX 输出有限范围 BT.601 YUYV。MDP RDMA0 读取已完成的条带，WROT0 将 Y 和 UV 直接写入 V4L2 目标缓冲区。该路径不依赖 IMG3O。MDP 不可用时保留 CPU 转换，帧率可能降低。可通过 `/sys/module/cannon_video/parameters/camera_nv12_frames` 查看硬件直接输出的累计帧数。
+
+在 /sys/module 下对比各模块 parameters 中的计数增量。直连成功时 cannon_dip 的 `camsv_direct_frames` 和 cannon_video 的 `camera_nv12_frames` 一起增长。直连尝试转入软件暂存时 cannon_camera 的 `camsv_staged_frames` 增长。编码输入另看 cannon_video 的 `venc_direct_frames` 和 `venc_staged_frames`，相机预排队会使采集数多于编码数。
 
 ### 连接硬编码器
 

@@ -12,4 +12,7 @@ struct cannon_dip_ops {
 	int (*nv12)(const u8 *src, size_t bytes, struct vb2_buffer *vb);
 };
 extern const struct cannon_dip_ops cannon_dip_hd, cannon_dip_uhd;
+/* A synchronously leased 4000x3000 CAMSV slot, never a user address. */
+int cannon_uhd_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
+		     struct vb2_buffer *vb);
 #endif

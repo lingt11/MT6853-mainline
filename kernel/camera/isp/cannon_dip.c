@@ -169,7 +169,7 @@ struct cannon_dip {
 	struct dip_queue queue;
 	struct cmdq_pkt packet;
 	struct cmdq_client *stalled;
-	bool quarantined, failed;
+	bool quarantined, failed, camsv;
 	u32 misc, phase, dcm[8], int_en, tdr_saved[8];
 	void __iomem *base;
 	void __iomem *larb;
@@ -270,7 +270,8 @@ static bool dip_tiles_fit(struct cannon_dip *dip)
 
 		return l->plane[1].rows * CRZO_PITCH == l->uv_offset && l->uv_offset < l->output_size &&
 		       dip_span_ok(le32_to_cpu(t->raw_offset), le32_to_cpu(t->raw_size),
-				   l->plane[0].pitch, l->input_size) &&
+				   dip->camsv ? 5056 : l->plane[0].pitch,
+				   dip->camsv ? 5056U * 2160 : l->input_size) &&
 		       dip_span_ok(le32_to_cpu(t->out_offset), le32_to_cpu(t->out_size),
 				   l->plane[1].pitch, l->uv_offset);
 	}

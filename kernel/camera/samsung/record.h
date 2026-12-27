@@ -13,6 +13,10 @@ static DEFINE_MUTEX(stream_lock);
 static struct cannon_node *source;
 static struct hd_buffer *pending;
 static u8 *scratch, *incoming;
+static const u8 *meter_base;
+static typeof(&cannon_uhd_camsv) process_slot;
+static unsigned long camsv_staged_frames;
+module_param(camsv_staged_frames, ulong, 0444);
 static u32 publish_seq;
 static u64 publish_stamp;
 static int publish_status;
@@ -62,7 +66,7 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 	return 0;
 }
 
-static int convert_hd(u32 frame, u64 stamp)
+static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_shot *slot)
 {
 	struct hd_buffer *b = next_buffer(source);
 	struct vb2_buffer *vb;
@@ -75,6 +79,22 @@ static int convert_hd(u32 frame, u64 stamp)
 	dst = vb2_plane_vaddr(vb, 0);
 	if (!dst)
 		return -EFAULT;
+	if (slot) {
+		int ret = process_slot(owner, slot->dma + SHOT_PAD, slot->capacity, vb);
+
+		if (!ret)
+			goto ready;
+		if (ret == -EHWPOISON || ret == -EOVERFLOW)
+			return ret;
+		/* The lease remains valid for the entire fallback conversion. */
+		if (!scratch)
+			scratch = vzalloc(HD_BYTES);
+		if (!scratch)
+			return -ENOMEM;
+		for (u32 y = 0; y < 2160; y++)
+			memcpy(scratch + y * 4800, meter_base + y * 5056, 4800);
+		camsv_staged_frames++;
+	}
 	if (standard) {
 		/* Wait for the SOF check before doing any resampling. */
 		if (source->wide)
@@ -113,14 +133,14 @@ ready:
  */
 static void convert_uhd(struct work_struct *work)
 {
-	publish_status = convert_hd(publish_seq, publish_stamp);
+	publish_status = convert_hd(publish_seq, publish_stamp, NULL, NULL);
 }
 static DECLARE_WORK(convert_work, convert_uhd);
 
 static int publish_hd(u32 frame, u64 stamp)
 {
 	if (!ultra_hd)
-		return convert_hd(frame, stamp);
+		return convert_hd(frame, stamp, NULL, NULL);
 	flush_work(&convert_work);
 	if (publish_status)
 		return publish_status;
@@ -134,12 +154,28 @@ static int publish_hd(u32 frame, u64 stamp)
 	return 0;
 }
 
-/* Sample green sites after the DMA copy. For both line times,
+/* IRQ rotation excludes this slot until both DIP and metering return. */
+static int consume_uhd(struct device *owner, struct cam_shot *slot,
+		       struct i2c_adapter *ad, u16 addr, u32 frame, u64 stamp)
+{
+	int ret;
+
+	if (READ_ONCE(cancelled))
+		return -ECANCELED;
+	meter_base = slot->buf + SHOT_PAD + 420 * 5056 + 100;
+	ret = convert_hd(frame, stamp, owner, slot);
+	if (!ret)
+		ret = meter_hd(ad, addr, frame);
+	meter_base = NULL;
+	return ret;
+}
+
+/* Sample green sites from the leased crop or packed staging buffer. For both line times,
  * prefer multiples of 10 ms under 50 Hz lighting, up to 30 ms.
  */
 static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 {
-	const u8 *p = scratch;
+	const u8 *p = meter_base ?: scratch;
 	const u32 pitch = source->pix.width * 5 / 4;
 	const u32 step = ultra_hd ? 959 : source->rear ? (full_hd ? 1919 : 1959) : 980;
 	u32 sum = 0, clipped = 0, mean, goal, lines, gain;
@@ -160,7 +196,7 @@ static int meter_hd(struct i2c_adapter *ad, u16 addr, u32 frame)
 		return 0;
 	for (u32 y = 0; y < source->pix.height; y += source->pix.height / 60)
 		for (u32 x = 0; x < pitch; x += pitch / 80) {
-			const u8 *q = p + y * pitch + x;
+			const u8 *q = p + y * (meter_base ? 5056 : pitch) + x;
 			u32 v = q[0] | ((q[1] & 3) << 8);
 
 			histogram[v >> 4]++;
@@ -246,8 +282,22 @@ static void hd_worker(struct work_struct *work)
 			release_isp();
 		}
 	}
-	ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
-	if (ultra_hd) {
+	if (ultra_hd && isp_ops && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
+		process_slot = symbol_get(cannon_uhd_camsv);
+	direct_uhd = !!process_slot;
+	if (ultra_hd && !direct_uhd && !scratch) {
+		scratch = vzalloc(HD_BYTES);
+		incoming = vzalloc(HD_BYTES);
+	}
+	if (ultra_hd && !direct_uhd && (!scratch || !incoming))
+		ret = -ENOMEM;
+	else
+		ret = n->pdev && !quarantined ? take_frame(&n->pdev->dev) : -ENODEV;
+	if (direct_uhd) {
+		symbol_put(cannon_uhd_camsv);
+		process_slot = NULL;
+		direct_uhd = false;
+	} else if (ultra_hd) {
 		flush_work(&convert_work);
 		ret = ret ?: publish_status;
 	}
@@ -317,13 +367,9 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -EBUSY;
 	}
-	scratch = vzalloc(n->wide ? 720U * 2048 : n->pix.width * n->pix.height * 5 / 4);
-	if (n->pix.width == 3840)
-		incoming = vzalloc(4800U * 2160);
-	if (!scratch || (n->pix.width == 3840 && !incoming)) {
-		vfree(incoming);
-		vfree(scratch);
-		scratch = incoming = NULL;
+	if (n->pix.width != 3840)
+		scratch = vzalloc(n->wide ? 720U * 2048 : n->pix.width * n->pix.height * 5 / 4);
+	if (n->pix.width != 3840 && !scratch) {
 		mutex_unlock(&stream_lock);
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -ENOMEM;
