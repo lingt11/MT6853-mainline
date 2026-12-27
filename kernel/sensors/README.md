@@ -33,7 +33,7 @@ install -m644 cannon-bmi220.fw /usr/lib/firmware/
 
 在手机上按上文安装模块。modprobe cannon-bmi220 自动加载 bmi270_core。按 name 为 bmi220 查找 IIO 节点。in_accel_{x,y,z}_raw 乘以 in_accel_scale 得到 m/s²，in_anglvel_{x,y,z}_raw 乘以 in_anglvel_scale 得到 rad/s。坐标为芯片坐标，未校准机身方向。未接入硬件数据就绪中断。
 
-未使用陀螺仪时关闭其测量，保留加速度计供计步使用。IIO 缓冲模式使用硬件 FIFO，按批读取六轴数据。加速度计与陀螺仪须设置为相同采样率，默认 100 Hz。时间戳根据每批读取时间及采样间隔估算。
+未使用陀螺仪时关闭其测量，保留加速度计供计步使用。IIO 缓冲模式按 scan_elements 的选择配置硬件 FIFO。只选加速度轴时保持陀螺仪关闭，只选角速度轴时 FIFO 仅输出角速度。单组采样使用该组自己的采样率。两组同时启用时要求同频，默认 100 Hz，按加速度 XYZ、角速度 XYZ 排列，再由 IIO 提取所选轴。时间戳根据每批读取时间及采样间隔估算。
 
 ## 硬件总线
 

@@ -48,11 +48,12 @@
 +					 BMI270_ACC_CONF_ODR_100HZ) |
  			      FIELD_PREP(BMI270_GYR_CONF_BWP_MSK,
  					 BMI270_GYR_CONF_BWP_NORMAL_MODE));
-@@ -1631,5 +1646,13 @@
+@@ -1631,5 +1646,14 @@
  		return ret;
  
 -	ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
 +	if (!data->trig) {
++		indio_dev->available_scan_masks = fifo_masks;
 +		INIT_DELAYED_WORK(&data->drain, fifo_drain);
 +		ret = regmap_clear_bits(regmap, BMI270_PWR_CTRL_REG,
 +					BMI270_PWR_CTRL_AUX_EN_MSK | BMI270_PWR_CTRL_GYR_EN_MSK);
