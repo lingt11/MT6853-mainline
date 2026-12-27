@@ -842,7 +842,10 @@ put:
 				return -ENOMEM;
 		}
 		static_assert(sizeof(struct dip_crzo_tile) <= sizeof(struct dip_tile));
-		raw->pitch = raw->row_bytes = CRZO_WIDTH * 5 / 4;
+		/* TDRI selects the strip. Keep the full RAW10 line stride. */
+		raw->row_bytes = CRZO_WIDTH * 5 / 4;
+		if (crzo_only)
+			raw->pitch = raw->row_bytes;
 		dip->layout.input_size = raw->pitch * raw->rows;
 		dip->layout.plane[1].reg = DIP_CRZO;
 		dip->layout.plane[1].pitch = CRZO_PITCH;

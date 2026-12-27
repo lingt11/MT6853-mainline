@@ -81,14 +81,20 @@ static int dip_convert(const u8 *src, size_t bytes, u8 *dst, size_t capacity)
 	    capacity < (stream_nv12 ? HD_Y_SIZE * 3 / 2 : HD_Y_SIZE * 2))
 		goto out;
 
+	/* One private frame, two overlapping IMGI windows. dip_process()
+	 * checks the selected span before submission and waits for idle
+	 * before the next descriptor update.
+	 */
+	if (dip->layout.plane[0].pitch != HD_RAW_STRIDE ||
+	    dip->layout.input_size != bytes)
+		goto out;
+	memcpy(dip->raw.cpu, src, bytes);
 	for (unsigned int x = 0; x < HD_Y_STRIDE; x += HD_HALF) {
-		const unsigned int stride = CRZO_WIDTH * 5 / 4;
-		const unsigned int start = x ? HD_RAW_STRIDE - stride : 0;
+		struct dip_crzo_tile *tile = (void *)dip->tiles;
+		const unsigned int right = HD_RAW_STRIDE - CRZO_WIDTH * 5 / 4;
 
-		for (unsigned int y = 0; y < CRZO_HEIGHT; y++)
-			memcpy(dip->raw.cpu + y * stride,
-			       src + y * HD_RAW_STRIDE + start, stride);
-
+		BUILD_BUG_ON(right % 4);
+		tile->raw_offset = cpu_to_le32(x ? right : 0);
 		ret = dip_process(dip);
 		if (ret) {
 			/* The caller replaces the entire frame, including a
