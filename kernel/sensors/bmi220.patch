@@ -1,0 +1,65 @@
+--- bmi270_core.c
++++ bmi270_core.c
+@@ -161,4 +161,8 @@
+ 	struct mutex mutex;
+ 	bool steps_enabled;
++	struct delayed_work drain;
++	unsigned long interval;
++	unsigned int period_ns;
++	s64 last_ns;
+ 
+ 	/*
+@@ -859,4 +863,6 @@
+ }
+ 
++#include "bmi220-fifo.inc"
++
+ static int bmi270_get_data(struct bmi270_data *data, int chan_type, int axis,
+ 			   int *val)
+@@ -882,5 +888,12 @@
+ 	guard(mutex)(&data->mutex);
+ 
++	if (chan_type == IIO_ANGL_VEL && !data->trig) {
++		ret = gyro_set(data, true);
++		if (ret)
++			return ret;
++	}
+ 	ret = regmap_bulk_read(data->regmap, reg, &sample, sizeof(sample));
++	if (chan_type == IIO_ANGL_VEL && !data->trig)
++		ret = gyro_set(data, false) ?: ret;
+ 	if (ret)
+ 		return ret;
+@@ -1557,5 +1570,6 @@
+ 		return dev_err_probe(dev, ret, "Failed to enable accelerometer and gyroscope");
+ 
+-	ret = regmap_set_bits(regmap, BMI270_ACC_CONF_REG,
++	ret = regmap_update_bits(regmap, BMI270_ACC_CONF_REG,
++				   BMI270_ACC_CONF_ODR_MSK | BMI270_ACC_CONF_BWP_MSK,
+ 			      FIELD_PREP(BMI270_ACC_CONF_ODR_MSK,
+ 					 BMI270_ACC_CONF_ODR_100HZ) |
+@@ -1565,7 +1579,8 @@
+ 		return dev_err_probe(dev, ret, "Failed to configure accelerometer");
+ 
+-	ret = regmap_set_bits(regmap, BMI270_GYR_CONF_REG,
++	ret = regmap_update_bits(regmap, BMI270_GYR_CONF_REG,
++				   BMI270_GYR_CONF_ODR_MSK | BMI270_GYR_CONF_BWP_MSK,
+ 			      FIELD_PREP(BMI270_GYR_CONF_ODR_MSK,
+-					 BMI270_GYR_CONF_ODR_200HZ) |
++					 BMI270_ACC_CONF_ODR_100HZ) |
+ 			      FIELD_PREP(BMI270_GYR_CONF_BWP_MSK,
+ 					 BMI270_GYR_CONF_BWP_NORMAL_MODE));
+@@ -1631,5 +1646,13 @@
+ 		return ret;
+ 
+-	ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
++	if (!data->trig) {
++		INIT_DELAYED_WORK(&data->drain, fifo_drain);
++		ret = regmap_clear_bits(regmap, BMI270_PWR_CTRL_REG,
++					BMI270_PWR_CTRL_AUX_EN_MSK | BMI270_PWR_CTRL_GYR_EN_MSK);
++		if (ret)
++			return ret;
++		ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, &fifo_ops);
++	} else
++		ret = devm_iio_triggered_buffer_setup(dev, indio_dev,
+ 					      iio_pollfunc_store_time,
+ 					      bmi270_trigger_handler, NULL);

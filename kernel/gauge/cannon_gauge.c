@@ -240,6 +240,16 @@ static const struct power_supply_ext ext = {
 	.name = "cannon_gauge", .properties = fields,
 	.num_properties = ARRAY_SIZE(fields), .get_property = read_field,
 };
+static bool watching;
+static int supply_event(struct notifier_block *nb, unsigned long event, void *psy)
+{
+	if (event != PSY_EVENT_PROP_CHANGED || psy != charger)
+		return NOTIFY_DONE;
+	mod_delayed_work(system_dfl_wq, &poll_work, 0);
+	return NOTIFY_OK;
+}
+static struct notifier_block supply_nb = { .notifier_call = supply_event };
+
 static void release_supplies(void)
 {
 	if (bat)
@@ -270,12 +280,16 @@ static int __init gauge_start(void)
 	}
 	if (ret)
 		release_supplies();
-	else
+	else {
+		watching = !power_supply_reg_notifier(&supply_nb);
 		schedule_delayed_work(&poll_work, 15 * HZ);
+	}
 	return ret;
 }
 static void __exit gauge_stop(void)
 {
+	if (watching)
+		power_supply_unreg_notifier(&supply_nb);
 	cancel_delayed_work_sync(&poll_work);
 	power_supply_unregister_extension(bat, &ext);
 	release_supplies();

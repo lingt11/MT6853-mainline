@@ -8,6 +8,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/input.h>
+#include <linux/power_supply.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
@@ -138,6 +139,8 @@ static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
 /* Stock Cannon wiring: the keypad has its own SPI, while EINT118
  * carries all MT6359P events. Never drain another PMIC function. */
 #define POWER_BITS (BIT(0) | BIT(2))
+#define CHR_EDGE BIT(MT6359_IRQ_CHRDET_EDGE - MT6359_IRQ_PSC_BASE)
+#define PSC_OWNED (POWER_BITS | CHR_EDGE)
 #define VOL_EVENT BIT(0)
 #define PWR_EVENT BIT(1)
 static unsigned int vol_irq, pwr_irq, confirmed;
@@ -187,10 +190,20 @@ static irqreturn_t power_event(int irq, void *data)
 			break;
 		if (top & BIT(MT6359_PSC_TOP)) {
 			status = pmic_read16(MT6359_PSC_TOP_INT_STATUS0);
-			if (status >= 0 && (status & POWER_BITS) &&
-			    !pmic_write16(MT6359_PSC_TOP_INT_STATUS0, status & POWER_BITS)) {
-				set_bit(1, &events);
-				mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
+			if (status >= 0 && (status & PSC_OWNED) &&
+			    !pmic_write16(MT6359_PSC_TOP_INT_STATUS0, status & PSC_OWNED)) {
+				if (status & POWER_BITS) {
+					set_bit(1, &events);
+					mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
+				}
+				if (status & CHR_EDGE) {
+					struct power_supply *usb = power_supply_get_by_name("usb");
+
+					if (usb) {
+						power_supply_changed(usb);
+						power_supply_put(usb);
+					}
+				}
 			}
 		}
 		if (top & BIT(MT6359_AUD_TOP))
@@ -301,9 +314,9 @@ static void start_key_irqs(void)
 				 "cannon-power-key", keys_input))
 		return;
 	pwr_irq = irq;
-	added_bits = POWER_BITS & ~ctrl;
+	added_bits = PSC_OWNED & ~ctrl;
 	if (added_bits) {
-		if (pmic_write16(MT6359_PSC_TOP_INT_CON0, ctrl | POWER_BITS))
+		if (pmic_write16(MT6359_PSC_TOP_INT_CON0, ctrl | PSC_OWNED))
 			return;
 		ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
 		if (ctrl < 0 || (ctrl & POWER_BITS) != POWER_BITS)

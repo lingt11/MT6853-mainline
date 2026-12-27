@@ -20,7 +20,7 @@
 #define TARGET 0xd48
 #define FORCE 0xd6c
 #define MAX_REQ 0x6030
-#define IDLE_REQ 0x5030
+#define IDLE_REQ 0x5020
 #define REQ_MASK 0x7070
 
 static const struct {
@@ -40,14 +40,17 @@ struct consumer {
 static struct consumer clients[] = {
 	{ "13000000.gpu" }, { "14002000.smi" }, { "1a001000.larb" },
 	{ "1502e000.larb" }, { "1582e000.larb" }, { "1602e000.larb" },
-	{ "17010000.larb" },
+	{ "17010000.larb" }, { "11210000.syscon:audio-controller" },
 };
 
 extern int cannon_pmic_read16(u16 reg);
 static void __iomem *rc, *spm, *phy, *nao;
 static DEFINE_MUTEX(lock);
 static bool enable = true;
-static bool running, idle, fault;
+static bool running, idle, fault, video;
+static int (*pmic_read)(u16);
+static unsigned int vcore_uv;
+module_param(vcore_uv, uint, 0444);
 static unsigned long drops, boosts;
 module_param(enable, bool, 0400);
 module_param(running, bool, 0444);
@@ -133,15 +136,30 @@ static void request(u32 req)
 	readl(rc + SW_REQ3);
 }
 
+/* MT6359P DA readback, never write a buck directly. */
+static bool voltage_ok(unsigned int code)
+{
+	int v = pmic_read(0x1526);
+
+	if (v < 0)
+		return false;
+	WRITE_ONCE(vcore_uv, 506250 + (v & 127) * 6250);
+	return (v & 127) == code;
+}
+
 static bool settled(bool low)
 {
 	u32 cur = readl(rc + LEVEL);
 
-	if (readl(rc + TARGET) || readl(spm + SPM_FLAGS) != (COMMON | DIS_DVS))
+	if (readl(rc + TARGET) || readl(spm + SPM_FLAGS) != COMMON)
 		return false;
 	if (cur == BIT(0))
-		return rate() == 4266;
-	return low && cur == BIT(1) && rate() == 3200;
+		return rate() == 4266 && voltage_ok(35);
+	if (!low || rate() != 3200)
+		return false;
+	/* Higher voltage votes from other firmware clients take priority. */
+	return (cur == BIT(1) && voltage_ok(35)) ||
+	       (cur == BIT(2) && voltage_ok(23));
 }
 
 static int vote(bool low)
@@ -172,7 +190,7 @@ static void idle_workfn(struct work_struct *work)
 	int i;
 
 	mutex_lock(&lock);
-	if (!running || fault || idle)
+	if (!running || fault || idle || video)
 		goto out;
 	for (i = 0; i < ARRAY_SIZE(clients); i++)
 		if (clients[i].busy)
@@ -182,6 +200,22 @@ out:
 	mutex_unlock(&lock);
 }
 static DECLARE_DELAYED_WORK(idle_work, idle_workfn);
+
+/* Decoder checks the rail before powering its first larb. Session creation
+ * is serialized by cannon_video, including concurrent encoder handoff.
+ */
+int cannon_ddr_video(bool active);
+int cannon_ddr_video(bool active)
+{
+	guard(mutex)(&lock);
+	if (active && running && (idle || fault) && vote(false))
+		return -EIO;
+	video = active;
+	if (!active && running && !fault)
+		mod_delayed_work(system_dfl_wq, &idle_work, HZ);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(cannon_ddr_video);
 
 static int power_event(struct notifier_block *nb, unsigned long event, void *data)
 {
@@ -278,15 +312,22 @@ static int start(void)
 			goto out;
 		}
 	}
-	ret = register_reboot_notifier(&shutdown_nb);
-	if (ret)
+	pmic_read = symbol_get(cannon_pmic_read16);
+	if (!pmic_read) {
+		ret = -EPROBE_DEFER;
 		goto out;
+	}
+	ret = register_reboot_notifier(&shutdown_nb);
+	if (ret) {
+		symbol_put(cannon_pmic_read16);
+		goto out;
+	}
 	mutex_lock(&lock);
-	/* First pin the highest voltage and rate. Keep DVS disabled. */
+	/* First pin the highest voltage and rate. */
 	request(MAX_REQ);
-	if (fw(0, 0) || fw(1, COMMON | DIS_DVS) ||
-	    readl_poll_timeout(spm + SPM_FLAGS, v, v == (COMMON | DIS_DVS), 10, 5000)) {
-		pr_err("cannon-ddr: firmware did not accept DFS-only mode\n");
+	if (fw(0, 0) || fw(1, COMMON) ||
+	    readl_poll_timeout(spm + SPM_FLAGS, v, v == COMMON, 10, 5000)) {
+		pr_err("cannon-ddr: firmware did not accept DVFS mode\n");
 		WRITE_ONCE(fault, true);
 		goto keep;
 	}

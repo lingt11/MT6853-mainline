@@ -27,6 +27,8 @@ install -m644 cannon-bmi220.fw /usr/lib/firmware/
 
 在手机上按上文安装模块。modprobe cannon-bmi220 自动加载 bmi270_core。按 name 为 bmi220 查找 IIO 节点。in_accel_{x,y,z}_raw 乘以 in_accel_scale 得到 m/s²，in_anglvel_{x,y,z}_raw 乘以 in_anglvel_scale 得到 rad/s。坐标为芯片坐标，未校准机身方向。未接入硬件数据就绪中断。
 
+未使用陀螺仪时关闭其测量，保留加速度计供计步使用。IIO 缓冲模式使用硬件 FIFO，按批读取六轴数据。加速度计与陀螺仪须设置为相同采样率，默认 100 Hz。时间戳根据每批读取时间及采样间隔估算。
+
 ## 硬件总线
 
 - SPI2 位于 0x11012000。BMI220 初始化数据分块装入控制器 FIFO，保持同一条 SPI 消息。消息结束中断由 spi-mt65xx 处理。Linux 的 spi0.0 编号可能随注册顺序变化。

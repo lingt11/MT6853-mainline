@@ -407,10 +407,22 @@ static void monitor(struct work_struct *work)
 			   (source_ma > USB_BASE_MA || ((rated_1a || rated_1500ma) && taper_ma > USB_BASE_MA)) ?
 				   msecs_to_jiffies(100) : 2 * HZ);
 }
+static bool watching;
+static int supply_event(struct notifier_block *nb, unsigned long event, void *psy)
+{
+	if (event != PSY_EVENT_PROP_CHANGED || psy != usb)
+		return NOTIFY_DONE;
+	mod_delayed_work(system_freezable_wq, &tick, 0);
+	return NOTIFY_OK;
+}
+static struct notifier_block supply_nb = { .notifier_call = supply_event };
+
 static void stop_guard(void)
 {
 	if (pm_registered)
 		unregister_pm_notifier(&charge_nb);
+	if (watching)
+		power_supply_unreg_notifier(&supply_nb);
 	cancel_delayed_work_sync(&tick);
 	if (pm_registered && reset_budget())
 		pr_err("cannon-chg: failed to restore USB budget on exit\n");
@@ -446,6 +458,7 @@ static int start_guard(void)
 			stop_thermal_guard();
 		}
 	}
+	watching = !power_supply_reg_notifier(&supply_nb);
 	pm_registered = !register_pm_notifier(&charge_nb);
 	queue_delayed_work(system_freezable_wq, &tick, 2 * HZ);
 	return 0;

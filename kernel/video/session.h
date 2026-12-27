@@ -208,6 +208,9 @@ static int firmware_open(unsigned int w, unsigned int h)
 	return setup_valid && configured == 1 ? 0 : -EIO;
 }
 
+extern int cannon_ddr_video(bool active);
+static int (*ddr_vote)(bool);
+
 static void release_session(void)
 {
 	/* No new VCU opens once teardown starts. Last file release includes
@@ -232,6 +235,11 @@ static void release_session(void)
 	vfree(shared);
 	input_frames = shared = shadow = NULL;
 	owner = NULL;
+	if (ddr_vote) {
+		ddr_vote(false);
+		symbol_put(cannon_ddr_video);
+		ddr_vote = NULL;
+	}
 	return;
 unsafe:
 	quarantined = true;
@@ -312,6 +320,15 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 	if (quarantined) {
 		ret = -EIO;
 		goto out;
+	}
+	ddr_vote = symbol_get(cannon_ddr_video);
+	if (ddr_vote) {
+		ret = ddr_vote(true);
+		if (ret) {
+			symbol_put(cannon_ddr_video);
+			ddr_vote = NULL;
+			goto out;
+		}
 	}
 	reset_stream();
 	hevc_encode = encode && format == V4L2_PIX_FMT_HEVC;
