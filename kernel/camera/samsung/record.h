@@ -55,9 +55,7 @@ static int queue_hd(const u8 *src, u32 pitch, u32 bytes, u32 rows)
 		/* Center the UHD crop on an even Bayer row and RAW10 group. */
 		if (pitch != 5056 || bytes != 5000 || rows != 3000)
 			return -EINVAL;
-		if (!ultra_hd)
-			memcpy(scratch, meter_base, HD_BYTES);
-		else for (u32 y = 0; y < 2160; y++)
+		for (u32 y = 0; y < 2160; y++)
 			memcpy(incoming + y * 4800, src + (420 + y) * pitch + 100, 4800);
 		return 0;
 	}
@@ -82,7 +80,8 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 	if (!dst)
 		return -EFAULT;
 	if (slot) {
-		int ret = process_slot(owner, slot->dma + SHOT_PAD, slot->capacity, vb, source->pix.width);
+		int ret = process_slot(owner, slot->dma + SHOT_PAD, slot->capacity, vb,
+				       source->wide ? (source->macro ? 1600 : 1632) : source->pix.width);
 
 		if (!ret)
 			goto ready;
@@ -90,10 +89,15 @@ static int convert_hd(u32 frame, u64 stamp, struct device *owner, struct cam_sho
 			return ret;
 		/* The lease remains valid for the entire fallback conversion. */
 		if (!scratch)
-			scratch = vzalloc(HD_BYTES);
+			scratch = vzalloc(source->wide ? 720U * 2048 : HD_BYTES);
 		if (!scratch)
 			return -ENOMEM;
-		if (!ultra_hd)
+		if (source->wide) {
+			ret = queue_hd(meter_base, 2048, source->macro ? 2000 : 2040,
+				       source->macro ? 1200 : 1224);
+			if (ret)
+				return ret;
+		} else if (!ultra_hd)
 			memcpy(scratch, meter_base, HD_BYTES);
 		else
 			for (u32 y = 0; y < 2160; y++)
@@ -169,7 +173,7 @@ static int consume_camsv(struct device *owner, struct cam_shot *slot,
 		return -ECANCELED;
 	meter_base = slot->buf + SHOT_PAD + (ultra_hd ? 420 * 5056 + 100 : 0);
 	ret = convert_hd(frame, stamp, owner, slot);
-	if (!ret)
+	if (!ret && !source->wide)
 		ret = meter_hd(ad, addr, frame);
 	meter_base = NULL;
 	return ret;
@@ -287,11 +291,11 @@ static void hd_worker(struct work_struct *work)
 			release_isp();
 		}
 	}
-	if (!n->wide && isp_ops && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
+	if (isp_ops && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
 		process_slot = symbol_get(cannon_camera_camsv);
 	direct_camsv = !!process_slot;
 	if (!direct_camsv && !scratch) {
-		scratch = vzalloc(HD_BYTES);
+		scratch = vzalloc(source->wide ? 720U * 2048 : HD_BYTES);
 		if (ultra_hd)
 			incoming = vzalloc(HD_BYTES);
 	}
@@ -339,7 +343,7 @@ static int hd_setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
 	if (n->pix.pixelformat == V4L2_PIX_FMT_NV12)
 		sizes[0] = max(sizes[0], n->pix.sizeimage + n->pix.width *
 			       (ALIGN(n->pix.height, 32) - n->pix.height) / 2);
-	if (!n->wide && n->pix.pixelformat == V4L2_PIX_FMT_NV12)
+	if (n->pix.pixelformat == V4L2_PIX_FMT_NV12)
 		sizes[0] = max_t(u32, sizes[0], n->pix.sizeimage + SZ_64K);
 	return 0;
 }
@@ -372,13 +376,6 @@ static int hd_start(struct vb2_queue *q, unsigned int count)
 		mutex_unlock(&stream_lock);
 		hd_return(n, VB2_BUF_STATE_QUEUED);
 		return -EBUSY;
-	}
-	if (n->wide)
-		scratch = vzalloc(720U * 2048);
-	if (n->wide && !scratch) {
-		mutex_unlock(&stream_lock);
-		hd_return(n, VB2_BUF_STATE_QUEUED);
-		return -ENOMEM;
 	}
 	publish_status = 0;
 	source = n;

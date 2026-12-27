@@ -17,6 +17,7 @@ static int capture_one(struct device *dev, struct i2c_adapter *ad,
 		.width = 1632, .height = 1224, .pitch = 2048, .stride_flags = 0x08010000,
 		.addr = 0x36,
 		.drop_late = true, .count = INT_MAX, .deliver = queue_hd, .publish = publish_hd,
+		.consume = direct_camsv ? consume_camsv : NULL,
 		.quarantined = &quarantined,
 		.check = ov_check, .stream = ov_stream,
 	};

@@ -118,7 +118,9 @@ static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, 
 	struct dip_crzo_tile *tile = (void *)dip->tiles;
 	const u32 pitch = dip->layout.plane[0].pitch, stride = width * 5 / 4;
 	const u32 rows = dip->layout.plane[0].rows;
-	const u32 visible = width == 1920 ? 540 : height;
+	const bool aux = cam2_width(width);
+	const u32 step = aux ? 544 : HD_HALF;
+	const u32 visible = aux ? cam2_split(width) : width == 1920 ? 540 : height;
 	const u32 bytes = CRZO_WIDTH * 5 / 4;
 	struct dip_store store = { .blit = blit, .dip = dip, .dst = dst, .nv12 = stream_nv12 };
 	const u32 input = dip->regs[0].value;
@@ -136,12 +138,15 @@ static int dip_tiled(struct cannon_dip *dip, const u8 *src, u8 *dst, u32 width, 
 	for (u32 top = 0; top < height; top += visible) {
 		u32 first = clamp_t(int, (int)top - 90, 0, height - rows);
 
-		for (u32 x = 0; x < width; x += HD_HALF) {
-			u32 crop = x == 0 ? 0 : x + HD_HALF == width ? CRZO_OVERLAP : CRZO_OVERLAP / 2;
+		for (u32 x = 0; x < width; x += step) {
+			/* Anchor the last tile at the right edge. Keep each
+			 * starting column aligned to a packed RAW10 group. */
+			u32 crop = !x ? 0 : x + step >= width ?
+				CRZO_WIDTH - (width - x) : (CRZO_WIDTH - step) / 2;
 			u32 left = (x - crop) * 5 / 4;
 
 			if (dip->camsv) {
-				/* FHD reads rows 0..719 then 360..1079. */
+				/* Both tile rows stay inside the visible crop. */
 				u32 offset = (width == 3840 ? 100 : 0) + left;
 
 				dip->regs[0].value = input + first * dip->camera_pitch;
@@ -212,18 +217,18 @@ static int dip_blit(void *src, const struct cannon_blit *blit)
 
 static int dip_nv12(const u8 *src, size_t bytes, struct vb2_buffer *vb)
 {
-	typeof(&cannon_camera_nv12) run;
+	typeof(&cannon_camera_mdp) run;
 	int ret;
 
 	guard(mutex)(&dip_lock);
 	if (!stream || !stream_nv12 || stream->quarantined || stream->failed ||
 	    !src || !vb || bytes != 4800U * 2160 || stream->layout.plane[0].rows != 2160)
 		return -EINVAL;
-	run = symbol_get(cannon_camera_nv12);
+	run = symbol_get(cannon_camera_mdp);
 	if (!run)
 		return -ENODEV;
-	ret = run(stream->dev, vb, dip_blit, (void *)src, 3840);
-	symbol_put(cannon_camera_nv12);
+	ret = run(stream->dev, vb, dip_blit, (void *)src, 3840, 0);
+	symbol_put(cannon_camera_mdp);
 	if (ret == -EHWPOISON)
 		dip_quarantine(stream, ret);
 	return ret;
@@ -239,19 +244,22 @@ module_param(camsv_direct_frames, ulong, 0444);
 int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
 		     struct vb2_buffer *vb, u32 width)
 {
-	typeof(&cannon_camera_nv12) run;
+	typeof(&cannon_camera_mdp) run;
 	struct dip_crzo_tile *tile;
 	struct cannon_dip *dip;
 	struct iommu_domain *domain;
 	u32 base, stride, input;
-	const u32 pitch = width == 3840 ? 5056 : width * 5 / 4;
-	const u32 size = pitch * (width == 3840 ? 3000 : width * 9 / 16);
+	const bool aux = cam2_width(width);
+	const u32 pitch = aux ? 2048 : width == 3840 ? 5056 : width * 5 / 4;
+	const u32 first = aux ? (width == 1632 ? 153 : 151) : width == 3840 ? 420 : 0;
+	const u32 pixels = width * (width * 9 / 16);
+	const u32 size = pitch * (first + width * 9 / 16);
 	int ret;
 
 	guard(mutex)(&dip_lock);
 	dip = stream;
 	if (!dip || !stream_nv12 || dip->failed || dip->quarantined ||
-	    (width != 1280 && width != 1920 && width != 3840) ||
+	    (!aux && width != 1280 && width != 1920 && width != 3840) ||
 	    dip->layout.plane[0].rows != (width == 3840 ? 2160 : 720) || !vb || !owner ||
 	    !dma || !IS_ALIGNED(dma, PAGE_SIZE) || capacity < size ||
 	    dma > U32_MAX - size)
@@ -260,20 +268,27 @@ int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
 	if (!domain || !iommu_is_dma_domain(domain) ||
 	    domain != iommu_get_domain_for_dev(dip->dev))
 		return -EXDEV;
-	run = symbol_get(cannon_camera_nv12);
+	/* CAM2 starts at BGGR. An odd top row selects GRBG and
+	 * preserves the full horizontal field for the hardware scaler. */
+	if (aux) {
+		if (!dip->cam2.cpu && dip_alloc_buffer(dip, &dip->cam2, 1632 * 918 * 3 / 2))
+			return -ENOMEM;
+		memset(dip->cam2.cpu + pixels * 3 / 2, 0xa5, SZ_64K);
+	}
+	run = symbol_get(cannon_camera_mdp);
 	if (!run)
 		return -ENODEV;
 	tile = (void *)dip->tiles;
 	base = dip->regs[0].value;
 	stride = dip->regs[4].value;
-	input = lower_32_bits(dma) + (width == 3840 ? 420 * 5056 : 0);
+	input = lower_32_bits(dma) + first * pitch;
 	dip->camera_pitch = pitch;
 	dip->regs[0].value = input;
 	dip->regs[4].value = (stride & ~DIP_FIELD) | pitch;
 	dip->cq->planes[0].stride = cpu_to_le32(dip->regs[4].value);
 	dip->camsv = true;
-	ret = run(dip->dev, vb, dip_blit, NULL, width);
-	symbol_put(cannon_camera_nv12);
+	ret = run(dip->dev, vb, dip_blit, NULL, width, aux ? dip->cam2.dma : 0);
+	symbol_put(cannon_camera_mdp);
 	if (ret == -EHWPOISON || dip->quarantined || !dip_idle(dip) ||
 	    readl(dip->base + DIP_DMA_EN1) || readl(dip->base + DIP_DMA_EN2)) {
 		dip_quarantine(dip, -EIO);
@@ -294,6 +309,8 @@ int cannon_camera_camsv(struct device *owner, dma_addr_t dma, size_t capacity,
 		dip_quarantine(dip, -EIO);
 		return -EHWPOISON;
 	}
+	if (aux && memchr_inv(dip->cam2.cpu + pixels * 3 / 2, 0xa5, SZ_64K))
+		return -EOVERFLOW;
 	if (!ret)
 		camsv_direct_frames++;
 	return ret;

@@ -177,7 +177,7 @@ struct cannon_dip {
 	struct clk *clk;
 	struct dip_layout layout;
 	struct dip_buffer raw;
-	struct dip_buffer nv12, back;
+	struct dip_buffer nv12, back, cam2;
 	struct dip_tile *tiles;
 	dma_addr_t tdri;
 	struct dip_cq *cq;
@@ -743,6 +743,7 @@ static int dip_suspend(struct device *dev)
 	if (dip_unstage(dip))
 		return -EIO;
 	dip_restore(dip);
+	dip_free_buffer(dip, &dip->cam2);
 	dip_free_buffer(dip, &dip->back);
 	dip_free_buffer(dip, &dip->nv12);
 	dip_free_buffer(dip, &dip->raw);

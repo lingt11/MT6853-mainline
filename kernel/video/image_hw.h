@@ -517,14 +517,18 @@ module_param(camera_nv12_frames, ulong, 0444);
  */
 static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, u32 top)
 {
-	const u32 h = width == 1920 ? 540 : width * 9 / 16, w = 320, pitch = 1408;
+	const bool aux = cam2_width(width);
+	const u32 step = aux ? 544 : 640;
+	const u32 span = min(step, width - x);
+	const u32 split = aux ? cam2_split(width) : width == 1920 ? 540 : width * 9 / 16;
+	const u32 h = top ? width * 9 / 16 - top : split, w = span / 2, pitch = 1408;
 	const u32 wh = h << 16 | w, hw = w << 16 | h;
 	struct mdp_source in = { packed, pitch, pitch * h };
 	int ret;
 
-	if (!packed || packed > U32_MAX - pitch * h || x > width - 640 || x % 640 ||
-	    (top && (width != 1920 || top != 540)) ||
-	    crop > 64 || crop % 32 || mdp_wedged || !mdp_guard ||
+	if (!packed || packed > U32_MAX - pitch * h || x >= width || x % step ||
+	    (top && (top != split || top >= width * 9 / 16)) ||
+	    crop > 704 - span || crop % 16 || mdp_wedged || !mdp_guard ||
 	    read_core_uv() < mdp_min_uv || mr(MDP_LARB) ||
 	    clk_get_rate(mdp_clk) != mdp_hz)
 		return -EAGAIN;
@@ -540,7 +544,7 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, 
 	mmask(0x3030, 0x38cfe0f, 0x605);
 	mmask(0x3258, 0x77f003f, 0);
 	dma_wmb();
-	for (u32 i = 0; i < 640; i += w) {
+	for (u32 i = 0; i < span; i += w) {
 		struct strip s = {
 			.rot_in = wh, .rot_out = wh, .buf = w << 16 | 0x4000,
 			.color = w, .sharp_in = hw, .sharp_out = hw,
@@ -568,17 +572,19 @@ static int camera_strip(dma_addr_t packed, u32 dst, u32 x, u32 crop, u32 width, 
  * or changing VENC ownership. The producer joins its worker before
  * returning, including on partial frame errors.
  */
-int cannon_camera_nv12(struct device *dev, struct vb2_buffer *vb,
-		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width)
+int cannon_camera_mdp(struct device *dev, struct vb2_buffer *vb,
+		    int (*run)(void *, const struct cannon_blit *), void *ctx, u32 width, dma_addr_t intermediate)
 {
-	const u32 bytes = width * (width * 9 / 16) * 3 / 2;
+	const bool aux = cam2_width(width);
+	const u32 bytes = aux ? 1280 * 720 * 3 / 2 : width * (width * 9 / 16) * 3 / 2;
 	struct cannon_blit b = { .strip = camera_strip, .width = width };
 	struct image_map wr = {};
 	struct device_node *np;
 	struct platform_device *larb;
 	int ret = -EAGAIN;
 
-	if ((width != 1280 && width != 1920 && width != 3840) ||
+	if ((!aux && width != 1280 && width != 1920 && width != 3840) ||
+	    (aux && (!intermediate || intermediate > U32_MAX - width * (width * 9 / 16) * 3 / 2)) ||
 	    !mdp || vb2_plane_size(vb, 0) < bytes + SZ_64K ||
 	    !of_device_is_compatible(dev->of_node, "mediatek,mt6853-dip"))
 		return ret;
@@ -599,8 +605,25 @@ int cannon_camera_nv12(struct device *dev, struct vb2_buffer *vb,
 		ret = -EAGAIN;
 		goto unmap;
 	}
-	b.dst = wr.addr;
+	b.dst = aux ? intermediate : wr.addr;
 	ret = run(ctx, &b);
+	if (!ret && aux) {
+		/* Scale the assembled frame once so all six tiles share
+		 * the same filter phase across their boundaries. */
+		struct transform t = {
+			.src = { .width = width, .height = width * 9 / 16,
+				 .pixelformat = V4L2_PIX_FMT_NV12 },
+			.crop = { 0, 0, width, width * 9 / 16 },
+			.dst = { .width = 1280, .height = 720, .sizeimage = bytes,
+				 .pixelformat = V4L2_PIX_FMT_NV12 },
+		};
+
+		ret = image_mdp(&t, b.dst, wr.addr);
+		if (ret == bytes)
+			ret = 0;
+		if (ret == -ETIMEDOUT || quarantined)
+			mdp_wedged = true;
+	}
 	if (mdp_wedged) {
 		__module_get(THIS_MODULE);
 		return -EHWPOISON;
@@ -614,4 +637,4 @@ unmap:
 		camera_nv12_frames++;
 	return ret;
 }
-EXPORT_SYMBOL_GPL(cannon_camera_nv12);
+EXPORT_SYMBOL_GPL(cannon_camera_mdp);
