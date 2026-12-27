@@ -273,7 +273,12 @@ static int cannon_fh_hop(struct cannon_cluster *c, u32 dds)
 			break;
 		udelay(10);
 	}
-	writel((readl(c->pll) & ~FH_DDS_MASK) | mon | BIT(31), c->pll);
+	/* A timeout can leave MON at zero or at an intermediate DDS.
+	 * Hand back the unchanged PLL setting unless the hop completed.
+	 */
+	if (mon == dds)
+		writel((readl(c->pll) & ~FH_DDS_MASK) | dds | BIT(31),
+		       c->pll);
 	writel(readl(cannon_fhctl + FH_HP_EN) & ~BIT(id),
 	       cannon_fhctl + FH_HP_EN);
 	mb();
@@ -303,11 +308,19 @@ static int cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
 	if (cur_clk < o->clk_div)
 		cannon_set_clkdiv(c, o->clk_div);
 
+	/* A failed divider write would run the new VCO too fast. */
+	if (cannon_get_posdiv(c) != max(cur_pos, o->pos_div) ||
+	    cannon_get_clkdiv(c) != max(cur_clk, o->clk_div))
+		return -EIO;
+
 	vco = o->freq_khz * o->pos_div * o->clk_div;
 	dds = ((vco / 1000) << 14) / 26;
 	ret = cannon_fh_hop(c, dds & FH_DDS_MASK);
 	if (ret)
 		return ret;
+
+	if ((readl(c->pll) & FH_DDS_MASK) != dds)
+		return -EIO;
 
 	if (cur_clk > o->clk_div)
 		cannon_set_clkdiv(c, o->clk_div);

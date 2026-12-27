@@ -4,7 +4,7 @@
 
 ## 内核构建
 
-在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[USB 中断与电源管理补丁](usb-lifetime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[面板时序补丁](display/refresh.patch)、[显示中断初始化补丁](display/early-irq.patch)、[显示回调生命周期补丁](display/irq-lifetime.patch)、[外围时钟补丁](idle-gates.patch)、[基础总线时钟补丁](infra-clocks.patch)、[UFS 空闲门控补丁](ufs-idle.patch) 和[异常恢复补丁](reliability.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，在相机和视频时钟补丁之后应用[局部门控补丁](local-clocks.patch)，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
+在 Linux 源码目录依次应用 [cannon.patch](cannon.patch)、[USB 中断补丁](usb-irq.patch)、[USB 主机时钟补丁](usb-runtime.patch)、[USB 中断与电源管理补丁](usb-lifetime.patch)、[显示电源管理补丁](display/runtime-pm.patch)、[显示同步补丁](display/vblank.patch)、[面板时序补丁](display/refresh.patch)、[显示中断初始化补丁](display/early-irq.patch)、[显示回调生命周期补丁](display/irq-lifetime.patch)、[显示中断门控补丁](display/irq-power.patch)、[外围时钟补丁](idle-gates.patch)、[基础总线时钟补丁](infra-clocks.patch)、[UFS 空闲门控补丁](ufs-idle.patch) 和[异常恢复补丁](reliability.patch)，以 [cannon.config](cannon.config) 为基础配置。[cannon-linux.dts](cannon-linux.dts) 和对应 DTB 是基础设备树。按 [DDR 驱动说明](ddr/)内建 MT6853 内存带宽管理。按目标功能合并 [相机](camera/)、[视频](video/) 和 [microSD](sd/) 的补丁、配置与节点，在相机和视频时钟补丁之后应用[局部门控补丁](local-clocks.patch)，再生成整机 DTB。内核从 arm64 的 head.S 内嵌 DTB，更新后需重新汇编 head.o 并链接 Image。
 
 保留 `clk_ignore_unused`，新增外设需在设备树中声明时钟依赖。最终设备树的 `linux,initrd-end` 须与压缩后的 initramfs 长度匹配。
 

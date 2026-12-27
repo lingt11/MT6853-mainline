@@ -1,0 +1,150 @@
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -804,6 +804,11 @@
+ 		return;
+ 	}
+ 
++	if (of_machine_is_compatible("xiaomi,cannon")) {
++		for (int i = 0; i < mtk_crtc->ddp_comp_nr; i++)
++			mtk_ddp_comp_register_vblank_cb(mtk_crtc->ddp_comp[i],
++						       mtk_crtc_ddp_irq, crtc);
++	}
+ 	drm_crtc_vblank_on(crtc);
+ 	smp_store_release(&mtk_crtc->enabled, true);
+ }
+@@ -843,6 +848,14 @@
+ 	drm_crtc_wait_one_vblank(crtc);
+ 
+ 	drm_crtc_vblank_off(crtc);
++	if (of_machine_is_compatible("xiaomi,cannon")) {
++		/* A frame callback can program more than its own component.
++		 * Drain all callbacks before stopping the first component.
++		 */
++		smp_store_release(&mtk_crtc->enabled, false);
++		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
++			mtk_ddp_comp_unregister_vblank_cb(mtk_crtc->ddp_comp[i]);
++	}
+ 	mtk_crtc_ddp_hw_fini(mtk_crtc);
+ 	mtk_ddp_comp_power_off(comp);
+ 
+@@ -1205,6 +1218,10 @@
+ 		mtk_crtc->ddp_comp_nr++;
+ 	}
+ 
++	/* Cannon publishes callbacks after powering the complete path. */
++	if (of_machine_is_compatible("xiaomi,cannon"))
++		return 0;
++
+ 	/* Publish callbacks only after all fallible setup has completed. */
+ 	for (i = 0; i < path_len; i++)
+ 		mtk_ddp_comp_register_vblank_cb(mtk_crtc->ddp_comp[i],
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -166,6 +166,7 @@
+ 	struct cmdq_client_reg		cmdq_reg;
+ 	const struct mtk_disp_ovl_data	*data;
+ 	int				vblank_irq;
++	bool				clocked_irq;
+ 	void				(*vblank_cb)(void *data);
+ 	void				*vblank_cb_data;
+ };
+@@ -262,14 +263,26 @@
+ int mtk_ovl_clk_enable(struct device *dev)
+ {
+ 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
++	int ret = clk_prepare_enable(ovl->clk);
+ 
+-	return clk_prepare_enable(ovl->clk);
++	if (!ret && ovl->clocked_irq) {
++		writel(0, ovl->regs + DISP_REG_OVL_INTEN);
++		writel(0, ovl->regs + DISP_REG_OVL_INTSTA);
++		readl(ovl->regs + DISP_REG_OVL_INTEN);
++		enable_irq(ovl->vblank_irq);
++	}
++	return ret;
+ }
+ 
+ void mtk_ovl_clk_disable(struct device *dev)
+ {
+ 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+ 
++	if (ovl->clocked_irq) {
++		writel(0, ovl->regs + DISP_REG_OVL_INTEN);
++		readl(ovl->regs + DISP_REG_OVL_INTEN);
++		disable_irq(ovl->vblank_irq);
++	}
+ 	clk_disable_unprepare(ovl->clk);
+ }
+ 
+@@ -660,9 +673,11 @@
+ 	priv->secondary = of_device_is_compatible(dev->of_node, "mediatek,mt6853-disp-ovl");
+ 	platform_set_drvdata(pdev, priv);
+ 
++	priv->clocked_irq = of_machine_is_compatible("xiaomi,cannon");
+ 	priv->vblank_irq = irq;
+ 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
+-			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
++			       priv->clocked_irq ? IRQF_NO_AUTOEN : IRQF_TRIGGER_NONE,
++			       dev_name(dev), priv);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
+ 
+--- a/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
+@@ -84,6 +84,7 @@
+ 	struct cmdq_client_reg		cmdq_reg;
+ 	const struct mtk_disp_rdma_data	*data;
+ 	int				vblank_irq;
++	bool				clocked_irq;
+ 	void				(*vblank_cb)(void *data);
+ 	void				*vblank_cb_data;
+ 	u32				fifo_size;
+@@ -164,14 +165,26 @@
+ int mtk_rdma_clk_enable(struct device *dev)
+ {
+ 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
++	int ret = clk_prepare_enable(rdma->clk);
+ 
+-	return clk_prepare_enable(rdma->clk);
++	if (!ret && rdma->clocked_irq) {
++		writel(0, rdma->regs + DISP_REG_RDMA_INT_ENABLE);
++		writel(0, rdma->regs + DISP_REG_RDMA_INT_STATUS);
++		readl(rdma->regs + DISP_REG_RDMA_INT_ENABLE);
++		enable_irq(rdma->vblank_irq);
++	}
++	return ret;
+ }
+ 
+ void mtk_rdma_clk_disable(struct device *dev)
+ {
+ 	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+ 
++	if (rdma->clocked_irq) {
++		writel(0, rdma->regs + DISP_REG_RDMA_INT_ENABLE);
++		readl(rdma->regs + DISP_REG_RDMA_INT_ENABLE);
++		disable_irq(rdma->vblank_irq);
++	}
+ 	clk_disable_unprepare(rdma->clk);
+ }
+ 
+@@ -350,13 +363,16 @@
+ 	if (ret && (ret != -EINVAL))
+ 		return dev_err_probe(dev, ret, "Failed to get rdma fifo size\n");
+ 
+-	/* Disable and clear pending interrupts */
+-	writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
+-	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
++	if (!of_machine_is_compatible("xiaomi,cannon")) {
++		writel(0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
++		writel(0, priv->regs + DISP_REG_RDMA_INT_STATUS);
++	}
+ 
++	priv->clocked_irq = of_machine_is_compatible("xiaomi,cannon");
+ 	priv->vblank_irq = irq;
+ 	ret = devm_request_irq(dev, irq, mtk_disp_rdma_irq_handler,
+-			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
++			       priv->clocked_irq ? IRQF_NO_AUTOEN : IRQF_TRIGGER_NONE,
++			       dev_name(dev), priv);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
+ 

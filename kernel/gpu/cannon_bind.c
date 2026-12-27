@@ -192,8 +192,12 @@ static int mfg_fh_hop(u32 dds)
 			break;
 		udelay(10);
 	}
-	writel((readl(apmixed + MFGPLL_CON1) & ~FH_DDS_MASK) | mon | BIT(31),
-	       apmixed + MFGPLL_CON1);
+	/* A timeout can leave MON at zero or at an intermediate DDS.
+	 * Hand back the unchanged PLL setting unless the hop completed.
+	 */
+	if (mon == dds)
+		writel((readl(apmixed + MFGPLL_CON1) & ~FH_DDS_MASK) | dds | BIT(31),
+		       apmixed + MFGPLL_CON1);
 	writel(readl(fhctl + FH_HP_EN) & ~BIT(MFG_FH_ID),
 	       fhctl + FH_HP_EN);
 	mb();
@@ -204,6 +208,10 @@ static int mfg_fh_hop(u32 dds)
 		       dds, mon);
 		return -ETIMEDOUT;
 	}
+	/* Require the exact PCW and divide-by-four before lowering voltage. */
+	if ((readl(apmixed + MFGPLL_CON1) & (FH_DDS_MASK | GENMASK(26, 24))) !=
+	    (dds | (2u << 24)))
+		return -EIO;
 	return 0;
 }
 
@@ -243,7 +251,6 @@ static int mfg_set_volt(u32 vgpu, u32 vsram)
 	int rv = pmic_read16(VPROC1_DBG0);
 	int rs = pmic_read16(VSRAM_MD_VOSEL1);
 	u32 cur_v, cur_s, delay = 0;
-	bool rising;
 
 	if (rv < 0 || rs < 0)
 		return -EIO;
@@ -254,7 +261,6 @@ static int mfg_set_volt(u32 vgpu, u32 vsram)
 		       cur_v, cur_s);
 		return -ERANGE;
 	}
-	rising = vgpu > cur_v;
 	if (vgpu > cur_v) {
 		if (mfg_vsram_write(vsram))
 			return -EIO;
@@ -275,9 +281,19 @@ static int mfg_set_volt(u32 vgpu, u32 vsram)
 		delay = settle_us(vsram > cur_s, vsram > cur_s ?
 				  vsram - cur_s : cur_s - vsram);
 	}
-	(void)rising;
 	if (delay)
 		udelay(delay);
+
+	/* Check the actual rails, not just the PMIC programming registers. */
+	if (vgpu > cur_v || vsram > cur_s) {
+		if (read_poll_timeout(pmic_read16, rv,
+				      rv >= 0 && VPROC_BASE + (rv & 127) * VPROC_STEP >= vgpu,
+				      10, 1000, false, VPROC1_DBG0) ||
+		    read_poll_timeout(pmic_read16, rs,
+				      rs >= 0 && VSRAM_BASE + ((rs >> 8) & 127) * VSRAM_STEP >= vsram,
+				      10, 1000, false, VSRAM_MD_VOSEL1))
+			return -EIO;
+	}
 	return 0;
 }
 
@@ -293,6 +309,10 @@ static int mfg_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (parked) {
 		mutex_unlock(&gpu_clk_lock);
 		return -EBUSY;
+	}
+	if ((readl(apmixed + MFGPLL_CON1) & GENMASK(26, 24)) != (2u << 24)) {
+		mutex_unlock(&gpu_clk_lock);
+		return -EIO;
 	}
 	cur_hz = mfg_read_hz();
 	if (cur_hz < o->khz * 1000UL) {
@@ -624,7 +644,11 @@ static int __init bind_gpu(void)
 
 	/* Switch MFGPLL to posdiv 4 at 390 MHz while parked on the ref clock. */
 	writel(TOP_MFG_PLL_SEL, topckg + TOP_CLK_CFG_4_CLR);
-	mb();
+	if (readl_poll_timeout(topckg + TOP_CLK_CFG_4, v,
+			       !(v & TOP_MFG_PLL_SEL), 5, 1000)) {
+		err = -ETIMEDOUT;
+		goto err_sym;
+	}
 	udelay(5);
 	writel(BIT(31) | (2u << 24) | mfg_dds(390000), apmixed + MFGPLL_CON1);
 	udelay(20);
