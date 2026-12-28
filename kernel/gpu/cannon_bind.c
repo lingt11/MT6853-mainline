@@ -34,7 +34,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_domain.h>
-#include "gpu.inc"
+#include <gpu.inc>
 
 #define APMIXED_BASE		0x1000c000
 #define MFGPLL_CON0		0x268

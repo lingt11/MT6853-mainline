@@ -139,7 +139,7 @@ static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
 #define VOL_EVENT BIT(0)
 #define PWR_EVENT BIT(1)
 static unsigned int vol_irq, pwr_irq, confirmed;
-static unsigned long events;
+static unsigned long events, power_check;
 static bool key_irqs = true;
 static bool pwr_blocked, pwr_ready;
 static unsigned int missed;
@@ -175,10 +175,18 @@ static void key_poll_work(struct work_struct *w)
 	bool volup = !(mem1 & BIT(0));
 	bool voldn = !(mem1 & BIT(1));
 	unsigned int delay = suspended ? 30 : 24;
-	int v;
+	/* A volume debounce burst need not cause a PMIF transfer on every tick.
+	 * Keep the power key watchdog independent of keypad traffic. */
+	bool check = suspended || (pending & PWR_EVENT) || keys[2].stable ||
+		     keys[2].count || !(confirmed & PWR_EVENT) ||
+		     READ_ONCE(pwr_blocked) || time_after_eq(jiffies, power_check);
+	int v = BIT(1);
 
 	polls++;
-	v = pmic_read16(MT6359_TOPSTATUS);
+	if (check) {
+		v = pmic_read16(MT6359_TOPSTATUS);
+		power_check = jiffies + msecs_to_jiffies(250);
+	}
 	if (!suspended) {
 		if (pending & VOL_EVENT) {
 			if (volup || voldn) {
@@ -215,7 +223,14 @@ static void key_poll_work(struct work_struct *w)
 			if (keys[i].count || keys[i].stable)
 				delay = 10;
 	}
-	queue_delayed_work(system_dfl_wq, to_delayed_work(w), msecs_to_jiffies(delay));
+	unsigned long ticks = msecs_to_jiffies(delay);
+
+	if (!check) {
+		unsigned long now = jiffies;
+
+		ticks = time_before(now, power_check) ? min(ticks, power_check - now) : 0;
+	}
+	queue_delayed_work(system_dfl_wq, to_delayed_work(w), ticks);
 }
 
 static void start_key_irqs(void)

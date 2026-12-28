@@ -29,7 +29,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/workqueue.h>
-#include "focaltech_fw.inc"
+#include <focaltech_fw.inc>
 
 #define TOUCH_SCK_HZ 3250000UL
 #define GPIO_BASE	0x10005000
@@ -524,8 +524,11 @@ static void touch_poll_work(struct work_struct *w)
 	delay = touch_irq && !missed_edge ? 64 : 16;
 	if (READ_ONCE(irq_monitor))
 		delay = 250;
-	if (touch_active || time_before(jiffies, touch_until))
+	if (touch_active)
 		delay = 4;
+	else if (time_before(jiffies, touch_until))
+		/* After release a working IRQ schedules immediate SPI work. */
+		delay = READ_ONCE(irq_monitor) ? 16 : 4;
 	queue_delayed_work(system_freezable_wq, &touch_poll_dw,
 			   msecs_to_jiffies(delay));
 }

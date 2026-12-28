@@ -10,7 +10,7 @@
 #define POWER_BITS (BIT(0) | BIT(2))
 #define CHR_EDGE BIT(MT6359_IRQ_CHRDET_EDGE - MT6359_IRQ_PSC_BASE)
 #define PSC_OWNED (POWER_BITS | CHR_EDGE)
-enum { KEY_LINE, USB_LINE, AUDIO_LINE, NUM_LINES };
+enum { KEY_LINE, USB_LINE, AUDIO_LINE, RTC_LINE, NUM_LINES };
 static struct irq_domain *pmic_domain;
 static struct fwnode_handle *irq_node;
 static unsigned int lines[NUM_LINES], parent_irq;
@@ -20,7 +20,12 @@ static DEFINE_MUTEX(irq_setup_lock);
 static BLOCKING_NOTIFIER_HEAD(audio_irq);
 module_param(blocked, bool, 0444);
 
-static struct irq_chip pmic_chip = { .name = "mt6359p-cannon" };
+static int line_wake(struct irq_data *d, unsigned int on)
+{
+	return irq_set_irq_wake(parent_irq, on);
+}
+
+static struct irq_chip pmic_chip = { .name = "mt6359p-cannon", .irq_set_wake = line_wake };
 static int map_line(struct irq_domain *d, unsigned int irq, irq_hw_number_t hwirq)
 {
 	irq_set_chip_and_handler(irq, &pmic_chip, handle_simple_irq);
@@ -61,6 +66,15 @@ static irqreturn_t dispatch(int irq, void *data)
 				handle_nested_irq(lines[KEY_LINE]);
 			if (status & CHR_EDGE)
 				handle_nested_irq(lines[USB_LINE]);
+		}
+		if (top & BIT(MT6359_SCK_TOP)) {
+			if (regmap_read(pmic_map, MT6359_SCK_TOP_INT_STATUS0, &status))
+				break;
+			if (status & BIT(0)) {
+				handle_nested_irq(lines[RTC_LINE]);
+				if (regmap_write(pmic_map, MT6359_SCK_TOP_INT_STATUS0, BIT(0)))
+					break;
+			}
 		}
 		if (top & BIT(MT6359_AUD_TOP))
 			handle_nested_irq(lines[AUDIO_LINE]);
@@ -180,3 +194,10 @@ int cannon_accdet_notify(struct notifier_block *nb, bool add)
 	return blocking_notifier_chain_register(&audio_irq, nb);
 }
 EXPORT_SYMBOL_GPL(cannon_accdet_notify);
+
+int cannon_pmic_rtc_irq(void);
+int cannon_pmic_rtc_irq(void)
+{
+	return setup_irq() ? -ENXIO : (int)lines[RTC_LINE];
+}
+EXPORT_SYMBOL_GPL(cannon_pmic_rtc_irq);

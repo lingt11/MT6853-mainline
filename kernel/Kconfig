@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Cannon board modules"
+	depends on ARM64 && MODULES
+
+config CANNON_WIFI_PMIC
+	tristate "wifi/pmic"
+	depends on m
+	depends on REGMAP && POWER_SUPPLY && REGULATOR
+
+config CANNON_RTC
+	tristate "rtc"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+	depends on RTC_CLASS
+
+config CANNON_INPUT
+	tristate "input"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+	depends on INPUT
+
+config CANNON_GAUGE
+	tristate "gauge"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+
+config CANNON_CPUFREQ
+	tristate "cpufreq"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+
+config CANNON_GPU
+	tristate "gpu"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+
+config CANNON_CHARGE
+	tristate "charge"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+
+config CANNON_BACKLIGHT
+	tristate "backlight"
+	depends on m
+
+config CANNON_SOC
+	tristate "soc"
+	depends on m
+
+config CANNON_DISPLAY
+	tristate "display"
+	depends on m
+
+config CANNON_IR
+	tristate "ir"
+	depends on m
+
+config CANNON_RNG
+	tristate "rng"
+	depends on m
+
+config CANNON_SD
+	tristate "sd"
+	depends on m
+
+config CANNON_SENSORS
+	tristate "sensors"
+	depends on m
+
+config CANNON_AUDIO_MFD
+	tristate "audio/mfd"
+	depends on m
+	depends on CANNON_WIFI_PMIC
+
+config CANNON_AUDIO_AMP
+	tristate "audio/amp"
+	depends on m
+
+config CANNON_AUDIO_MACHINE
+	tristate "audio/machine"
+	depends on m
+
+config CANNON_AUDIO_PINMUX
+	tristate "audio/pinmux"
+	depends on m
+
+config CANNON_CAMERA
+	tristate "camera"
+	depends on m
+
+config CANNON_CAMERA_ISP
+	tristate "camera/isp"
+	depends on m
+
+config CANNON_CAMERA_OV8856_OFILM
+	tristate "camera/ov8856-ofilm"
+	depends on m
+
+config CANNON_VIDEO
+	tristate "video"
+	depends on m
+
+config CANNON_WIFI_EMI
+	tristate "wifi/emi"
+	depends on m
+
+config CANNON_WIFI_CONN
+	tristate "wifi/conn"
+	depends on m
+
+config CANNON_WIFI_BIND
+	tristate "wifi/bind"
+	depends on m
+
+config CANNON_WIFI_WIFINODE
+	tristate "wifi/wifinode"
+	depends on m
+
+config CANNON_WIFI_WIFION
+	tristate "wifi/wifion"
+	depends on m
+
+config CANNON_BT
+	tristate "bt"
+	depends on m
+
+config CANNON_GNSS
+	tristate "gnss"
+	depends on m
+
+endmenu

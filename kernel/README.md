@@ -8,23 +8,19 @@
 
 保留 `clk_ignore_unused`，新增外设需在设备树中声明时钟依赖。最终设备树的 `linux,initrd-end` 须与压缩后的 initramfs 长度匹配。
 
-从仓库根目录构建外置模块。令 `KDIR` 指向已完整构建的内核目录，`VENDOR_SRC` 指向含 `drivers/misc/mediatek` 的厂商源码根目录。两者都用绝对路径。
+### 板级模块
+
+配置内核前将本目录的 `Kconfig` 复制到 Linux 源码根目录并命名为 `Kconfig.cannon`，在 Linux 顶层 Kconfig 末尾加入一行 `source "Kconfig.cannon"`。使用 `cannon.config` 执行 olddefconfig，按需在 Cannon board modules 菜单选择模块。DDR 仍随内核内建。
+
+在仓库根目录执行以下命令。KDIR 指向已编译的内核目录，VENDOR_SRC 指向包含 drivers/misc/mediatek 的厂商源码根目录，均使用绝对路径。
 
 ```sh
-export ARCH=arm64 LLVM=1
-make -C "$KDIR" M="$PWD/kernel/wifi/pmic" VENDOR_SRC="$VENDOR_SRC" modules
-make -C "$KDIR" M="$PWD/kernel/gauge" \
-  KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules
+make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel" VENDOR_SRC="$VENDOR_SRC" modules
 ```
 
-先加载 PMIC 模块。CPUFreq 从两个共享 OPP 表生成频率列表，GPU 使用 Panfrost 的 OPP 表。核心和 SRAM 调压依赖 `cannon_battery` 提供的六条 Regulator 电源轨，须同步更新设备树、PMIC、CPUFreq 和 GPU 模块。按键和[耳机检测](audio/machine/)分别接收 MT6359P 子中断，不要求彼此的加载顺序。
+默认批量构建 PMIC、RTC、按键和触摸，其他外置模块仍可按目录独立构建。菜单只选择本次要编译的模块，不决定启动镜像包含哪些模块。需要额外厂商源码、补丁或外部符号表的模块仍需按各目录说明准备。触摸固件和 GPU 设备树头文件由 Kbuild 生成。
 
-触控固件和 GPU 覆盖层需要先生成 C 头文件。从仓库根目录调用各自的构建脚本即可。
-
-```sh
-bash kernel/input/build-modules.sh "$KDIR"
-bash kernel/gpu/build-modules.sh "$KDIR"
-```
+先加载 PMIC，再加载 RTC、按键及耳机检测。RTC 通过 PMIC 共享中断提供单次闹钟。CPUFreq 和 Panfrost 使用 OPP 表，依赖 PMIC 提供的六条 Regulator 电源轨，须同步更新设备树、PMIC、CPUFreq 和 GPU 模块。
 
 ## 依赖顺序
 
