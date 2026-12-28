@@ -194,12 +194,29 @@ static int vote(bool low)
 
 #include "icc.inc"
 
+static void sample_emi(struct work_struct *work)
+{
+	guard(mutex)(&lock);
+	if (!running || fault)
+		return;
+	/* MT6853 exposes six threshold bits, not a byte counter. */
+	emi_gear = fls(readl(rc + EMI_STATUS) & 0x3f);
+	if (emi_gear >= 5 && idle)
+		vote(false);
+	else if (emi_gear < 5 && !reserved && !video && !idle)
+		queue_delayed_work(system_dfl_wq, &idle_work, HZ);
+	queue_delayed_work(system_freezable_wq, to_delayed_work(work),
+			   msecs_to_jiffies(250));
+}
+static DECLARE_DELAYED_WORK(emi_work, sample_emi);
+
 static void idle_workfn(struct work_struct *work)
 {
 	int i;
 
 	mutex_lock(&lock);
-	if (!running || fault || idle || video || reserved)
+	if (!running || fault || idle || video || reserved ||
+	    fls(readl(rc + EMI_STATUS) & 0x3f) >= 5)
 		goto out;
 	for (i = 0; i < ARRAY_SIZE(clients); i++)
 		if (clients[i].busy)
@@ -270,6 +287,11 @@ static int shutdown_vote(struct notifier_block *nb, unsigned long event, void *d
 	mutex_lock(&lock);
 	if (running)
 		vote(false);
+	WRITE_ONCE(bw_ready, false);
+	if (bw_owned) {
+		writel(0, rc + SW_GPU);
+		writel(0, rc + SW_MM);
+	}
 	WRITE_ONCE(running, false);
 	mutex_unlock(&lock);
 	return NOTIFY_DONE;
@@ -375,7 +397,12 @@ static int start(void)
 	writel(0x6698054b, rc);
 	writel(0, rc + FORCE);
 	if (!vote(false) && !fault) {
+		bw_owned = !readl(rc + SW_GPU) && !readl(rc + SW_MM);
 		WRITE_ONCE(running, true);
+		program_bw();
+		WRITE_ONCE(bw_ready, true);
+		schedule_work(&refresh_work);
+		queue_delayed_work(system_freezable_wq, &emi_work, HZ);
 		mod_delayed_work(system_dfl_wq, &idle_work, HZ);
 	}
 keep:

@@ -31,13 +31,13 @@ config CANNON_CPUFREQ
 	tristate "cpufreq"
 	depends on m
 	depends on CANNON_WIFI_PMIC
-	depends on CPU_FREQ && PM_OPP && REGULATOR
+	depends on CPU_FREQ && COMMON_CLK && PM_OPP && REGULATOR
 
 config CANNON_GPU
 	tristate "gpu"
 	depends on m
 	depends on CANNON_WIFI_PMIC
-	depends on COMMON_CLK && PM_OPP && OF_OVERLAY && PM_GENERIC_DOMAINS
+	depends on COMMON_CLK && PM_OPP && OF && PM_GENERIC_DOMAINS
 
 config CANNON_CHARGE
 	tristate "charge"

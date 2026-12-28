@@ -26,7 +26,6 @@
 #include <dt-bindings/clock/mt8192-clk.h>
 #include <linux/clk-provider.h>
 #include <linux/regulator/consumer.h>
-#include <linux/clkdev.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -34,7 +33,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pm_domain.h>
-#include <gpu.inc>
+#include <linux/platform_device.h>
 
 #define APMIXED_BASE		0x1000c000
 #define MFGPLL_CON0		0x268
@@ -114,8 +113,6 @@ static const struct cannon_gpu_opp gpu_opps[] = {
 static DEFINE_MUTEX(gpu_clk_lock);
 static bool parked;
 static void __iomem *apmixed, *topckg, *spm, *mfgcfg, *fhctl, *infra, *aux10215;
-static int overlay;
-static struct clk_lookup *lookup;
 static struct clk_hw mfg_clk_hw;
 static struct generic_pm_domain mfg_pd;
 static bool pd_off = true;
@@ -557,7 +554,7 @@ static int mfg_pd_power_off(struct generic_pm_domain *pd)
 	return restore ?: ret;
 }
 
-static int __init bind_gpu(void)
+static int bind_gpu(struct platform_device *pdev)
 {
 	struct device_node *np, *pd_node;
 	int err;
@@ -570,7 +567,7 @@ static int __init bind_gpu(void)
 	np = of_find_node_by_path("/gpu@13000000");
 	if (!np)
 		return -ENODEV;
-	err = of_device_is_available(np) ? -EBUSY : 0;
+	err = of_device_is_available(np) ? 0 : -ENODEV;
 	of_node_put(np);
 	if (err)
 		return err;
@@ -696,12 +693,6 @@ static int __init bind_gpu(void)
 		of_node_put(pd_node);
 		goto err_sym;
 	}
-	err = of_genpd_add_provider_simple(pd_node, &mfg_pd);
-	if (err) {
-		pr_err("cannon-mfg: add genpd provider failed %d\n", err);
-		goto err_domain;
-	}
-
 	/* Register rate-capable GPU clock. */
 	{
 		static struct clk_init_data clk_init = {
@@ -711,37 +702,27 @@ static int __init bind_gpu(void)
 		};
 
 		mfg_clk_hw.init = &clk_init;
-		err = clk_hw_register(NULL, &mfg_clk_hw);
+		err = clk_hw_register(&pdev->dev, &mfg_clk_hw);
 		if (err) {
 			pr_err("cannon-mfg: clk_hw_register failed %d\n", err);
-			goto err_provider;
+			goto err_domain;
 		}
 	}
-	lookup = clkdev_hw_create(&mfg_clk_hw, NULL, "13000000.gpu");
-	if (!lookup) {
-		err = -ENOMEM;
+	/* Publish the domain last. Attachment must imply a usable clock. */
+	err = of_clk_add_hw_provider(pd_node, of_clk_hw_simple_get, &mfg_clk_hw);
+	if (err)
 		goto err_clock;
-	}
-	err = of_overlay_fdt_apply(gpu_dtbo, sizeof(gpu_dtbo), &overlay, NULL);
+	err = of_genpd_add_provider_simple(pd_node, &mfg_pd);
 	if (err) {
-		pr_err("cannon-mfg: overlay failed %d\n", err);
-		if (overlay && of_overlay_remove(&overlay)) {
-			/* The surviving overlay may still call into this module. */
-			of_node_put(pd_node);
-			return 0;
-		}
-		goto err_lookup;
+		of_clk_del_provider(pd_node);
+		goto err_clock;
 	}
 	of_node_put(pd_node);
 	init_resources();
 	return 0;
 
-err_lookup:
-	clkdev_drop(lookup);
 err_clock:
 	clk_hw_unregister(&mfg_clk_hw);
-err_provider:
-	of_genpd_del_provider(pd_node);
 err_domain:
 	of_node_put(pd_node);
 	/* Never unload callbacks or unmap registers under a live domain. */
@@ -776,7 +757,36 @@ err_unmap:
 		iounmap(mfgcfg);
 	return err;
 }
-/* Keep clock, genpd and overlay alive until reboot. */
-module_init(bind_gpu);
+/* Binding the supplier releases the deferred Panfrost probe. */
+static const struct of_device_id mfg_match[] = {
+	{ .compatible = "cannon,mfg-pd" }, {}
+};
+static struct platform_driver mfg_driver = {
+	.driver = {
+		.name = "cannon-mfg",
+		.of_match_table = mfg_match,
+		.suppress_bind_attrs = true,
+	},
+	.probe = bind_gpu,
+};
+
+static int __init register_mfg(void)
+{
+	struct device *gpu;
+	int ret = platform_driver_register(&mfg_driver);
+
+	if (ret)
+		return ret;
+	/* Finish any deferred consumer probe before initramfs checks DRM. */
+	gpu = bus_find_device_by_name(&platform_bus_type, NULL, "13000000.gpu");
+	if (gpu) {
+		ret = device_attach(gpu);
+		if (ret <= 0)
+			dev_warn(gpu, "Panfrost probe pending: %d\n", ret);
+		put_device(gpu);
+	}
+	return 0;
+}
+module_init(register_mfg);
 MODULE_DESCRIPTION("Cannon MT6853 G57 Panfrost binding, MFG devfreq and power domain");
 MODULE_LICENSE("GPL");

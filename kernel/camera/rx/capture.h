@@ -147,6 +147,8 @@ static int deliver_still(struct device *dev, struct cam_shot *s, const struct sh
 	return m->deliver(p, m->pitch, bytes, m->height);
 }
 
+extern void cannon_ddr_camera(u32 pitch, u32 height);
+
 static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem *sv,
 			void __iomem *r, const struct shot_mode *m)
 {
@@ -175,6 +177,7 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		goto unlock;
 	if (!m->pitch || m->pitch < bytes || !m->height || m->height > SHOT_LARGE / m->pitch)
 		goto release;
+	cannon_ddr_camera(m->pitch, m->height);
 	ret = cannon_alloc_ring(owner, s, (size_t)m->pitch * m->height,
 				m->consume ? 3 : m->count && m->width == 4000 ? 2 : 1);
 	if (ret)

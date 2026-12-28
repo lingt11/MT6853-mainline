@@ -18,9 +18,9 @@
 make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel" VENDOR_SRC="$VENDOR_SRC" modules
 ```
 
-默认批量构建 PMIC、RTC、按键、触摸、充电、背光和声卡机器驱动，其他外置模块仍可按目录独立构建。菜单只选择本次要编译的模块，不决定启动镜像包含哪些模块。需要额外厂商源码、补丁或外部符号表的模块仍需按各目录说明准备。触摸固件和 GPU 设备树头文件由 Kbuild 生成。
+默认批量构建 PMIC、RTC、按键、触摸、充电、背光和声卡机器驱动，其他外置模块仍可按目录独立构建。菜单只选择本次要编译的模块，不决定启动镜像包含哪些模块。需要额外厂商源码、补丁或外部符号表的模块仍需按各目录说明准备。触摸固件头文件由 Kbuild 生成。GPU 使用[固定设备树节点](gpu/)。
 
-先加载 PMIC，再加载 RTC、按键及耳机检测。RTC 通过 PMIC 共享中断提供单次闹钟。CPUFreq 和 Panfrost 使用 OPP 表，依赖 PMIC 提供的六条 Regulator 电源轨，须同步更新设备树、PMIC、CPUFreq 和 GPU 模块。
+先加载 PMIC，再加载 RTC、按键及耳机检测。RTC 通过 PMIC 共享中断提供单次闹钟。CPUFreq 通过 CCF 的两个集群时钟切换频率，Panfrost 使用设备树提供的 MFG 时钟。两者使用 OPP 表，依赖 PMIC 提供的六条 Regulator 电源轨，须同步更新设备树、PMIC、CPUFreq 和 GPU 模块。
 
 ## 依赖顺序
 

@@ -13,6 +13,8 @@
  *        cannon_battery.ko (shared lock, same controller).
  */
 #include <linux/cpufreq.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 #include <linux/delay.h>
@@ -79,7 +81,11 @@ struct cannon_cluster {
 	int fh_id;
 	struct regulator *core, *sram;
 	cpumask_t cpus;
-	bool opp_added;
+	bool opp_added, registered;
+	struct clk_hw hw;
+	struct clk *clk;
+	struct task_struct *owner;
+	int transition_error;
 };
 
 static DEFINE_MUTEX(cannon_cpufreq_lock);
@@ -466,6 +472,58 @@ static int cannon_opp_index(struct cannon_cluster *c, unsigned int freq)
 	return best;
 }
 
+static unsigned long cluster_rate(struct clk_hw *hw, unsigned long parent)
+{
+	struct cannon_cluster *c = container_of(hw, struct cannon_cluster, hw);
+
+	return cannon_hw_freq(c) * 1000UL;
+}
+
+static int cluster_determine(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	struct cannon_cluster *c = container_of(hw, struct cannon_cluster, hw);
+	int idx = cannon_opp_index(c, req->rate / 1000);
+
+	req->rate = c->opp[idx].freq_khz * 1000UL;
+	return 0;
+}
+
+static int cluster_set(struct clk_hw *hw, unsigned long hz, unsigned long parent)
+{
+	struct cannon_cluster *c = container_of(hw, struct cannon_cluster, hw);
+	int idx = cannon_opp_index(c, hz / 1000);
+
+	/* Only CPUFreq may initiate a hop after both rails have settled. */
+	if (READ_ONCE(c->owner) != current || hz != c->opp[idx].freq_khz * 1000UL)
+		return -EPERM;
+	c->transition_error = cannon_set_freq(c, &c->opp[idx]);
+	return c->transition_error;
+}
+
+static const struct clk_ops cluster_ops = {
+	.recalc_rate = cluster_rate,
+	.determine_rate = cluster_determine,
+	.set_rate = cluster_set,
+};
+
+static int register_cluster(struct cannon_cluster *c)
+{
+	struct clk_init_data init = {
+		.name = c->first_cpu ? "cannon-armpll-big" : "cannon-armpll-little",
+		.ops = &cluster_ops,
+		.flags = CLK_GET_RATE_NOCACHE,
+	};
+	int ret;
+
+	c->hw.init = &init;
+	ret = clk_hw_register(get_cpu_device(c->first_cpu), &c->hw);
+	if (ret)
+		return ret;
+	c->registered = true;
+	c->clk = clk_hw_get_clk(&c->hw, "cpufreq");
+	return PTR_ERR_OR_ZERO(c->clk);
+}
+
 static unsigned int cannon_cpufreq_get(unsigned int cpu)
 {
 	struct cannon_cluster *c = cluster_for_cpu(cpu);
@@ -550,7 +608,14 @@ static int cannon_cpufreq_target(struct cpufreq_policy *policy,
 					   c->name, sram, need);
 			goto out;
 		}
-		ret = cannon_set_freq(c, o);
+		c->transition_error = 0;
+		WRITE_ONCE(c->owner, current);
+		ret = clk_set_rate(c->clk, o->freq_khz * 1000UL);
+		WRITE_ONCE(c->owner, NULL);
+		/* CCF may skip an unchanged rate or not propagate a PLL error. */
+		ret = ret ?: c->transition_error;
+		if (!ret && !cannon_at_opp(c, o))
+			ret = -EIO;
 		if (ret)
 			goto out;
 	}
@@ -576,6 +641,10 @@ static void cannon_cpufreq_put_resources(void)
 	for (int i = 0; i < ARRAY_SIZE(clusters); i++) {
 		struct cannon_cluster *c = &clusters[i];
 
+		if (!IS_ERR_OR_NULL(c->clk))
+			clk_put(c->clk);
+		if (c->registered)
+			clk_hw_unregister(&c->hw);
 		if (c->table)
 			dev_pm_opp_free_cpufreq_table(get_cpu_device(c->first_cpu), &c->table);
 		if (c->opp_added)
@@ -681,6 +750,9 @@ static int __init cannon_cpufreq_register(void)
 				goto err_table;
 			c->table[j].driver_data = id;
 		}
+		ret = register_cluster(c);
+		if (ret)
+			goto err_table;
 		pr_info("cannon-cpufreq: %s now %u kHz, vproc %d, vsram %d\n",
 			c->name, cannon_hw_freq(c),
 			cannon_vproc_read(c), cannon_vsram_read(c));

@@ -210,6 +210,7 @@ static int firmware_open(unsigned int w, unsigned int h)
 	return setup_valid && configured == 1 ? 0 : -EIO;
 }
 
+extern void cannon_ddr_codec(bool encode, u32 width, u32 height);
 extern int cannon_ddr_video(bool active);
 static int (*ddr_vote)(bool);
 
@@ -369,6 +370,7 @@ const struct cannon_codec_ops *cannon_session_begin(u32 format, bool encode,
 		ret = quarantined ? -EIO : -EBUSY;
 		goto out;
 	}
+	cannon_ddr_codec(encode, w, h);
 	ddr_vote = symbol_get(cannon_ddr_video);
 	if (ddr_vote) {
 		ret = ddr_vote(true);

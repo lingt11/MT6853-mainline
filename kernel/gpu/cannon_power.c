@@ -71,7 +71,7 @@ static int __init start_mfg(void)
  if(!of_machine_is_compatible("xiaomi,cannon")||!of_machine_is_compatible("mediatek,mt6853")) return -ENODEV;
  np=of_find_node_by_path("/gpu@13000000");
  if(!np) return -ENODEV;
- err=of_device_is_available(np)?-EBUSY:0;
+ err=of_device_is_available(np) && of_find_property(np, "clocks", NULL) ? 0 : -ENODEV;
  of_node_put(np);
  if(err) return err;
  for(i=0;i<ARRAY_SIZE(p);i++){

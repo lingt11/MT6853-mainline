@@ -1,0 +1,45 @@
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -3,6 +3,8 @@
+  * Copyright (c) 2015 MediaTek Inc.
+  */
+ 
++#include <linux/of.h>
++extern void cannon_ddr_display(u32, u32, u32);
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/mailbox_controller.h>
+@@ -904,6 +906,12 @@
+ 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+ 	int i;
+ 
++	if (of_machine_is_compatible("xiaomi,cannon")) {
++		const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
++
++		cannon_ddr_display(mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode));
++	}
++
+ 	if (crtc->state->color_mgmt_changed)
+ 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright 2019 Collabora ltd. */
+ 
++#include <linux/of.h>
++extern void cannon_ddr_gpu(unsigned long, unsigned long, unsigned long);
+ #include <linux/clk.h>
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+@@ -77,6 +79,9 @@
+ 
+ 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
+ 
++	if (of_machine_is_compatible("xiaomi,cannon"))
++		cannon_ddr_gpu(status->current_frequency, status->busy_time, status->total_time);
++
+ 	dev_dbg(pfdev->base.dev, "busy %lu total %lu %lu %% freq %lu MHz\n",
+ 		status->busy_time, status->total_time,
+ 		status->busy_time * 100 / MAX(status->total_time, 1),

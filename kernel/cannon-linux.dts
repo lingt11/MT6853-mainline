@@ -121,6 +121,7 @@
   opp-390000000 { opp-microvolt = <625000>; opp-suspend; opp-hz = /bits/ 64 <390000000>; };
  };
  mfg_pd: mfg-pd {
+  #clock-cells = <0>;
   compatible = "cannon,mfg-pd";
   #power-domain-cells = <0>;
  };
@@ -330,7 +331,8 @@
  operating-points-v2 = <&gpu_opp_table>;
  #cooling-cells = <2>;
  power-domains = <&mfg_pd>;
- status = "disabled";
+ clocks = <&mfg_pd>;
+ status = "okay";
  };
  /* Resources extracted from this phone's LK tree. Drivers pending. */
  wifi@18000000 {
