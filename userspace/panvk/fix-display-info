@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+export LC_ALL=C
+die() { echo "$*" >&2; exit 1; }
+dir=$(realpath -e -- "${1:-$HOME/cannon-drm-x11}")
+pkg=${2:-/var/cache/pacman/pkg/libdisplay-info-0.3.0-1-aarch64.pkg.tar.xz}
+driver=$dir/libvulkan_cannon_drm.so
+soname=libdisplay-info.so.3
+lib=$dir/$soname
+# Arch Linux ARM libdisplay-info 0.3.0-1, verified with pacman-key.
+digest=c0c314ecf1e018e0f7feb3647934ffe2d266cd9a99e4978ecb75b452d7326c48
+valid() { [[ -f $1 && ! -L $1 && $(sha256sum < "$1") == "$digest  -" ]]; }
+[[ -f $driver && ! -L $driver ]] || die "Expected a regular file: $driver"
+command -v readelf >/dev/null || die "Install binutils first"
+needed() { readelf -Wd "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p'; }
+deps=$(needed "$driver")
+patch=0
+if grep -Fxq "$lib" <<<"$deps"; then
+    if valid "$lib"; then echo "PanVK compatibility library already configured"; exit 0; fi
+elif grep -Fxq "$soname" <<<"$deps"; then
+    command -v patchelf >/dev/null || die "Install patchelf first"
+    patch=1
+else
+    die "No matching dependency. Check driver ABI or previous absolute path."
+fi
+tmp=$(mktemp -d "$dir/.panvk.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+if ! valid "$lib"; then
+    [[ -r $pkg ]] || die "Supply the original Arch Linux ARM 0.3.0-1 package as argument 2"
+    bsdtar -xOf "$pkg" usr/lib/libdisplay-info.so.0.3.0 > "$tmp/lib"
+    valid "$tmp/lib" || die "Unexpected library checksum"
+    chmod 644 "$tmp/lib"
+    mv -T "$tmp/lib" "$lib"
+fi
+if ((patch)); then
+    cp -- "$driver" "$tmp/driver"
+    # Steam's container can relocate the ICD, so use the visible home path.
+    patchelf --replace-needed "$soname" "$lib" "$tmp/driver"
+    needed "$tmp/driver" | grep -Fx "$lib" >/dev/null || die "Failed to update DT_NEEDED"
+    mv -T "$tmp/driver" "$driver"
+fi
+echo "PanVK uses $lib"
