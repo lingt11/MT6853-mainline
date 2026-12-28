@@ -457,9 +457,10 @@ static bool dip_idle(struct cannon_dip *dip)
 {
 	u32 busy;
 
-	return !readl(dip->base + DIP_START) &&
-	       !readl_poll_timeout(dip->larb, busy, !busy, 10, 20000) &&
-	       !readl(dip->base + DIP_START);
+	/* START and LARB9 may settle in different cycles after CQ completion. */
+	return !readl_poll_timeout(dip->base + DIP_START, busy,
+				   !busy && !readl(dip->larb), 20, 20000) &&
+	       !readl(dip->base + DIP_START) && !readl(dip->larb);
 }
 
 /* Runtime PM serializes this transition. Keep the binding alive: a

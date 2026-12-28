@@ -112,6 +112,10 @@ static void dip_session_release(struct cannon_dip *dip)
 			writel(dip->dcm[i], dip->base + 0x1110 + i * 4);
 	}
 	dip_session_put(dip);
+	/* A software qualification failure invalidates this stream only.
+	 * Re-qualify with fresh buffers after a complete power down. */
+	if (dip->failed && !dip->quarantined && pm_runtime_suspended(dip->dev))
+		dip->failed = false;
 }
 
 static int dip_process(struct cannon_dip *dip)

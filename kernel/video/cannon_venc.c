@@ -270,7 +270,8 @@ static int run_picture(struct cannon_enc *enc, u8 *src, u8 *dst,
 	writel(0, base + 0xec);
 	writel(0, base + 0xa8);
 	readl(base + 0xa8);
-	if (readl_poll_timeout(enc->smi, busy, !busy, 20, 100000)) {
+	if (readl_poll_timeout(enc->smi, busy, !busy, 20, 100000) &&
+	    readl_poll_timeout(enc->smi, busy, !busy, 250, 100000)) {
 		enc->wedged = true;
 		enc->retain = true;
 		__module_get(THIS_MODULE);
@@ -824,6 +825,35 @@ static void clear_workspace(struct cannon_enc *enc)
 			       enc->pool.regs[i].min_bytes);
 }
 
+static unsigned long venc_reopens;
+module_param(venc_reopens, ulong, 0444);
+
+/* enc_release flushes both workers and drops the old backend before the
+ * next open. Only a fully drained failure may start a fresh IDR session.
+ * An unconfirmed stop pins the engine, PM reference and DMA attachments. */
+static int recover_encoder(struct cannon_enc *enc)
+{
+	struct device *dev;
+	u32 busy;
+	int ret;
+
+	if (enc->retain || enc->backend || enc->decode)
+		return -EIO;
+	dev = &enc->larb->dev;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	ret = readl_poll_timeout(enc->smi, busy, !busy, 100, 20000);
+	if (!ret && (readl(enc->regs + 0x5c) || readl(enc->smi)))
+		ret = -EBUSY;
+	if (!ret) {
+		enc->wedged = false;
+		venc_reopens++;
+	}
+	pm_runtime_put_sync(dev);
+	return ret;
+}
+
 static int enc_open(struct file *file)
 {
 	struct cannon_enc *enc = video_drvdata(file);
@@ -835,8 +865,11 @@ static int enc_open(struct file *file)
 	if (atomic_xchg(&enc->opened, 1))
 		return -EBUSY;
 	if (enc->wedged) {
-		atomic_set_release(&enc->opened, 0);
-		return -EIO;
+		ret = recover_encoder(enc);
+		if (ret) {
+			atomic_set_release(&enc->opened, 0);
+			return ret;
+		}
 	}
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s) {

@@ -59,6 +59,25 @@ free_buf:
 	return ret;
 }
 
+static void release_ring(struct device *dev, struct cam_shot *head)
+{
+	struct cam_shot *s = head;
+
+	while (s) {
+		struct cam_shot *next = s->alternate;
+
+		if (s->buf)
+			dma_free_coherent(dev, s->capacity + 2 * SHOT_PAD, s->buf, s->dma);
+		s->buf = NULL;
+		s->dma = 0;
+		s->capacity = 0;
+		s->alternate = NULL;
+		if (s != head)
+			devm_kfree(dev, s);
+		s = next;
+	}
+}
+
 /* Called with the CAMSV device locked before the first DMA submission.
  * All slots belong to the mapping driver even on a failed drain.
  */
@@ -71,20 +90,26 @@ int cannon_alloc_ring(struct device *dev, struct cam_shot *shot, size_t bytes, u
 	    shot->buf || !domain || !iommu_is_dma_domain(domain))
 		return -EINVAL;
 
-	/* Link only verified slots. map_remove owns any partial ring. */
-	for (u32 i = 0; i < slots; i++) {
-		struct cam_shot *next = i ? devm_kzalloc(dev, sizeof(*next), GFP_KERNEL) : shot;
+	struct cam_shot *head = shot;
 
-		if (!next)
-			return -ENOMEM;
-		ret = check_pages(dev, domain, next, PAGE_ALIGN(bytes));
+	for (u32 i = 0; i < slots; i++) {
+		if (i) {
+			shot->alternate = devm_kzalloc(dev, sizeof(*shot), GFP_KERNEL);
+			if (!shot->alternate) {
+				ret = -ENOMEM;
+				goto unwind;
+			}
+			shot = shot->alternate;
+		}
+		ret = check_pages(dev, domain, shot, PAGE_ALIGN(bytes));
 		if (ret)
-			return ret;
-		if (i)
-			shot->alternate = next;
-		shot = next;
+			goto unwind;
 	}
 	return 0;
+unwind:
+	/* No address has been submitted to CAMSV yet. */
+	release_ring(dev, head);
+	return ret;
 }
 
 static int map_probe(struct platform_device *pdev)
@@ -153,9 +178,7 @@ static void map_remove(struct platform_device *pdev)
 	struct cam_shot *shot = platform_get_drvdata(pdev);
 
 	if (shot->supplier) {
-		for (struct cam_shot *s = shot; s && s->buf; s = s->alternate)
-			dma_free_coherent(&pdev->dev, s->capacity + 2 * SHOT_PAD,
-					  s->buf, s->dma);
+		release_ring(&pdev->dev, shot);
 		pm_runtime_put_sync(&shot->supplier->dev);
 		platform_device_put(shot->supplier);
 	}

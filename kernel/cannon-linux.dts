@@ -120,7 +120,15 @@
   opp-410000000 { opp-microvolt = <631250>; opp-hz = /bits/ 64 <410000000>; };
   opp-390000000 { opp-microvolt = <625000>; opp-suspend; opp-hz = /bits/ 64 <390000000>; };
  };
- mfg_pd: mfg-pd {
+ mfg_pd: mfg-pd@13fbf000 {
+  reg = <0 0x13fbf000 0 0x1000>,
+        <0 0x10006000 0 0x1000>,
+        <0 0x1000c000 0 0x1000>,
+        <0 0x10000000 0 0x1000>,
+        <0 0x1000ce00 0 0x200>,
+        <0 0x10001000 0 0x1000>,
+        <0 0x10215000 0 0x1000>;
+  reg-names = "mfgcfg", "spm", "apmixed", "topckgen", "fhctl", "infra", "protect";
   #clock-cells = <0>;
   compatible = "cannon,mfg-pd";
   #power-domain-cells = <0>;

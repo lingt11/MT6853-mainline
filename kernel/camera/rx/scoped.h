@@ -15,8 +15,20 @@ int SESSION_FN(bool enable)
 		ret = -EBUSY;
 	} else if (enable) {
 		ret = platform_driver_register(&SESSION_DRIVER);
-		if (!ret)
-			bound = true;
+		if (!ret) {
+			/* Driver registration alone can succeed after a failed probe.
+			 * Never start a stream without its actual supplier. */
+			struct device *supplier = driver_find_device(&SESSION_DRIVER.driver,
+								     NULL, NULL, device_match_any);
+
+			if (!supplier) {
+				platform_driver_unregister(&SESSION_DRIVER);
+				ret = -ENODEV;
+			} else {
+				bound = true;
+				put_device(supplier);
+			}
+		}
 	} else {
 		platform_driver_unregister(&SESSION_DRIVER);
 		bound = false;

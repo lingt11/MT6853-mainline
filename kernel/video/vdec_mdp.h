@@ -255,7 +255,11 @@ static int mdp_reset(void)
 	mw(0xa010, 0);
 	if (readl_poll_timeout(mdp_base + 0xa014, v, !(v & 1), 5, 20000))
 		return -ETIMEDOUT;
-	return readl_poll_timeout(mdp_base + MDP_LARB, v, !v, 5, 20000);
+	/* Reset is acknowledged. Wait for late writes without issuing
+	 * another reset to the shared path. */
+	if (readl_poll_timeout(mdp_base + MDP_LARB, v, !v, 5, 20000))
+		return readl_poll_timeout(mdp_base + MDP_LARB, v, !v, 100, 50000);
+	return 0;
 }
 
 /* RDMA0 reads 16x32 luma and 16x16 interleaved chroma blocks.

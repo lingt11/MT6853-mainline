@@ -158,6 +158,43 @@ static int arm_mv(void)
 	return 0;
 }
 
+/* The pool device outlives multiple codec sessions. Release its borrowed
+ * MMIO windows at session end, not when the platform device disappears. */
+static void __iomem *dec_window(struct platform_device *pdev, const char *name,
+				 resource_size_t expected)
+{
+	struct resource *res = name ?
+		platform_get_resource_byname(pdev, IORESOURCE_MEM, name) :
+		platform_get_resource(pdev, IORESOURCE_MEM, 0);
+
+	if (!res || res->start != expected || resource_size(res) < SZ_4K)
+		return NULL;
+	return ioremap(res->start, SZ_4K);
+}
+
+/* Only before submission or after the engine and its firmware have drained. */
+static void dec_release_resources(void)
+{
+	dec_clock_restore(&dec_larb->dev);
+	if (mv_cpu)
+		dma_free_coherent(pool_dev, mv_bytes, mv_cpu, mv_dma);
+	if (mc_regs)
+		iounmap(mc_regs);
+	if (mv_reg)
+		iounmap(mv_reg);
+	if (dec_misc)
+		iounmap(dec_misc);
+	if (dec_smi)
+		iounmap(dec_smi);
+	platform_device_put(dec_larb);
+	dec_larb = NULL;
+	dec_smi = dec_misc = mv_reg = mc_regs = NULL;
+	mv_cpu = NULL;
+	mv_dma = active_mv = 0;
+	mv_bytes = 0;
+	mapped = dec_suspended = false;
+}
+
 static int dec_setup(void)
 {
 	struct device_node *np;
@@ -175,14 +212,15 @@ static int dec_setup(void)
 	ret = -ENODEV;
 	if (!dec_larb->dev.driver || !dec_larb->dev.pm_domain)
 		goto drop;
-	dec_smi = ioremap(0x1602e000, SZ_4K);
-	dec_misc = ioremap(0x16025000, SZ_4K);
-	mv_reg = ioremap(0x16023000, SZ_4K);
+	dec_smi = dec_window(dec_larb, NULL, 0x1602e000);
+	dec_misc = dec_window(to_platform_device(pool_dev), "misc", 0x16025000);
+	mv_reg = dec_window(to_platform_device(pool_dev), "mv", 0x16023000);
 	if (inter)
-		mc_regs = ioremap(0x16021000, SZ_4K);
+		mc_regs = dec_window(to_platform_device(pool_dev), "mc", 0x16021000);
 	if (!dec_smi || !dec_misc || !mv_reg || (inter && !mc_regs))
 		goto unmap;
 	mv_bytes = inter ? AVC_BANKS * mv_size : mv_size;
+	ret = -ENOMEM;
 	mv_cpu = dma_alloc_coherent(pool_dev, mv_bytes, &mv_dma, GFP_KERNEL);
 	if (!mv_cpu || !mv_dma || !IS_ALIGNED(mv_dma, 16) ||
 	    upper_32_bits(mv_dma + mv_bytes - 1))
@@ -202,17 +240,8 @@ off:
 	ret = -EIO;
 	pm_runtime_put_sync_suspend(&dec_larb->dev);
 unmap:
-	dec_clock_restore(&dec_larb->dev);
-	if (mv_cpu)
-		dma_free_coherent(pool_dev, mv_bytes, mv_cpu, mv_dma);
-	if (mc_regs)
-		iounmap(mc_regs);
-	if (mv_reg)
-		iounmap(mv_reg);
-	if (dec_misc)
-		iounmap(dec_misc);
-	if (dec_smi)
-		iounmap(dec_smi);
+	dec_release_resources();
+	return ret;
 drop:
 	platform_device_put(dec_larb);
 	dec_larb = NULL;
@@ -278,33 +307,34 @@ static int dec_rearm(void)
 	return dec_rearm_mode(false);
 }
 
-static bool dec_shutdown(void)
+/* Check twice with firmware gone so a transient gap between bursts
+ * cannot authorize releasing the motion vector allocation. */
+static bool dec_drained(unsigned int delay, unsigned int timeout)
 {
 	u32 busy;
 
+	lockdep_assert_held(&dec_io_lock);
+	if (readl_poll_timeout(dec_smi, busy, !busy, delay, timeout))
+		return false;
+	usleep_range(200, 400);
+	return !readl(dec_smi);
+}
+
+static bool dec_shutdown(void)
+{
 	guard(mutex)(&dec_io_lock);
 	if (!dec_larb)
 		return true;
 	if (dec_suspended)
 		goto unmap;
-	if (readl_poll_timeout(dec_smi, busy, !busy, 100, 250000)) {
+	if (!dec_drained(100, 250000) && !dec_drained(500, 100000)) {
 		pr_err("cannon-vcu: decode still busy, retaining pool until reboot\n");
 		return false;
 	}
+	dma_rmb();
 	pm_runtime_put_sync_suspend(&dec_larb->dev);
 unmap:
-	dec_clock_restore(&dec_larb->dev);
-	dma_free_coherent(pool_dev, mv_bytes, mv_cpu, mv_dma);
-	if (mc_regs)
-		iounmap(mc_regs);
-	iounmap(mv_reg);
-	iounmap(dec_smi);
-	iounmap(dec_misc);
-	platform_device_put(dec_larb);
-	dec_larb = NULL;
-	dec_smi = dec_misc = mv_reg = mc_regs = NULL;
-	mv_cpu = NULL;
-	mapped = false;
+	dec_release_resources();
 	return true;
 }
 

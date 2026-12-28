@@ -20,7 +20,11 @@
 
 	vdec: video-codec@16020000 {
 		compatible = "xiaomi,cannon-vdec";
-		reg = <0 0x16020000 0 0x400>, <0 0x16025000 0 0x1000>;
+		reg = <0 0x16020000 0 0x400>,
+		      <0 0x16025000 0 0x1000>,
+		      <0 0x16023000 0 0x1000>,
+		      <0 0x16021000 0 0x1000>;
+		reg-names = "vld", "misc", "mv", "mc";
 		interrupts = <0 426 4>;
 		power-domains = <&disp_pm 2>;
 		mediatek,larb = <&vlarb4>;

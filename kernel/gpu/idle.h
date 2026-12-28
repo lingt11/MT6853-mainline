@@ -71,13 +71,16 @@ static int restore_resources(void)
 		WRITE_ONCE(pll_released, false);
 	}
 	if (parked) {
+		u32 mux;
+
 		if (!(readl(apmixed + MFGPLL_CON0) & 1) ||
 		    (readl(apmixed + MFGPLL_PWR) & 3) != 1 ||
 		    mfg_read_hz() != 390000000)
 			return -EIO;
 		writel(TOP_MFG_PLL_SEL, topckg + TOP_CLK_CFG_4_SET);
-		if (!(readl(topckg + TOP_CLK_CFG_4) & TOP_MFG_PLL_SEL))
-			return -EIO;
+		if (readl_poll_timeout(topckg + TOP_CLK_CFG_4, mux,
+				       mux & TOP_MFG_PLL_SEL, 5, 1000))
+			return -ETIMEDOUT;
 		mutex_lock(&gpu_clk_lock);
 		parked = false;
 		mutex_unlock(&gpu_clk_lock);
@@ -140,6 +143,12 @@ static int wake_resources(void)
 	cancel_delayed_work_sync(&park_work);
 	mutex_lock(&resources_lock);
 	ret = restore_resources();
+	if (ret) {
+		/* Each completed step clears its own flag. Retry only unfinished
+		 * steps, without taking a second reference on a restored PLL. */
+		usleep_range(500, 1000);
+		ret = restore_resources();
+	}
 	if (ret) {
 		WRITE_ONCE(idle_fault, true);
 		pr_err("cannon-mfg: GPU supplies or PLL not ready: %d\n", ret);

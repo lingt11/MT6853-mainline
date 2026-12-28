@@ -360,6 +360,10 @@ static int capture_mode(struct device *dev, struct i2c_adapter *ad, void __iomem
 		ret = readl_poll_timeout(r + 0x558, en, en == expected &&
 				readl(r + 0xd30) == en, 200, 80000);
 	stop = m->stream(ad, m->addr, false);
+	if (stop == -ETIMEDOUT || stop == -EAGAIN) {
+		usleep_range(2000, 3000);
+		stop = m->stream(ad, m->addr, false);
+	}
 	msleep(40);
 	frames = ((readl(sv + 0x16c) >> 16) - frames) & 255;
 	dev_info(dev, "CAMSV shot irq=%08x frames=%u ret=%d stop=%d\n", q.seen, frames, ret, stop);
@@ -378,7 +382,11 @@ finish:
 		change_field(sv + 0x800, 1, 0);
 		writel(0, sv + 0x420);
 		msleep(5);
-		if ((readl(sv + 0x10) & BIT(4)) || readl(sv + 0x420) ||
+		/* Allow the last outstanding write to drain without reissuing
+		 * the reset. Keep the complete ring pinned on any ambiguity. */
+		if (readl_poll_timeout(s->larb, addr, !addr && !readl(s->larb + 0x298),
+				       100, 50000) ||
+		    (readl(sv + 0x10) & BIT(4)) || readl(sv + 0x420) ||
 		    readl(sv + 0x134) || readl(s->larb) || readl(s->larb + 0x298))
 			idle = -EBUSY;
 	}

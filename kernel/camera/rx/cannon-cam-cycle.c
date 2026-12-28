@@ -55,6 +55,7 @@ static struct platform_driver cycle_driver = {
 	.probe = cycle_probe,
 	.driver = {
 		.name = "cannon-cam-cycle",
+		.suppress_bind_attrs = true,
 		.of_match_table = cycle_match,
 	},
 };

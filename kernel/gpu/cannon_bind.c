@@ -512,12 +512,24 @@ static int mfg_pd_power_off_raw(struct generic_pm_domain *pd)
 
 #include "idle.h"
 
+static unsigned long domain_recoveries;
+module_param(domain_recoveries, ulong, 0444);
+
 static int mfg_pd_power_on(struct generic_pm_domain *pd)
 {
 	int ret = wake_resources();
 
-	if (!ret)
+	if (!ret) {
 		ret = mfg_pd_power_on_raw(pd);
+		/* No jobs have been handed to Panfrost yet. Complete the same
+		 * idempotent ON sequence once, never reset an active domain. */
+		if (ret == -ETIMEDOUT) {
+			usleep_range(500, 1000);
+			ret = mfg_pd_power_on_raw(pd);
+			if (!ret)
+				domain_recoveries++;
+		}
+	}
 
 	if (!ret)
 		WRITE_ONCE(power_ups, power_ups + 1);
@@ -547,11 +559,27 @@ static int mfg_pd_power_off(struct generic_pm_domain *pd)
 		mfg_external_cg();
 		return ret;
 	}
-	WRITE_ONCE(pd_off, false);
 	restore = mfg_pd_power_on_raw(pd);
+	if (!restore && !READ_ONCE(idle_fault) && power_errors == 1) {
+		domain_recoveries++;
+		return ret;
+	}
+	WRITE_ONCE(pd_off, false);
 	pr_err("cannon-mfg: disabling idle power-down, error=%d restore=%d\n",
 	       ret, restore);
 	return restore ?: ret;
+}
+
+/* These windows overlap clock, pin and power providers. Take the lifetime
+ * of the mapping from the MFG device without claiming the shared banks. */
+static void __iomem *mfg_map(struct platform_device *pdev, const char *name,
+			     resource_size_t expected, size_t size)
+{
+	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+
+	if (!res || res->start != expected || resource_size(res) != size)
+		return NULL;
+	return devm_ioremap(&pdev->dev, res->start, size);
 }
 
 static int bind_gpu(struct platform_device *pdev)
@@ -572,8 +600,8 @@ static int bind_gpu(struct platform_device *pdev)
 	if (err)
 		return err;
 
-	spm = ioremap(SPM_BASE, 0x1000);
-	mfgcfg = ioremap(MFGCFG_BASE, 0x1000);
+	spm = mfg_map(pdev, "spm", SPM_BASE, 0x1000);
+	mfgcfg = mfg_map(pdev, "mfgcfg", MFGCFG_BASE, 0x1000);
 	if (!spm || !mfgcfg) {
 		err = -ENOMEM;
 		goto err_unmap;
@@ -615,11 +643,11 @@ static int bind_gpu(struct platform_device *pdev)
 		goto err_sym;
 	}
 
-	apmixed = ioremap(APMIXED_BASE, 0x1000);
-	topckg = ioremap(TOPCKGEN_BASE, 0x1000);
-	fhctl = ioremap(FHCTL_BASE, 0x200);
-	infra = ioremap(0x10001000, 0x1000);
-	aux10215 = ioremap(0x10215000, 0x1000);
+	apmixed = mfg_map(pdev, "apmixed", APMIXED_BASE, 0x1000);
+	topckg = mfg_map(pdev, "topckgen", TOPCKGEN_BASE, 0x1000);
+	fhctl = mfg_map(pdev, "fhctl", FHCTL_BASE, 0x200);
+	infra = mfg_map(pdev, "infra", 0x10001000, 0x1000);
+	aux10215 = mfg_map(pdev, "protect", 0x10215000, 0x1000);
 	if (!apmixed || !topckg || !fhctl || !infra || !aux10215) {
 		err = -ENOMEM;
 		goto err_sym;
@@ -676,7 +704,7 @@ static int bind_gpu(struct platform_device *pdev)
 	}
 
 	/* Register MFG power domain provider. */
-	pd_node = of_find_compatible_node(NULL, NULL, "cannon,mfg-pd");
+	pd_node = of_node_get(pdev->dev.of_node);
 	if (!pd_node) {
 		pr_err("cannon-mfg: mfg-pd DT node missing\n");
 		err = -ENODEV;
@@ -736,25 +764,11 @@ err_sym:
 		regulator_put(mfg_sram);
 	if (!IS_ERR_OR_NULL(mfg_core))
 		regulator_put(mfg_core);
-	if (aux10215)
-		iounmap(aux10215);
-	if (infra)
-		iounmap(infra);
-	if (fhctl)
-		iounmap(fhctl);
-	if (topckg)
-		iounmap(topckg);
-	if (apmixed)
-		iounmap(apmixed);
 	if (pmic_write16)
 		symbol_put(cannon_pmic_write16);
 	if (pmic_read16)
 		symbol_put(cannon_pmic_read16);
 err_unmap:
-	if (spm)
-		iounmap(spm);
-	if (mfgcfg)
-		iounmap(mfgcfg);
 	return err;
 }
 /* Binding the supplier releases the deferred Panfrost probe. */
