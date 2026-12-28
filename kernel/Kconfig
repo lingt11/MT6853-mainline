@@ -124,7 +124,7 @@ config CANNON_VIDEO
 config CANNON_WIFI_EMI
 	tristate "wifi/emi"
 	depends on m
-	depends on OF && HAS_IOMEM
+	depends on CANNON_WIFI_CONN && OF && HAS_IOMEM
 
 config CANNON_WIFI_CONN
 	tristate "wifi/conn"
@@ -135,16 +135,6 @@ config CANNON_WIFI_BIND
 	tristate "wifi/bind"
 	depends on m
 	depends on OF && COMMON_CLK
-
-config CANNON_WIFI_WIFINODE
-	tristate "wifi/wifinode"
-	depends on m
-	depends on OF_OVERLAY
-
-config CANNON_WIFI_WIFION
-	tristate "wifi/wifion"
-	depends on m
-	depends on NET
 
 config CANNON_BT
 	tristate "bt"

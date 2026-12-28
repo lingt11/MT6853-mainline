@@ -6,7 +6,6 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
 RUN_DIR=${CANNON_RUN_DIR:-/run}
-CANNON13=${CANNON13_DIR:-/cannon13}
 SYS_CLASS_NET=${CANNON_SYS_CLASS_NET:-/sys/class/net}
 SYS_MODULE=${CANNON_SYS_MODULE:-/sys/module}
 PROC_DIR=${CANNON_PROC_DIR:-/proc}
@@ -16,9 +15,7 @@ MAC_FILE=${CANNON_WIFI_MAC_FILE:-/etc/wifi-mac}
 STPWMT_DEV=${CANNON_STPWMT_DEV:-/dev/stpwmt}
 LAUNCHER_LOG=${CANNON_LAUNCHER_LOG:-$RUN_DIR/launcher.log}
 IP=${CANNON_IP:-ip}
-INSMOD=${CANNON_INSMOD:-insmod}
 LOCK_WAIT=${CANNON_LOCK_WAIT:-30}
-LAUNCHER_WAIT=${CANNON_LAUNCHER_WAIT:-60}
 WLAN_WAIT=${CANNON_WLAN_WAIT:-30}
 STPWMT_WAIT=${CANNON_STPWMT_WAIT:-10}
 SERVICE_NAME=${CANNON_WIFI_SERVICE:-cannon-wifi.service}
@@ -140,11 +137,10 @@ module_loaded cannon_battery || fail 'cannon_battery module not loaded'
 [ -x "$WMTLOADER" ] || fail "missing WMT loader: $WMTLOADER"
 [ -x "$MTK_LAUNCHER" ] || fail "missing WMT launcher: $MTK_LAUNCHER"
 
+# modprobe follows the WMT supplier chain and the WLAN adaptor dependency.
+modprobe wmt_chrdev_wifi || fail 'WMT suppliers unavailable'
 for m in cannon_btif_bind btif cannon_conn cannon_emi wmt_drv wmt_chrdev_wifi; do
-    if module_loaded "$m"; then continue; fi
-    state initializing "loading $m"
-    "$INSMOD" "$CANNON13/$m.ko" || fail "failed to load module: $m"
-    module_loaded "$m" || fail "module did not appear after insmod: $m"
+    module_loaded "$m" || fail "WMT supplier missing: $m"
 done
 
 state initializing 'initializing WMT'
@@ -160,32 +156,19 @@ if [ -n "$(mtk_pids | head -n 1 || true)" ]; then
 fi
 state initializing 'waiting for MCU'
 setsid "$MTK_LAUNCHER" > "$LAUNCHER_LOG" 2>&1 9>&- &
-i=0
-while ! grep -Eq 'LPBK_POWER_CTRL\(0x2\).*->[[:space:]]*0|上电完成' "$LAUNCHER_LOG" 2>/dev/null; do
-    [ "$i" -lt "$LAUNCHER_WAIT" ] || fail "launcher timeout; see $LAUNCHER_LOG"
-    sleep 1; i=$((i+1))
-done
-
-if ! module_loaded cannon_wifinode; then
-    "$INSMOD" "$CANNON13/cannon_wifinode.ko" || fail 'cannot register WLAN device'
-fi
+# WLAN waits for the confirmed LPBK ioctl in WMT, not launcher output.
 if ! module_loaded wlan_drv_gen4m; then
     state initializing 'loading WLAN firmware and calibration'
     set --
     if [ -n "$mac" ]; then set -- "cannon_mac=$mac"; fi
-    "$INSMOD" "$CANNON13/wlan_drv_gen4m.ko" "$@" || fail 'WLAN or calibration load failed'
+    modprobe wlan_drv_gen4m "$@" || fail 'WLAN or calibration load failed'
 fi
 grep -qx Y "$SYS_MODULE/wlan_drv_gen4m/parameters/cannon_calibrated" ||
     fail 'WLAN driver did not load board calibration'
 state calibration-submitted 'board calibration loaded by driver'
 
-if ! wlan_present; then
-    if ! module_loaded cannon_wifion; then
-        state initializing 'loading cannon_wifion'
-        "$INSMOD" "$CANNON13/cannon_wifion.ko" || fail 'failed to load module: cannon_wifion'
-        module_loaded cannon_wifion || fail 'module did not appear after insmod: cannon_wifion'
-    fi
-fi
+grep -qx 0 "$SYS_MODULE/wlan_drv_gen4m/parameters/power_error" ||
+    fail 'WMT failed to power WLAN'
 state initializing 'waiting for wlan0'
 i=0
 while ! wlan_present; do

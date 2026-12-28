@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6853 CPU LVTS, calibration specific to this handset's LK devinfo. */
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -142,7 +143,7 @@ static void cleanup(void)
 	cannon_clk_drop(supply_clk);
 	release_mem_region(0x11278000, 0x200);
 }
-static int __init start(void)
+static int __init start(struct platform_device *pdev)
 {
 	int clkret;
 	int i, t, ret = -ENOMEM;
@@ -193,7 +194,25 @@ fail:
 	cleanup();
 	return ret;
 }
-module_init(start);
-module_exit(cleanup);
+static void cannon_remove(struct platform_device *pdev)
+{
+	cleanup();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-cpu-lvts" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-cpu-lvts",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, start);
+MODULE_SOFTDEP("pre: cannon_cpufreq");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon CPU LVTS and PLL telemetry");

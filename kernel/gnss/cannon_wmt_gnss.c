@@ -21,9 +21,9 @@
 #define CANNON_GNSS_POLL_MS	25
 #define CANNON_GNSS_CHUNK	1024U
 
-static bool allow_power;
+static bool allow_power = true;
 module_param(allow_power, bool, 0400);
-MODULE_PARM_DESC(allow_power, "Explicitly enable experimental GNSS opens (default off)");
+MODULE_PARM_DESC(allow_power, "Allow privileged GNSS open on a matched board; 0 disables the device");
 
 static struct gnss_device *gnss;
 static struct delayed_work rx_work;

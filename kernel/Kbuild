@@ -24,7 +24,5 @@ obj-$(CONFIG_CANNON_VIDEO) += video/
 obj-$(CONFIG_CANNON_WIFI_EMI) += wifi/emi/
 obj-$(CONFIG_CANNON_WIFI_CONN) += wifi/conn/
 obj-$(CONFIG_CANNON_WIFI_BIND) += wifi/bind/
-obj-$(CONFIG_CANNON_WIFI_WIFINODE) += wifi/wifinode/
-obj-$(CONFIG_CANNON_WIFI_WIFION) += wifi/wifion/
 obj-$(CONFIG_CANNON_BT) += bt/
 obj-$(CONFIG_CANNON_GNSS) += gnss/

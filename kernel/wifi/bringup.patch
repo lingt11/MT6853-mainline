@@ -1,0 +1,110 @@
+--- a/drivers/misc/mediatek/connectivity/common/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/common/common_main/linux/wmt_dev.c
+@@ -770,6 +770,31 @@
+ }
+ 
+ /* INT32 WMT_ioctl(struct inode *inode, struct file *filp, UINT32 cmd, unsigned long arg) */
++/* One boot handshake per WMT instance. A caller may arrive first. */
++static DECLARE_COMPLETION(cannon_launcher_ready);
++MODULE_SOFTDEP("pre: cannon_btif_bind btif cannon_conn cannon_emi");
++
++int cannon_wait_launcher(void);
++int cannon_wifi_power(bool on);
++
++int cannon_wait_launcher(void)
++{
++	long left = wait_for_completion_killable_timeout(&cannon_launcher_ready,
++							msecs_to_jiffies(60000));
++
++	return left > 0 ? 0 : left ? (int)left : -ETIMEDOUT;
++}
++EXPORT_SYMBOL(cannon_wait_launcher);
++
++int cannon_wifi_power(bool on)
++{
++	MTK_WCN_BOOL ok = on ? mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI) :
++			       mtk_wcn_wmt_func_off(WMTDRV_TYPE_WIFI);
++
++	return ok == MTK_WCN_BOOL_TRUE ? 0 : -EIO;
++}
++EXPORT_SYMBOL(cannon_wifi_power);
++
+ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ {
+ 	INT32 iRet = 0;
+@@ -871,6 +896,8 @@
+ 				break;
+ 			case 2:
+ 				bRet = mtk_wcn_wmt_func_on(WMTDRV_TYPE_LPBK);
++				if (bRet == MTK_WCN_BOOL_TRUE)
++					complete_all(&cannon_launcher_ready);
+ 				break;
+ 			case 3:
+ 				bRet = mtk_wcn_wmt_func_off(WMTDRV_TYPE_LPBK);
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+@@ -5290,11 +5290,30 @@
+ /*----------------------------------------------------------------------------*/
+ /* 1 Module Entry Point */
+ extern bool cannon_conn_ready(void);
++extern int cannon_wait_launcher(void);
++extern int cannon_wifi_power(bool on);
++static bool cannon_owns_power;
++static int cannon_power_error;
++module_param_named(power_error, cannon_power_error, int, 0444);
++
++static bool cannon_wlan_present(void)
++{
++	struct net_device *dev = dev_get_by_name(&init_net, "wlan0");
++
++	if (!dev)
++		return false;
++	dev_put(dev);
++	return true;
++}
++
+ static int initWlan(void)
+ {
+ 	int ret = 0;
+ 	struct GLUE_INFO *prGlueInfo = NULL;
+ #if CFG_WLAN_ASSISTANT_NVRAM
++	ret = cannon_wait_launcher();
++	if (ret)
++		return ret;
+ 	ret = cannon_load_calibration();
+ 	if (ret)
+ 		return ret;
+@@ -5410,6 +5429,14 @@
+ #endif
+ 
+ 	g_u4WlanInitFlag = 1;
++	/* WMT can call wlanProbe only after bus registration. Keep the bus
++	 * and callbacks alive if firmware fails after starting the device. */
++	if (!cannon_wlan_present()) {
++		cannon_power_error = cannon_wifi_power(true);
++		cannon_owns_power = !cannon_power_error;
++		if (cannon_power_error)
++			pr_err("cannon-wlan: WMT power failed: %d\n", cannon_power_error);
++	}
+ 	DBGLOG(INIT, INFO, "initWlan::End\n");
+ 
+ 	return ret;
+@@ -5427,6 +5454,8 @@
+ /* 1 Module Leave Point */
+ static void exitWlan(void)
+ {
++	if (cannon_owns_power && cannon_wifi_power(false))
++		pr_warn("cannon-wlan: WMT power off failed\n");
+ #if CFG_SUPPORT_PERSIST_NETDEV
+ 	uint32_t u4Idx = 0;
+ 	struct GLUE_INFO *prGlueInfo = NULL;
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -3745,6 +3745,7 @@
+ 
+ MODULE_AUTHOR("MBJ/WCN/SE/SS1/Chaozhong.Liang");
+ MODULE_DESCRIPTION("MTK BTIF Driver$1.0$");
++MODULE_SOFTDEP("pre: cannon_btif_bind");
+ MODULE_LICENSE("GPL");
+ 
+ /*---------------------------------------------------------------------------*/

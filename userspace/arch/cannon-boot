@@ -13,20 +13,16 @@ mkdir -p /run/sshd /run/svcstate
 mountpoint -q /home 2>/dev/null || mount -t ext4 -o rw,nosuid,nodev /dev/sdc59 /home 2>/dev/null
 
 ip link set lo up 2>/dev/null
-# 面板/电源等模块（电池/GPU/按键/触摸已在 initramfs 中加载）
-for m in cannon_cpufreq cannon_soc; do
-	[ -r "/cannon13/$m.ko" ] && [ ! -d "/sys/module/$m" ] && insmod "/cannon13/$m.ko" >>"$LOG" 2>&1
-done
-if [ -d /sys/module/cannon_battery ] && [ -r /cannon13/cannon_charge.ko ]; then
-	if [ ! -d /sys/module/cannon_charge ]; then
-		if [ -f /etc/cannon-dedicated-1500ma ] &&
-		   grep -aq 'parmtype=dedicated_1500ma:' /cannon13/cannon_charge.ko; then
-			insmod /cannon13/cannon_charge.ko guard=1 dedicated_1500ma=1 >>"$LOG" 2>&1
-		else
-			insmod /cannon13/cannon_charge.ko guard=1 >>"$LOG" 2>&1
-		fi
-	fi
-fi
+# Early userspace supplies policy only. Drivers bind via platform modaliases.
+mkdir -p /run/modprobe.d
+{
+    echo 'options rng_core default_quality=0'
+    if [ -f /etc/cannon-dedicated-1500ma ]; then
+        echo 'options cannon_charge guard=1 dedicated_1500ma=1'
+    else
+        echo 'options cannon_charge guard=1'
+    fi
+} > /run/modprobe.d/cannon-board.conf || say 'board policy unavailable'
 
 # WMT 用户态握手由 cannon-wifi.service 负责，驱动加载校准和固定 MAC。
 # 连接和 DHCP 仍由 NetworkManager 管理。

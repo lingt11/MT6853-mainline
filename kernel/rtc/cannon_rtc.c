@@ -313,9 +313,9 @@ static struct notifier_block fastboot_nb = {
 	.priority = 128,
 };
 
-static struct platform_device *rtc_pdev;
 
-static int __init start(void)
+
+static int __init start(struct platform_device *pdev)
 {
 	struct rtc_device *rtc;
 	int ret;
@@ -324,28 +324,20 @@ static int __init start(void)
 	    cannon_pmic_read16(8) != 0x5930)
 		return -ENODEV;
 
-	rtc_pdev = platform_device_register_simple("cannon-rtc", -1, NULL, 0);
-	if (IS_ERR(rtc_pdev))
-		return PTR_ERR(rtc_pdev);
-
-	rtc = devm_rtc_allocate_device(&rtc_pdev->dev);
+	rtc = devm_rtc_allocate_device(&pdev->dev);
 	if (IS_ERR(rtc)) {
 		ret = PTR_ERR(rtc);
-		platform_device_unregister(rtc_pdev);
-		rtc_pdev = NULL;
 		return ret;
 	}
 	ret = setup_alarm(rtc);
 	if (ret)
-		dev_warn(&rtc_pdev->dev, "alarm IRQ unavailable: %d\n", ret);
+		dev_warn(&pdev->dev, "alarm IRQ unavailable: %d\n", ret);
 	rtc->ops = ret ? &clock_only_ops : &cannon_rtc_ops;
 	rtc->range_min = mktime64(1968, 1, 1, 0, 0, 0);
 	rtc->range_max = mktime64(2095, 12, 31, 23, 59, 59);
 
 	ret = devm_rtc_register_device(rtc);
 	if (ret) {
-		platform_device_unregister(rtc_pdev);
-		rtc_pdev = NULL;
 		return ret;
 	}
 
@@ -359,23 +351,36 @@ static int __init start(void)
 
 			if (ktime_get_real_seconds() < mktime64(2025, 1, 1, 0, 0, 0) &&
 			    do_settimeofday64(&ts))
-				dev_warn(&rtc_pdev->dev, "cannot seed UTC from RTC\n");
+				dev_warn(&pdev->dev, "cannot seed UTC from RTC\n");
 		}
 	}
 	register_reboot_notifier(&fastboot_nb);
 	return 0;
 }
 
-static void __exit stop(void)
+static void stop(void)
 {
 	unregister_reboot_notifier(&fastboot_nb);
-	if (rtc_pdev) {
-		platform_device_unregister(rtc_pdev);
-		rtc_pdev = NULL;
-	}
 }
 
-module_init(start);
-module_exit(stop);
+static void cannon_remove(struct platform_device *pdev)
+{
+	stop();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-rtc" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-rtc",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, start);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6359P RTC");

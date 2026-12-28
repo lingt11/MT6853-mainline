@@ -784,10 +784,16 @@ static struct platform_driver mfg_driver = {
 	.probe = bind_gpu,
 };
 
+int __init cannon_mfg_boot(void);
+
 static int __init register_mfg(void)
 {
 	struct device *gpu;
-	int ret = platform_driver_register(&mfg_driver);
+	int ret = cannon_mfg_boot();
+
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&mfg_driver);
 
 	if (ret)
 		return ret;

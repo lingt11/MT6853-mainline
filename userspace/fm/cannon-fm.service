@@ -8,8 +8,6 @@ ConditionPathExists=/sys/module/wmt_drv
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/modprobe fmradio_drv
-ExecStart=/usr/bin/amixer -q -c cannonmt6359 cset "name=UL3_CH1 CONNSYS_I2S_CH1" on
-ExecStart=/usr/bin/amixer -q -c cannonmt6359 cset "name=UL3_CH2 CONNSYS_I2S_CH2" on
 
 [Install]
 WantedBy=multi-user.target

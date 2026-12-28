@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/iopoll.h>
@@ -47,13 +48,17 @@ static void cleanup(void)
 		clk_put(leaf);
 	cannon_clk_drop(supply_clk);
 }
-static int __init start(void)
+extern int cannon_pmic_read16(u16 reg);
+
+static int __init start(struct platform_device *pdev)
 {
 	int clkret;
 	struct chip_state st;
 	int ret;
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
 	    !of_machine_is_compatible("mediatek,mt6853"))
+		return -ENODEV;
+	if (cannon_pmic_read16(8) != 0x5930)
 		return -ENODEV;
 	ret = fifo_map(0x11d00000);
 	if (ret)
@@ -109,7 +114,24 @@ static int __init start(void)
 		cleanup();
 	return ret;
 }
-module_init(start);
-module_exit(cleanup);
+static void cannon_remove(struct platform_device *pdev)
+{
+	cleanup();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-charger" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-charger",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, start);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6360 charging control");

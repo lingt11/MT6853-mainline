@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Redmi cannon V11 only: PMIF SWINF2 has no other active kernel client. */
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
@@ -12,7 +13,7 @@ static DEFINE_MUTEX(lock);
 static void __iomem *pm;
 static struct device *parent;
 static struct power_supply *bat, *usb;
-static bool publish;
+static bool publish = true;
 module_param(publish, bool, 0400);
 
 /* Serialized by lock after probe. Only drain our own timed-out SWINF2 read. */
@@ -220,7 +221,7 @@ static void cleanup(void)
 static void conn_snapshot(void);
 static int register_vcn(void);
 static int register_dvfs(void);
-static int __init start(void)
+static int __init start(struct platform_device *pdev)
 {
 	int v,t,r,c,err=-ENODEV;
 	if (!of_machine_is_compatible("xiaomi,cannon") ||
@@ -262,8 +263,25 @@ fail:
 	cleanup();
 	return err;
 }
-module_init(start);
-module_exit(cleanup);
+static void cannon_remove(struct platform_device *pdev)
+{
+	cleanup();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-pmic" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-pmic",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, start);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6359P ADC telemetry");
 

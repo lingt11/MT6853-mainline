@@ -328,5 +328,6 @@ static void __exit cannon_conn_exit(void)
 
 module_init(cannon_conn_init);
 module_exit(cannon_conn_exit);
+MODULE_SOFTDEP("pre: btif");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("MT6853 cannon CONSYS platform device and digital power bring-up");

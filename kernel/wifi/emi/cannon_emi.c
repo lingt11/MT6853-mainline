@@ -205,22 +205,12 @@ bool cannon_conn_ready(void)
 {
 	struct device_node *np = of_find_node_by_path("/consys@18002000");
 	bool enabled = np && of_device_is_available(np);
-	bool (*state)(void);
-	bool ready = false;
 
 	of_node_put(np);
 	if (!enabled)
 		return false;
-	/* Region 31 readback is debug-only on this firmware (always reads 2), so it
-	 * cannot gate hardware access.  Ask the bring-up module for the real CONN
-	 * digital-domain power state instead; absent that module, stay closed.
-	 */
-	state = (bool (*)(void))symbol_get(cannon_conn_power_state);
-	if (state) {
-		ready = state();
-		symbol_put(cannon_conn_power_state);
-	}
-	return ready;
+	/* Pin the supplier while WMT can still access CONNSYS. */
+	return cannon_conn_power_state();
 }
 EXPORT_SYMBOL_GPL(cannon_conn_ready);
 

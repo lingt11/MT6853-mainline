@@ -439,8 +439,6 @@ static void cannon_configure_capture(struct snd_soc_card *card)
 	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH1", false, 0);
 	cannon_capture_control(card, "UL1_CH1 ADDA_UL_CH2", false, 1);
 	cannon_capture_control(card, "UL1_CH2 ADDA_UL_CH2", false, 1);
-	cannon_capture_control(card, "UL3_CH1 CONNSYS_I2S_CH1", false, 1);
-	cannon_capture_control(card, "UL3_CH2 CONNSYS_I2S_CH2", false, 1);
 	cannon_capture_control(card, "PGA1 Volume", false, 3);
 	cannon_capture_control(card, "PGA2 Volume", false, 3);
 }
@@ -482,8 +480,12 @@ static int cannon_snd_probe(struct platform_device *pdev)
 	ret = devm_snd_soc_register_card(dev, &state->card);
 	if (ret)
 		return ret;
-	if (enable_capture)
+	if (enable_capture) {
 		cannon_configure_capture(&state->card);
+		/* FM capture is the CONNSYS source of UL3, independent of UL1. */
+		cannon_capture_control(&state->card, "UL3_CH1 CONNSYS_I2S_CH1", false, 1);
+		cannon_capture_control(&state->card, "UL3_CH2 CONNSYS_I2S_CH2", false, 1);
+	}
 	return 0;
 }
 

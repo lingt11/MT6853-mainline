@@ -343,12 +343,19 @@
  status = "okay";
  };
  /* Resources extracted from this phone's LK tree. Drivers pending. */
+  cannon-cpufreq { compatible = "xiaomi,cannon-cpufreq"; };
+ cannon-cpu-lvts { compatible = "xiaomi,cannon-cpu-lvts"; };
+ cannon-gpu-lvts { compatible = "xiaomi,cannon-gpu-lvts"; };
+ cannon-pmic { compatible = "xiaomi,cannon-pmic"; };
+ cannon-charger { compatible = "xiaomi,cannon-charger"; };
+ cannon-rtc { compatible = "xiaomi,cannon-rtc"; };
+ cannon-trng { compatible = "xiaomi,cannon-trng"; };
  wifi@18000000 {
   compatible = "mediatek,wifi";
   reg = <0 0x18000000 0 0x100000>;
   interrupts = <0 377 4>;
   memory-region = <&wifi_dma>;
-  status = "disabled";
+  status = "okay";
  };
  consys: consys@18002000 {
   compatible = "mediatek,mt6853-consys";

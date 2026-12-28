@@ -20,6 +20,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
@@ -665,7 +666,7 @@ static void cannon_cpufreq_put_resources(void)
 	cannon_apmixed = NULL;
 }
 
-static int __init cannon_cpufreq_register(void)
+static int __init cannon_cpufreq_register(struct platform_device *pdev)
 {
 	void __iomem *apmixed, *mcu;
 	int i, ret;
@@ -773,13 +774,31 @@ err_map:
 	return ret;
 }
 
-static void __exit cannon_cpufreq_unregister(void)
+static void cannon_cpufreq_unregister(void)
 {
 	cpufreq_unregister_driver(&cannon_cpufreq_drv);
 	cannon_cpufreq_put_resources();
 }
 
-module_init(cannon_cpufreq_register);
-module_exit(cannon_cpufreq_unregister);
+static void cannon_remove(struct platform_device *pdev)
+{
+	cannon_cpufreq_unregister();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-cpufreq" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-cpufreq",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, cannon_cpufreq_register);
+MODULE_SOFTDEP("pre: cannon_battery");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6853 CPU DVFS");

@@ -2,9 +2,8 @@
 set -eu
 cd "/usr/lib/modules/$(uname -r)/extra"
 sha256sum -c ../rng.sha256
-test -d /sys/module/rng_core || insmod ./rng-core.ko default_quality=0
+modprobe cannon_trng
 test "$(cat /sys/module/rng_core/parameters/default_quality)" = 0
-test -d /sys/module/cannon_trng || insmod ./cannon_trng.ko
 test "$(cat /sys/class/misc/hw_random/rng_current)" = cannon-trng
 test "$(cat /sys/class/misc/hw_random/rng_quality)" = 0
 test -c /dev/hwrng

@@ -16,7 +16,7 @@
 将 gnss.ko 和 cannon_wmt_gnss.ko 安装至目标内核模块目录，运行 depmod -a。确认 WMT 已上线后以 root 执行
 
 ```sh
-modprobe cannon_wmt_gnss allow_power=1
+modprobe cannon_wmt_gnss
 ```
 
 模块注册时不上电。首次打开和原始写入要求 CAP_SYS_RAWIO，请限制节点权限。打开期间阻止系统休眠。STP 回调缺少同步注销接口，模块驻留至重启。

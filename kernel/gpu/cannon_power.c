@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* One-shot MT6853 bring-up for the cannon v10 image. Reset by reboot. */
+/* Early power sequence, called once by the MFG provider. */
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/delay.h>
 
-static bool enable;
-module_param(enable,bool,0400);
+int __init cannon_mfg_boot(void);
 static const phys_addr_t addr[] = {0x10006000,0x10001000,0x10215000,
  0x10000000,0x1000c000,0x10026000,0x13fbf000,0x13000000};
 static void __iomem *p[ARRAY_SIZE(addr)];
@@ -62,7 +61,7 @@ static int domain(int id)
  pr_info("cannon-power: MFG%d on con=%x\n",id,readl(r));
  return 0;
 }
-static int __init start_mfg(void)
+int __init cannon_mfg_boot(void)
 {
  static const int ids[]={0,1,2,3,5};
  struct device_node *np;
@@ -87,9 +86,8 @@ static int __init start_mfg(void)
     !(readl(p[4]+0x268)&1)||(readl(p[3]+0x50)&0x70000)!=0x30000) goto out;
  for(i=0;i<ARRAY_SIZE(ids);i++)
   if(readl(p[0]+0x308+4*ids[i])!=0x1112) goto out;
- pr_info("cannon-power: preflight OK 750/750mV, PLL 390MHz, enable=%d\n",enable);
+ pr_info("cannon-power: preflight OK 750/750mV, PLL 390MHz\n");
  err=0;
- if(!enable) goto out;
  writel(BIT(18),p[3]+0x54);
  err=wait_mask(p[3]+0x50,BIT(18),BIT(18));
  if(err) goto out;
@@ -110,8 +108,3 @@ out:
  for(i=0;i<ARRAY_SIZE(p);i++) if(p[i]) iounmap(p[i]);
  return err;
 }
-static void __exit done_mfg(void){}
-module_init(start_mfg);
-module_exit(done_mfg);
-MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("MT6853 cannon fixed frequency GPU initialisation");

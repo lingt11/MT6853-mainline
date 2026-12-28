@@ -167,7 +167,7 @@ static void cleanup(void)
 	cannon_clk_drop(supply_clk);
 	release_mem_region(0x1100b000, 0x100);
 }
-static int __init start(void)
+static int __init start(struct platform_device *pdev)
 {
 	int clkret;
 	int t, err = -ENODEV;
@@ -205,7 +205,25 @@ fail:
 	cleanup();
 	return err;
 }
-module_init(start);
-module_exit(cleanup);
+static void cannon_remove(struct platform_device *pdev)
+{
+	cleanup();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-gpu-lvts" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-gpu-lvts",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, start);
+MODULE_SOFTDEP("pre: cannon_bind");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon GPU LVTS3-0 passive cooling for Panfrost devfreq");

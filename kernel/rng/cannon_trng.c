@@ -3,6 +3,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/hw_random.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/of.h>
 
 #define CANNON_RND_SMC 0xc200026a
@@ -46,7 +47,7 @@ static struct hwrng cannon_rng = {
 	.quality = 1,
 };
 
-static int __init cannon_init(void)
+static int __init cannon_init(struct platform_device *pdev)
 {
 	u32 probe[32];
 	int rc;
@@ -58,14 +59,36 @@ static int __init cannon_init(void)
 	memzero_explicit(probe, sizeof(probe));
 	if (rc != sizeof(probe))
 		return -EIO;
-	return hwrng_register(&cannon_rng);
+	rc = hwrng_register(&cannon_rng);
+	if (!rc && cannon_rng.quality) {
+		hwrng_unregister(&cannon_rng);
+		return -EINVAL;
+	}
+	return rc;
 }
-static void __exit cannon_exit(void)
+static void cannon_exit(void)
 {
 	hwrng_unregister(&cannon_rng);
 	memzero_explicit(previous, sizeof(previous));
 }
-module_init(cannon_init);
-module_exit(cannon_exit);
+static void cannon_remove(struct platform_device *pdev)
+{
+	cannon_exit();
+}
+
+static const struct of_device_id cannon_match[] = {
+	{ .compatible = "xiaomi,cannon-trng" }, {}
+};
+MODULE_DEVICE_TABLE(of, cannon_match);
+
+static struct platform_driver cannon_driver = {
+	.driver = {
+		.name = "cannon-trng",
+		.of_match_table = cannon_match,
+		.suppress_bind_attrs = true,
+	},
+	.remove = cannon_remove,
+};
+module_platform_driver_probe(cannon_driver, cannon_init);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6853 secure firmware TRNG");
