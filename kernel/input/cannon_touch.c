@@ -20,6 +20,17 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/spi/spi.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/machine.h>
+#include <linux/pinctrl/machine.h>
+
+static const struct pinctrl_map spi_pins[] = {
+	PIN_MAP_MUX_GROUP_DEFAULT("cannon-spi4", "10005000.pinctrl", "GPIO12", "func2"),
+	PIN_MAP_MUX_GROUP_DEFAULT("cannon-spi4", "10005000.pinctrl", "GPIO13", "func2"),
+	PIN_MAP_MUX_GROUP_DEFAULT("cannon-spi4", "10005000.pinctrl", "GPIO97", "func2"),
+};
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
 #include <linux/input.h>
@@ -32,7 +43,7 @@
 #include <focaltech_fw.inc>
 
 #define TOUCH_SCK_HZ 3250000UL
-#define GPIO_BASE	0x10005000
+
 #define IOCFG_LM	0x11e20000
 #define IOCFG_TL	0x11f30000
 #define SPI4_BASE	0x11018000
@@ -77,7 +88,19 @@ MODULE_IMPORT_NS("MTK_PINCTRL");
 
 static struct platform_device *pins;
 static struct mtk_pinctrl *pctl;
-static void __iomem *gpio, *spi;
+static void __iomem *spi;
+static struct spi_device *ft;
+static struct gpio_desc *reset_pin, *select_pin;
+static struct platform_device *port;
+static struct spi_controller *host;
+static struct gpiod_lookup_table touch_gpios = {
+	.dev_id = "cannon-spi4",
+	.table = {
+		GPIO_LOOKUP("pinctrl_paris", 15, "reset", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("pinctrl_paris", 98, "select", GPIO_ACTIVE_HIGH),
+		{ }
+	},
+};
 static struct input_dev *touch_input;
 static DEFINE_MUTEX(touch_spi_lock);
 static int fw_running;
@@ -96,7 +119,7 @@ static void regmod(void __iomem *base, u32 off, u32 mask, u32 val)
 
 static void touch_reset(int high)
 {
-	mtk_rmw(pctl, 0, 0x100, BIT(15), high ? BIT(15) : 0);
+	gpiod_set_value(reset_pin, high);
 }
 
 static int crc16_kermit(const u8 *data, int len)
@@ -165,8 +188,9 @@ static int spi_frame(const u8 *tx, u8 *rx, int len, bool quiet)
 		writel(w, spi + SPI_TX_DATA);
 	}
 	writel(readl(spi + SPI_CMD) | SPI_CMD_ACT, spi + SPI_CMD);
-	udelay(len * 3 + 100);
-	st0 = readl(spi + SPI_STATUS0);
+	/* STATUS0 is read-to-clear. Never consume RX data before FINISH. */
+	if (readl_poll_timeout_atomic(spi + SPI_STATUS0, st0, st0 & BIT(0), 2, 500))
+		return -ETIMEDOUT;
 	if (rx) {
 		memset(rx, 0, len);
 		for (i = 0; i < words; i++) {
@@ -187,31 +211,65 @@ static int spi_frame(const u8 *tx, u8 *rx, int len, bool quiet)
 
 static void cs_set(int high)
 {
-	mtk_rmw(pctl, 0, 0x130, BIT(2), high ? BIT(2) : 0);
+	gpiod_set_value(select_pin, high);
 	if (high)
 		udelay(150);
 	else
 		udelay(2);
 }
 
-/* Send one complete FocalTech message: first byte, 30us gap, rest payload. */
-static int ff_xfer(const u8 first, const u8 *rest, int restlen, u8 *rx)
+static int run_message(struct spi_controller *ctlr, struct spi_message *msg)
 {
-	int r, off, n;
+	struct spi_transfer *x;
+	int ret = 0;
 
 	cs_set(0);
-	r = spi_frame(&first, NULL, 1, true);
-	udelay(30);
-	for (off = 0; off < restlen; off += 32) {
-		n = restlen - off > 32 ? 32 : restlen - off;
-		if (spi_frame(rest + off, rx ? rx + off : NULL, n, true) < 0)
-			r = -EIO;
+	list_for_each_entry(x, &msg->transfers, transfer_list) {
+		const u8 *tx = x->tx_buf;
+		u8 *rx = x->rx_buf;
+
+		if (x->cs_change || x->bits_per_word != 8 ||
+		    x->speed_hz != TOUCH_SCK_HZ) {
+			ret = -EINVAL;
+			break;
+		}
+		for (unsigned int off = 0; off < x->len; off += 32) {
+			unsigned int n = min(32U, x->len - off);
+
+			ret = spi_frame(tx ? tx + off : NULL, rx ? rx + off : NULL,
+					n, true);
+			if (ret)
+				goto done;
+			msg->actual_length += n;
+		}
+		/* Keep the ROM header gap deterministic. */
+		if (x->delay.unit == SPI_DELAY_UNIT_USECS && x->delay.value == 30)
+			udelay(30);
+		else
+			ret = spi_transfer_delay_exec(x);
+		if (ret)
+			break;
 	}
+done:
 	writel(readl(spi + SPI_CMD) | SPI_CMD_RST, spi + SPI_CMD);
 	udelay(1);
 	writel(readl(spi + SPI_CMD) & ~SPI_CMD_RST, spi + SPI_CMD);
 	cs_set(1);
-	return r;
+	msg->status = ret;
+	spi_finalize_current_message(ctlr);
+	return 0;
+}
+
+/* The host is FIFO-only. Keep CS asserted across the package delay. */
+static int ff_xfer(u8 first, const u8 *rest, int restlen, u8 *rx)
+{
+	struct spi_transfer frames[] = {
+		{ .tx_buf = &first, .len = 1,
+		  .delay = { .value = 30, .unit = SPI_DELAY_UNIT_USECS } },
+		{ .tx_buf = rest, .rx_buf = rx, .len = restlen },
+	};
+
+	return spi_sync_transfer(ft, frames, ARRAY_SIZE(frames));
 }
 
 static int ff_wait_idle(void)
@@ -222,7 +280,8 @@ static int ff_wait_idle(void)
 	int i;
 
 	for (i = 0; i < 100; i++) {
-		ff_xfer(0x05, rest, 1, rx);
+		if (ff_xfer(0x05, rest, 1, rx))
+			return -EIO;
 		if ((rx[0] & 0x81) == expect)
 			return 0;
 		udelay(150);
@@ -231,18 +290,18 @@ static int ff_wait_idle(void)
 	return -EIO;
 }
 
-static void ff_cmd_pkg(u8 ctrl, const u8 *cmd, int cmdlen)
+static int ff_cmd_pkg(u8 ctrl, const u8 *cmd, int cmdlen)
 {
 	u8 rest[32] = { 0 };
 
 	rest[0] = ctrl | (cmdlen & 0x0f);
 	memcpy(rest + 1, cmd, cmdlen);
-	ff_xfer(0xc0, rest, 1 + cmdlen, NULL);
+	return ff_xfer(0xc0, rest, 1 + cmdlen, NULL);
 }
 
-static void ff_data_pkg(const u8 *data, int len)
+static int ff_data_pkg(const u8 *data, int len)
 {
-	ff_xfer(0x3f, data, len, NULL);
+	return ff_xfer(0x3f, data, len, NULL);
 }
 
 static int ff_read_bootid(u8 *id)
@@ -254,10 +313,12 @@ static int ff_read_bootid(u8 *id)
 
 	if (ff_wait_idle())
 		return -EIO;
-	ff_cmd_pkg(0xa0, &cmd, 1);
+	if (ff_cmd_pkg(0xa0, &cmd, 1))
+		return -EIO;
 	if (ff_wait_idle())
 		return -EIO;
-	ff_xfer(0x3f, rest, 4, rx);
+	if (ff_xfer(0x3f, rest, 4, rx))
+		return -EIO;
 	id[0] = rx[0];
 	id[1] = rx[1];
 	crc = (rx[3] << 8) | rx[2];
@@ -275,10 +336,12 @@ static int ff_read_reg_app(u8 reg, u8 *val)
 
 	if (ff_wait_idle())
 		return -EIO;
-	ff_cmd_pkg(0xa0, cmd, 3);
+	if (ff_cmd_pkg(0xa0, cmd, 3))
+		return -EIO;
 	if (ff_wait_idle())
 		return -EIO;
-	ff_xfer(0x3f, rest, 3, rx);
+	if (ff_xfer(0x3f, rest, 3, rx))
+		return -EIO;
 	crc = (rx[2] << 8) | rx[1];
 	if (crc != crc16_kermit(rx, 1))
 		return -EIO;
@@ -308,7 +371,8 @@ static int touch_download_fw_once(void)
 
 	if (ff_wait_idle())
 		return -EIO;
-	ff_cmd_pkg(0x00, &cmd55, 1);
+	if (ff_cmd_pkg(0x00, &cmd55, 1))
+		return -EIO;
 	mdelay(8);
 	if (ff_read_bootid(id) || id[0] != 0x87 || id[1] != 0x19) {
 		pr_err("boot id mismatch: %02x %02x\n", id[0], id[1]);
@@ -327,16 +391,19 @@ static int touch_download_fw_once(void)
 		cmd[5] = plen & 0xff;
 		if (ff_wait_idle())
 			return -EIO;
-		ff_cmd_pkg(0x00, cmd, 6);
+		if (ff_cmd_pkg(0x00, cmd, 6))
+			return -EIO;
 		if (ff_wait_idle())
 			return -EIO;
-		ff_data_pkg(focaltech_fw + off, plen);
+		if (ff_data_pkg(focaltech_fw + off, plen))
+			return -EIO;
 		mdelay(3);
 	}
 
 	if (ff_wait_idle())
 		return -EIO;
-	ff_cmd_pkg(0x00, &start, 1);
+	if (ff_cmd_pkg(0x00, &start, 1))
+		return -EIO;
 	fw_running = 1;
 	msleep(100);
 
@@ -475,9 +542,14 @@ static void touch_request_irq(void)
 static void touch_poll_work(struct work_struct *w)
 {
 	bool edge = atomic_xchg(&edge_pending, 0);
-	u32 di = readl(gpio + 0x200);
-	bool irq_ready = !(di & BIT(14));
+	int di = 1;
+	bool irq_ready;
 	unsigned int delay;
+
+	/* EINT owns this input. Read through its pinctrl provider. */
+	if (mtk_hw_get_value(pctl, &pctl->soc->pins[14], PINCTRL_PIN_REG_DI, &di))
+		di = 1;
+	irq_ready = !di;
 
 	/* A missed assertion restores the fast watchdog until a valid edge. */
 	if (irq_ready && !edge && !touch_active &&
@@ -500,7 +572,14 @@ static void touch_poll_work(struct work_struct *w)
 
 		touch_until = jiffies + msecs_to_jiffies(160);
 		mutex_lock(&touch_spi_lock);
-		ff_xfer(0x3f, zeros, TOUCH_RX_LEN, rx);
+		if (ff_xfer(0x3f, zeros, TOUCH_RX_LEN, rx)) {
+			mutex_unlock(&touch_spi_lock);
+			if (touch_active)
+				touch_report_release_all();
+			WRITE_ONCE(irq_monitor, false);
+			missed_edge = true;
+			goto rearm;
+		}
 		mutex_unlock(&touch_spi_lock);
 		crc = (rx[TOUCH_RX_LEN - 1] << 8) | rx[TOUCH_RX_LEN - 2];
 		if (crc != crc16_kermit(rx, TOUCH_DATA_LEN)) {
@@ -519,6 +598,7 @@ static void touch_poll_work(struct work_struct *w)
 			pr_info("bad touch hdr %02x %02x\n", rx[0], rx[1]);
 		}
 	}
+rearm:
 	/* An edge queued during SPI must take precedence over this timer. */
 	polls++;
 	delay = touch_irq && !missed_edge ? 64 : 16;
@@ -535,16 +615,13 @@ static void touch_poll_work(struct work_struct *w)
 
 static void touch_hw_unmap(void)
 {
-	if (spi)
-		iounmap(spi);
+
 	if (pins) {
 		platform_device_put(pins);
 		pins = NULL;
 		pctl = NULL;
 	}
-	if (gpio)
-		iounmap(gpio);
-	spi = gpio = NULL;
+	spi = NULL;
 	if (spi4_clk) {
 		clk_disable_unprepare(spi4_clk);
 		clk_put(spi4_clk);
@@ -596,24 +673,16 @@ static int touch_hw_setup(void)
 	device_unlock(&pins->dev);
 	if (!pctl)
 		return -EPROBE_DEFER;
-	gpio = ioremap(GPIO_BASE, 0x1000);
-	spi = ioremap(SPI4_BASE, 0x100);
-	if (!gpio || !spi)
-		return -ENOMEM;
+	spi = devm_platform_ioremap_resource(port, 0);
+	if (IS_ERR(spi))
+		return PTR_ERR(spi);
+	reset_pin = devm_gpiod_get(&port->dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(reset_pin))
+		return PTR_ERR(reset_pin);
+	select_pin = devm_gpiod_get(&port->dev, "select", GPIOD_OUT_HIGH);
+	if (IS_ERR(select_pin))
+		return PTR_ERR(select_pin);
 
-	/* pinmux: GPIO12/13/97 = SPI4, GPIO98 = manual CS, 14/15 GPIO */
-	mtk_rmw(pctl, 0, 0x310, GENMASK(19, 16), 2u << 16);
-	mtk_rmw(pctl, 0, 0x310, GENMASK(23, 20), 2u << 20);
-	mtk_rmw(pctl, 0, 0x310, GENMASK(27, 24), 0);
-	mtk_rmw(pctl, 0, 0x310, GENMASK(31, 28), 0);
-	mtk_rmw(pctl, 0, 0x3c0, GENMASK(7, 4), 2u << 4);
-	mtk_rmw(pctl, 0, 0x3c0, GENMASK(11, 8), 0);
-	/* direction: GPIO15 reset output, GPIO98 CS output; 14 input */
-	mtk_rmw(pctl, 0, 0x000, BIT(14), 0);
-	mtk_rmw(pctl, 0, 0x000, BIT(15), BIT(15));
-	mtk_rmw(pctl, 0, 0x030, BIT(2), BIT(2));
-	mtk_rmw(pctl, 0, 0x130, BIT(2), BIT(2));
-	mtk_rmw(pctl, 0, 0x100, BIT(15), 0);
 	/* input enable and pull-ups */
 	mtk_rmw(pctl, 6, 0x50, BIT(10) | BIT(11) | BIT(17) | BIT(19),
 	       BIT(10) | BIT(11) | BIT(17) | BIT(19));
@@ -636,7 +705,7 @@ static int touch_hw_setup(void)
 	return 0;
 }
 
-static int __init cannon_touch_init(void)
+static int ft_probe(struct spi_device *dev)
 {
 	int ret;
 
@@ -644,9 +713,11 @@ static int __init cannon_touch_init(void)
 	    !of_machine_is_compatible("mediatek,mt6853"))
 		return -ENODEV;
 
+	ft = dev;
 	touch_input = input_allocate_device();
 	if (!touch_input)
 		return -ENOMEM;
+	touch_input->dev.parent = &dev->dev;
 	touch_input->name = "cannon-touch-raw";
 	touch_input->phys = "input/ts";
 	touch_input->id.bustype = BUS_SPI;
@@ -669,19 +740,16 @@ static int __init cannon_touch_init(void)
 	if (ret)
 		goto free_input;
 
-	ret = touch_hw_setup();
-	if (ret)
-		goto unmap;
 
 	ret = touch_download_fw();
 	if (ret) {
 		pr_err("firmware download failed: %d\n", ret);
-		goto unmap;
+		goto free_input;
 	}
 
 	ret = input_register_device(touch_input);
 	if (ret)
-		goto unmap;
+		goto free_input;
 
 	touch_until = jiffies + msecs_to_jiffies(160);
 	touch_request_irq();
@@ -689,15 +757,13 @@ static int __init cannon_touch_init(void)
 	pr_info("FT8719 ready (fw %u bytes)\n", focaltech_fw_len);
 	return 0;
 
-unmap:
-	touch_hw_unmap();
 free_input:
 	input_free_device(touch_input);
 	touch_input = NULL;
 	return ret;
 }
 
-static void __exit cannon_touch_exit(void)
+static void ft_remove(struct spi_device *dev)
 {
 	if (touch_irq)
 		free_irq(touch_irq, touch_input);
@@ -706,8 +772,97 @@ static void __exit cannon_touch_exit(void)
 		input_unregister_device(touch_input);
 		touch_input = NULL;
 	}
-	/* Stop all MMIO users before releasing the mappings. */
+}
+
+static struct spi_driver ft_driver = {
+	.driver = { .name = "cannon-ft8719", .suppress_bind_attrs = true },
+	.probe = ft_probe,
+	.remove = ft_remove,
+};
+
+static int port_probe(struct platform_device *pdev)
+{
+	int ret = touch_hw_setup();
+
+	if (ret)
+		goto fail;
+	host = devm_spi_alloc_host(&pdev->dev, 0);
+	if (!host) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	host->mode_bits = SPI_CPHA;
+	host->bits_per_word_mask = SPI_BPW_MASK(8);
+	host->max_speed_hz = TOUCH_SCK_HZ;
+	host->transfer_one_message = run_message;
+	ret = spi_register_controller(host);
+	if (!ret)
+		return 0;
+fail:
 	touch_hw_unmap();
+	return ret;
+}
+
+static void port_remove(struct platform_device *pdev)
+{
+	spi_unregister_controller(host);
+	touch_hw_unmap();
+}
+
+static struct platform_driver port_driver = {
+	.driver = { .name = "cannon-spi4", .suppress_bind_attrs = true },
+	.remove = port_remove,
+};
+
+static int __init cannon_touch_init(void)
+{
+	struct resource res = DEFINE_RES_MEM(SPI4_BASE, 0x100);
+	struct spi_board_info info = {
+		.modalias = "cannon-ft8719", .mode = SPI_MODE_1,
+		.max_speed_hz = TOUCH_SCK_HZ,
+	};
+	struct spi_device *dev;
+	int ret;
+
+	if (!of_machine_is_compatible("xiaomi,cannon") ||
+	    !of_machine_is_compatible("mediatek,mt6853"))
+		return -ENODEV;
+	port = platform_device_register_simple("cannon-spi4", -1, &res, 1);
+	if (IS_ERR(port))
+		return PTR_ERR(port);
+	ret = pinctrl_register_mappings(spi_pins, ARRAY_SIZE(spi_pins));
+	if (ret) {
+		platform_device_unregister(port);
+		return ret;
+	}
+	gpiod_add_lookup_table(&touch_gpios);
+	ret = platform_driver_probe(&port_driver, port_probe);
+	if (ret)
+		goto drop;
+	ret = spi_register_driver(&ft_driver);
+	if (ret)
+		goto remove_port;
+	dev = spi_new_device(host, &info);
+	if (dev && device_is_bound(&dev->dev))
+		return 0;
+	ret = -ENODEV;
+	spi_unregister_driver(&ft_driver);
+remove_port:
+	platform_driver_unregister(&port_driver);
+drop:
+	gpiod_remove_lookup_table(&touch_gpios);
+	pinctrl_unregister_mappings(spi_pins);
+	platform_device_unregister(port);
+	return ret;
+}
+
+static void __exit cannon_touch_exit(void)
+{
+	spi_unregister_driver(&ft_driver);
+	platform_driver_unregister(&port_driver);
+	gpiod_remove_lookup_table(&touch_gpios);
+	pinctrl_unregister_mappings(spi_pins);
+	platform_device_unregister(port);
 }
 module_init(cannon_touch_init);
 module_exit(cannon_touch_exit);

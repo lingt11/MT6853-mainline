@@ -126,8 +126,7 @@ static int hp_event(struct notifier_block *nb, unsigned long top, void *data)
 		return NOTIFY_DONE;
 	}
 	jack_events++;
-	if (hp_ack(hp))
-		WRITE_ONCE(jack_irq, false);
+	WRITE_ONCE(jack_irq, !hp_ack(hp));
 	mod_delayed_work(system_freezable_wq, &hp->poll, 0);
 	mutex_unlock(&hp->lock);
 	return NOTIFY_OK;

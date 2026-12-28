@@ -161,8 +161,10 @@ static irqreturn_t power_event(int irq, void *data)
 {
 	if (key_line() < 0)
 		WRITE_ONCE(pwr_blocked, true);
-	else
+	else {
+		WRITE_ONCE(pwr_blocked, false);
 		set_bit(1, &events);
+	}
 	mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
 	return IRQ_HANDLED;
 }

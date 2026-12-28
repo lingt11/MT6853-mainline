@@ -1,0 +1,177 @@
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1202,10 +1202,6 @@
+ 	struct sysv_sem			sysvsem;
+ 	struct sysv_shm			sysvshm;
+ #endif
+-#ifdef CONFIG_DETECT_HUNG_TASK
+-	unsigned long			last_switch_count;
+-	unsigned long			last_switch_time;
+-#endif
+ 	/* Filesystem information: */
+ 	struct fs_struct		*real_fs;
+ 	struct fs_struct		*fs;
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1562,10 +1562,6 @@
+
+ 	tsk->min_flt = tsk->maj_flt = 0;
+ 	tsk->nvcsw = tsk->nivcsw = 0;
+-#ifdef CONFIG_DETECT_HUNG_TASK
+-	tsk->last_switch_count = tsk->nvcsw + tsk->nivcsw;
+-	tsk->last_switch_time = 0;
+-#endif
+
+ 	tsk->mm = NULL;
+ 	tsk->active_mm = NULL;
+--- a/kernel/hung_task.c
++++ b/kernel/hung_task.c
+@@ -7,6 +7,8 @@
+  */
+
+ #include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/xarray.h>
+ #include <linux/cpu.h>
+ #include <linux/nmi.h>
+ #include <linux/init.h>
+@@ -112,8 +114,32 @@
+ 	.notifier_call = hung_task_panic,
+ };
+
+-static bool task_is_hung(struct task_struct *t, unsigned long timeout)
++/* khungtaskd is the sole owner. Keep switch samples out of task_struct
++ * so enabling detection doesn't change the board module ABI.
++ */
++struct switch_sample {
++	u64 birth;
++	unsigned long count, since, round;
++};
++static DEFINE_XARRAY(switch_samples);
++static unsigned long sample_round;
++
++static void prune_samples(void)
++{
++	unsigned long id;
++	struct switch_sample *s;
++
++	xa_for_each(&switch_samples, id, s) {
++		if (s->round != sample_round)
++			kfree(xa_erase(&switch_samples, id));
++		cond_resched();
++	}
++}
++
++static bool task_is_hung(struct task_struct *t, unsigned long timeout,
++			 unsigned long *since)
+ {
++	struct switch_sample *sample;
+ 	unsigned long switch_count = t->nvcsw + t->nivcsw;
+ 	unsigned int state = READ_ONCE(t->__state);
+
+@@ -134,12 +160,26 @@
+ 	if (unlikely(!switch_count))
+ 		return false;
+
+-	if (switch_count != t->last_switch_count) {
+-		t->last_switch_count = switch_count;
+-		t->last_switch_time = jiffies;
++	sample = xa_load(&switch_samples, t->pid);
++	if (!sample) {
++		sample = kzalloc(sizeof(*sample), GFP_NOWAIT);
++		if (!sample)
++			return false;
++		if (xa_insert(&switch_samples, t->pid, sample, GFP_NOWAIT)) {
++			kfree(sample);
++			return false;
++		}
++	}
++	sample->round = sample_round;
++	if (sample->birth != t->start_time || switch_count != sample->count) {
++		sample->birth = t->start_time;
++		sample->count = switch_count;
++		sample->since = jiffies;
+ 		return false;
+ 	}
+-	if (time_is_after_jiffies(t->last_switch_time + timeout * HZ))
++	if (since)
++		*since = sample->since;
++	if (time_is_after_jiffies(sample->since + timeout * HZ))
+ 		return false;
+
+ 	return true;
+@@ -224,7 +264,7 @@
+ 			break;
+ 		}
+ 		/* Avoid duplicated task dump, skip if the task is also hung. */
+-		if (!task_is_hung(t, timeout))
++		if (!task_is_hung(t, timeout, NULL))
+ 			sched_show_task(t);
+ 		return;
+ 	}
+@@ -237,6 +277,7 @@
+
+ /**
+  * hung_task_info - Print diagnostic details for a hung task
++ * @since: last observed switch time
+  * @t: Pointer to the detected hung task.
+  * @timeout: Timeout threshold for detecting hung tasks
+  * @this_round_count: Count of hung tasks detected in the current iteration
+@@ -245,7 +286,7 @@
+  * are enabled or if the panic batch threshold is exceeded.
+  */
+ static void hung_task_info(struct task_struct *t, unsigned long timeout,
+-			   unsigned long this_round_count)
++			   unsigned long this_round_count, unsigned long since)
+ {
+ 	trace_sched_process_hang(t);
+
+@@ -264,7 +305,7 @@
+ 			hung_task_warnings_budget--;
+ 		pr_err("INFO: task %s:%d blocked%s for more than %ld seconds.\n",
+ 		       t->comm, t->pid, t->in_iowait ? " in I/O wait" : "",
+-		       (jiffies - t->last_switch_time) / HZ);
++		       (jiffies - since) / HZ);
+ 		pr_err("      %s %s %.*s\n",
+ 			print_tainted(), init_utsname()->release,
+ 			(int)strcspn(init_utsname()->version, " "),
+@@ -315,7 +356,7 @@
+ 	int max_count = sysctl_hung_task_check_count;
+ 	unsigned long last_break = jiffies;
+ 	struct task_struct *g, *t;
+-	unsigned long this_round_count;
++	unsigned long this_round_count, since;
+ 	int need_warning;
+ 	unsigned long si_mask = hung_task_si_mask;
+
+@@ -331,6 +372,7 @@
+ 			READ_ONCE(sysctl_hung_task_warnings);
+ 	need_warning = hung_task_warnings_budget;
+
++	sample_round++;
+ 	this_round_count = 0;
+ 	rcu_read_lock();
+ 	for_each_process_thread(g, t) {
+@@ -342,7 +384,7 @@
+ 			last_break = jiffies;
+ 		}
+
+-		if (task_is_hung(t, timeout)) {
++		if (task_is_hung(t, timeout, &since)) {
+ 			/*
+ 			 * Increment the global counter so that userspace could
+ 			 * start migrating tasks ASAP. But count the current
+@@ -351,11 +393,12 @@
+ 			 */
+ 			atomic_long_inc(&sysctl_hung_task_detect_count);
+ 			this_round_count++;
+-			hung_task_info(t, timeout, this_round_count);
++			hung_task_info(t, timeout, this_round_count, since);
+ 		}
+ 	}
+  unlock:
+ 	rcu_read_unlock();
++	prune_samples();
+
+ 	if (!this_round_count) {
+ 		hung_task_warnings_budget =

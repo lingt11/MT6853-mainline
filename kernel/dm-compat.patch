@@ -1,0 +1,11 @@
+--- a/drivers/md/Kconfig
++++ b/drivers/md/Kconfig
+@@ -223,7 +223,7 @@
+
+ config BLK_DEV_DM
+ 	tristate "Device mapper support"
+-	select BLOCK_HOLDER_DEPRECATED if SYSFS
++	select BLOCK_HOLDER_DEPRECATED if SYSFS && !CANNON_DM_NO_LEGACY_LINKS
+ 	select BLK_DEV_DM_BUILTIN
+ 	select BLK_MQ_STACKING
+ 	select CRYPTO_LIB_SHA256 if IMA

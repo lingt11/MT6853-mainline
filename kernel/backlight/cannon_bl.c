@@ -205,22 +205,20 @@ static const struct backlight_ops bl_ops = {
 };
 static void release(void)
 {
-	if (bus) iounmap(bus);
+	fifo_stop();
 	if (!IS_ERR_OR_NULL(leaf))
 		clk_put(leaf);
 	cannon_clk_drop(supply_clk);
-	release_mem_region(0x11d01000, 0x1000);
 }
 static int __init start(void)
 {
 	int clkret;
-	void __iomem *gpio;
-	u32 pins;
 	int ret;
 	if (!of_machine_is_compatible("xiaomi,cannon") || !of_machine_is_compatible("mediatek,mt6853"))
 		return -ENODEV;
-	if (!request_mem_region(0x11d01000, 0x1000, "cannon-i2c7"))
-		return -EBUSY;
+	ret = fifo_map(0x11d01000);
+	if (ret)
+		return ret;
 	clkret = cannon_clk_hold(&supply_clk, "mediatek,mt8192-topckgen", CLK_TOP_I2C_SEL, 124800000);
 	if (clkret) {
 		release();
@@ -231,18 +229,11 @@ static int __init start(void)
 		release();
 		return PTR_ERR(leaf);
 	}
-	bus = ioremap(0x11d01000, 4096);
-	gpio = ioremap(0x10005000, 4096);
-	if (!gpio || !bus) {
-		if (gpio) iounmap(gpio);
-		release();
-		return -ENOMEM;
-	}
-	pins = (readl(gpio + 0x3d0) >> 28) | ((readl(gpio + 0x3e0) & 15) << 4);
-	iounmap(gpio);
-	ret = bus_open();
+	ret = fifo_start();
+	if (!ret)
+		ret = bus_open();
 	if (!ret) {
-		if (pins != 0x11 || readw(bus+0x34) != 3 || readw(bus+0x24) ||
+		if (readw(bus+0x34) != 3 || readw(bus+0x24) ||
 		    get_reg(1) != 5 || get_reg(2) != 0x60 || get_reg(3) != 0xcd)
 			ret = -ENODEV;
 		else {

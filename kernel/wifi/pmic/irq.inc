@@ -47,7 +47,7 @@ static irqreturn_t audio_event(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t dispatch(int irq, void *data)
+static bool drain_events(void)
 {
 	unsigned int top, status;
 
@@ -55,7 +55,7 @@ static irqreturn_t dispatch(int irq, void *data)
 		if (regmap_read(pmic_map, MT6359_TOP_INT_STATUS0, &top))
 			break;
 		if (!top)
-			return IRQ_HANDLED;
+			return true;
 		if (top & BIT(MT6359_PSC_TOP)) {
 			if (regmap_read(pmic_map, MT6359_PSC_TOP_INT_STATUS0, &status))
 				break;
@@ -80,18 +80,54 @@ static irqreturn_t dispatch(int irq, void *data)
 			handle_nested_irq(lines[AUDIO_LINE]);
 	}
 	if (!regmap_read(pmic_map, MT6359_TOP_INT_STATUS0, &top) && !top)
+		return true;
+	return false;
+}
+
+/* Leave a stuck level masked. Drain only sources owned by this domain,
+ * also delivering healthy siblings while the parent is disabled.
+ */
+static unsigned int stalls, recoveries, backoff;
+module_param(stalls, uint, 0444);
+module_param(recoveries, uint, 0444);
+static void retry_irq(struct work_struct *work);
+static DECLARE_DELAYED_WORK(recheck, retry_irq);
+
+static void retry_irq(struct work_struct *work)
+{
+	if (!drain_events()) {
+		backoff = min(backoff + 1, 5U);
+		queue_delayed_work(system_freezable_wq, &recheck,
+				   msecs_to_jiffies(100U << backoff));
+		return;
+	}
+	backoff = 0;
+	recoveries++;
+	WRITE_ONCE(blocked, false);
+	handle_nested_irq(lines[KEY_LINE]);
+	power_supply_changed(usb);
+	enable_irq(parent_irq);
+}
+
+static irqreturn_t dispatch(int irq, void *data)
+{
+	if (drain_events())
 		return IRQ_HANDLED;
+	stalls++;
 	disable_irq_nosync(irq);
 	WRITE_ONCE(blocked, true);
 	blocking_notifier_call_chain(&audio_irq, 0, NULL);
 	handle_nested_irq(lines[KEY_LINE]);
-	pr_warn("cannon-pmic: unresolved EINT118, consumers using polling\n");
+	queue_delayed_work(system_freezable_wq, &recheck, msecs_to_jiffies(100));
+	pr_warn_ratelimited("cannon-pmic: EINT118 masked for recovery\n");
 	return IRQ_HANDLED;
 }
 
 static void stop_irq(void)
 {
 	if (parent_irq) {
+		disable_irq(parent_irq);
+		cancel_delayed_work_sync(&recheck);
 		free_irq(parent_irq, parent);
 		parent_irq = 0;
 	}
