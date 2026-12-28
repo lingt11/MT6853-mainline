@@ -25,6 +25,7 @@
 #include <linux/workqueue.h>
 #include <dt-bindings/clock/mt8192-clk.h>
 #include <linux/clk-provider.h>
+#include <linux/regulator/consumer.h>
 #include <linux/clkdev.h>
 #include <linux/delay.h>
 #include <linux/io.h>
@@ -215,28 +216,16 @@ static int mfg_fh_hop(u32 dds)
 	return 0;
 }
 
+static struct regulator *mfg_core, *mfg_sram;
+
 static int mfg_vproc_write(u32 volt)
 {
-	u32 sel;
-
-	if (volt < 40000)
-		volt = 40000;
-	if (volt > MAX_VPROC_VOLT)
-		volt = MAX_VPROC_VOLT;
-	sel = (volt - VPROC_BASE + VPROC_STEP - 1) / VPROC_STEP;
-	return pmic_write16(VPROC1_ELR0, sel & 0x7f);
+	return regulator_set_voltage(mfg_core, volt * 10, volt * 10);
 }
 
 static int mfg_vsram_write(u32 volt)
 {
-	u32 sel;
-
-	if (volt < 50000)
-		volt = 50000;
-	if (volt > MAX_VSRAM_VOLT)
-		volt = MAX_VSRAM_VOLT;
-	sel = (volt - VSRAM_BASE + VSRAM_STEP - 1) / VSRAM_STEP;
-	return pmic_write16(VSRAM_MD_ELR, sel & 0x7f);
+	return regulator_set_voltage(mfg_sram, volt * 10, volt * 10);
 }
 
 static u32 settle_us(bool rising, u32 delta)
@@ -622,6 +611,13 @@ static int __init bind_gpu(void)
 		goto err_sym;
 	}
 
+	mfg_core = regulator_get_optional(NULL, "cannon-vproc1");
+	mfg_sram = regulator_get_optional(NULL, "cannon-vsram-md");
+	if (IS_ERR(mfg_core) || IS_ERR(mfg_sram)) {
+		err = IS_ERR(mfg_core) ? PTR_ERR(mfg_core) : PTR_ERR(mfg_sram);
+		goto err_sym;
+	}
+
 	apmixed = ioremap(APMIXED_BASE, 0x1000);
 	topckg = ioremap(TOPCKGEN_BASE, 0x1000);
 	fhctl = ioremap(FHCTL_BASE, 0x200);
@@ -755,6 +751,10 @@ err_domain:
 		return 0;
 	}
 err_sym:
+	if (!IS_ERR_OR_NULL(mfg_sram))
+		regulator_put(mfg_sram);
+	if (!IS_ERR_OR_NULL(mfg_core))
+		regulator_put(mfg_core);
 	if (aux10215)
 		iounmap(aux10215);
 	if (infra)

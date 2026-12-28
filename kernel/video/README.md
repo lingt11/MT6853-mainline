@@ -2,7 +2,7 @@
 
 V4L2 M2M 前端按应用请求创建硬件会话。编码输入为 NV12，解码输出为 NV12。MDP 负责 MM21 图像转换。一个编码会话和一个解码会话可以共存，初始化顺序见下文。独立 MDP 任务可在视频会话期间借用硬件，和解码转换串行访问 MDP。设备号由注册顺序决定，应用应按 FourCC 和队列类型选择节点。
 
-编码器通过 `VIDIOC_ENUM_FRAMEINTERVALS` 报告各档的标称 30 fps，实际吞吐取决于负载。解码器通过 `VIDIOC_G_SELECTION` 查询 CAPTURE 队列的可见区域。HEVC、VP8 和 VP9 的压缩输入格式带有 `V4L2_FMT_FLAG_DYN_RESOLUTION` 标志，收到分辨率变更事件后应重新查询画幅。
+`Cannon H264/HEVC Encoder` 在 OUTPUT 队列提供完整输入帧的只读裁剪区域。请求非预设尺寸时，先通过 `VIDIOC_TRY_FMT` 查询实际尺寸，另一队列已设置时沿用该尺寸。编码器通过 `VIDIOC_ENUM_FRAMEINTERVALS` 报告各档的标称 30 fps，实际吞吐取决于负载。解码器通过 `VIDIOC_G_SELECTION` 查询 CAPTURE 队列的可见区域。HEVC、VP8 和 VP9 的压缩输入格式带有 `V4L2_FMT_FLAG_DYN_RESOLUTION` 标志，收到分辨率变更事件后应重新查询画幅。
 
 | 格式 | 方向 | 接口限制 |
 | --- | --- | --- |

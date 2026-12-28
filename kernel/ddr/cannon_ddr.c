@@ -40,6 +40,7 @@ struct consumer {
 	const char *name;
 	struct device *dev;
 	struct notifier_block nb;
+	struct mutex transition;
 	bool busy, seen;
 };
 
@@ -191,12 +192,14 @@ static int vote(bool low)
 	return 0;
 }
 
+#include "icc.inc"
+
 static void idle_workfn(struct work_struct *work)
 {
 	int i;
 
 	mutex_lock(&lock);
-	if (!running || fault || idle || video)
+	if (!running || fault || idle || video || reserved)
 		goto out;
 	for (i = 0; i < ARRAY_SIZE(clients); i++)
 		if (clients[i].busy)
@@ -213,6 +216,10 @@ static DECLARE_DELAYED_WORK(idle_work, idle_workfn);
 int cannon_ddr_video(bool active);
 int cannon_ddr_video(bool active)
 {
+	int ret = reserve_path(VIDEO_PATH, active);
+
+	if (ret && active)
+		return ret;
 	guard(mutex)(&lock);
 	if (active && running && (idle || fault) && vote(false))
 		return -EIO;
@@ -228,6 +235,16 @@ static int power_event(struct notifier_block *nb, unsigned long event, void *dat
 	struct consumer *c = container_of(nb, struct consumer, nb);
 	int ret = 0;
 
+	guard(mutex)(&c->transition);
+	/* Keep the original busy bit for domains already on at attach and
+	 * for boards lacking the ICC description. OFF can only lower a vote.
+	 */
+	if (event == GENPD_NOTIFY_PRE_ON || event == GENPD_NOTIFY_ON)
+		ret = reserve_path(c - clients, true);
+	else if (event == GENPD_NOTIFY_OFF)
+		reserve_path(c - clients, false);
+	if (ret)
+		return notifier_from_errno(ret);
 	mutex_lock(&lock);
 	switch (event) {
 	case GENPD_NOTIFY_PRE_ON:
@@ -279,11 +296,22 @@ static int attach(struct consumer *c)
 		ret = -EINVAL;
 		goto out;
 	}
-	/* Keep a concurrent PRE_ON from being overwritten by an OFF snapshot. */
-	mutex_lock(&lock);
-	if (!c->seen)
-		c->busy = READ_ONCE(pd->status) != GENPD_STATE_OFF;
-	mutex_unlock(&lock);
+	/* Serialize the boot snapshot with PRE_ON/OFF, without nesting the
+	 * DDR register mutex around ICC. An already active display may have
+	 * no subsequent transition for the entire uptime.
+	 */
+	mutex_lock(&c->transition);
+	if (!c->seen) {
+		bool active = READ_ONCE(pd->status) != GENPD_STATE_OFF;
+
+		ret = reserve_path(c - clients, active);
+		mutex_lock(&lock);
+		c->busy = active;
+		mutex_unlock(&lock);
+	}
+	mutex_unlock(&c->transition);
+	if (ret)
+		dev_pm_genpd_remove_notifier(c->dev);
 out:
 	device_unlock(c->dev);
 	if (ret)
@@ -359,6 +387,7 @@ out:
 		device_lock(clients[n].dev);
 		dev_pm_genpd_remove_notifier(clients[n].dev);
 		device_unlock(clients[n].dev);
+		reserve_path(n, false);
 		put_device(clients[n].dev);
 	}
 	if (nao)
@@ -389,8 +418,17 @@ static DECLARE_DELAYED_WORK(start_work, start_workfn);
 
 static int __init cannon_ddr_init(void)
 {
-	if (enable && of_machine_is_compatible("xiaomi,cannon"))
+	if (enable && of_machine_is_compatible("xiaomi,cannon")) {
+		int ret;
+
+		for (int i = 0; i < ARRAY_SIZE(clients); i++)
+			mutex_init(&clients[i].transition);
+		ret = register_fabric();
+
+		if (ret)
+			pr_warn("cannon-ddr: using direct domain votes (%d)\n", ret);
 		mod_delayed_work(system_dfl_wq, &start_work, 30 * HZ);
+	}
 	return 0;
 }
 late_initcall(cannon_ddr_init);

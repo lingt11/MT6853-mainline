@@ -219,6 +219,7 @@ static void cleanup(void)
 }
 static void conn_snapshot(void);
 static int register_vcn(void);
+static int register_dvfs(void);
 static int __init start(void)
 {
 	int v,t,r,c,err=-ENODEV;
@@ -251,6 +252,8 @@ static int __init start(void)
 	usb=power_supply_register(parent,&udesc,NULL);
 	if (IS_ERR(usb)) { err=PTR_ERR(usb); goto fail; }
 	err = register_vcn();
+	if (err) goto fail;
+	err = register_dvfs();
 	if (err) goto fail;
 	if (setup_irq())
 		pr_info("cannon-pmic: defer EINT118 to first consumer\n");
@@ -537,3 +540,5 @@ static int register_vcn(void)
 	}
 	return 0;
 }
+
+#include "dvfs.inc"

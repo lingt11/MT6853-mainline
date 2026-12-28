@@ -17,7 +17,7 @@ make -C "$KDIR" M="$PWD/kernel/gauge" \
   KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules
 ```
 
-先加载 PMIC 模块。按键和[耳机检测](audio/machine/)分别接收 MT6359P 子中断，不要求彼此的加载顺序。
+先加载 PMIC 模块。CPUFreq 从两个共享 OPP 表生成频率列表，GPU 使用 Panfrost 的 OPP 表。核心和 SRAM 调压依赖 `cannon_battery` 提供的六条 Regulator 电源轨，须同步更新设备树、PMIC、CPUFreq 和 GPU 模块。按键和[耳机检测](audio/machine/)分别接收 MT6359P 子中断，不要求彼此的加载顺序。
 
 触控固件和 GPU 覆盖层需要先生成 C 头文件。从仓库根目录调用各自的构建脚本即可。
 

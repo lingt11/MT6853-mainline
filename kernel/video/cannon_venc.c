@@ -978,7 +978,7 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 		};
 		return 0;
 	}
-	if (enc->decode && (!enc->backend || enc->pending_size)) {
+	if (enc->decode) {
 		if (f->index || (f->pixel_format != enc->fourcc &&
 				 f->pixel_format != V4L2_PIX_FMT_NV12))
 			return -EINVAL;
@@ -1001,19 +1001,11 @@ static int enum_sizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
 	}
 	if (f->index >= ARRAY_SIZE(profiles) ||
 	    (f->pixel_format != V4L2_PIX_FMT_NV12 &&
-	     (enc->direct ? f->pixel_format != V4L2_PIX_FMT_H264 &&
-			    f->pixel_format != V4L2_PIX_FMT_HEVC :
-			    f->pixel_format != enc->fourcc)))
+	     f->pixel_format != V4L2_PIX_FMT_H264 &&
+	     f->pixel_format != V4L2_PIX_FMT_HEVC))
 		return -EINVAL;
 	f->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	if (enc->direct || !enc->backend || enc->pending_size) {
-		f->discrete = profiles[f->index];
-		return 0;
-	}
-	if (f->index)
-		return -EINVAL;
-	f->discrete.width = enc->pool.width;
-	f->discrete.height = enc->pool.height;
+	f->discrete = profiles[f->index];
 	return 0;
 }
 
@@ -1063,6 +1055,27 @@ static int dec_selection(struct file *file, void *priv, struct v4l2_selection *s
 	}
 }
 
+/* The encoder consumes the complete, tightly packed NV12 input. */
+static int enc_selection(struct file *file, void *priv, struct v4l2_selection *sel)
+{
+	struct cannon_enc *enc = video_drvdata(file);
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
+		return -EINVAL;
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		sel->r = (struct v4l2_rect) {
+			.width = enc->pool.width, .height = enc->pool.height,
+		};
+		sel->flags = 0;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int fmt(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct cannon_enc *enc = video_drvdata(file);
@@ -1093,22 +1106,30 @@ static int direct_fmt(struct cannon_enc *enc, struct v4l2_format *f, bool commit
 	bool h265 = pix->pixelformat == V4L2_PIX_FMT_HEVC;
 	unsigned int w = pix->width ?: enc->pool.width;
 	unsigned int h = pix->height ?: enc->pool.height;
-	unsigned int i;
+	unsigned int i, best = 0;
+	u64 distance = U64_MAX;
 
-	if (raw ? pix->pixelformat != V4L2_PIX_FMT_NV12 :
-		  !h265 && pix->pixelformat != V4L2_PIX_FMT_H264)
-		return -EINVAL;
-	for (i = 0; i < ARRAY_SIZE(profiles); i++)
-		if (profiles[i].width == w && profiles[i].height == h)
-			break;
-	if (i == ARRAY_SIZE(profiles))
-		return -EINVAL;
+	/* Use identical rounding for TRY_FMT and S_FMT. Never change the
+	 * dimensions of a queue already negotiated by the other side.
+	 */
+	for (i = 0; i < ARRAY_SIZE(profiles); i++) {
+		u64 diff = abs((s64)w - profiles[i].width) +
+			   abs((s64)h - profiles[i].height);
+
+		if (diff < distance) {
+			best = i;
+			distance = diff;
+		}
+	}
+	w = profiles[best].width;
+	h = profiles[best].height;
+	if (raw ? enc->coded_set : enc->raw_set) {
+		w = enc->pool.width;
+		h = enc->pool.height;
+	}
 	if (commit) {
 		if (enc->backend)
 			return -EBUSY;
-		if ((raw ? enc->coded_set : enc->raw_set) &&
-		    (enc->pool.width != w || enc->pool.height != h))
-			return -EINVAL;
 		enc->pool.width = w;
 		enc->pool.height = h;
 		enc->pool.bs_size = enc_bs_size(h);
@@ -1139,7 +1160,8 @@ static int try_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		return direct_fmt(enc, f, false);
 	if (enc->pending_size && enc->vp8 && w && h && !vp8_size_ok(w, h))
 		return -EINVAL;
-	if (enc->pending_size && enc->vp9 && (w > VP9_MAX_W || h > VP9_MAX_H || w % 64 || h % 8))
+	if (enc->pending_size && (enc->hevc || enc->vp9) && w && h &&
+	    (!cannon_size_ok(w, h) || w % 64 || h % 8))
 		return -EINVAL;
 	if (!enc->pending_size || !(enc->mpeg ? mpeg_size_ok(enc->mpeg, w, h) : cannon_size_ok(w, h)))
 		return fmt(file, priv, f);
@@ -1209,6 +1231,8 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	struct v4l2_fh *fh = file_to_v4l2_fh(file);
 	struct cannon_enc *enc = video_drvdata(file);
 
+	if (vb2_is_busy(v4l2_m2m_get_vq(fh->m2m_ctx, f->type)))
+		return -EBUSY;
 	if (enc->direct)
 		return direct_fmt(enc, f, true);
 	if (!enc->backend) {
@@ -1249,8 +1273,6 @@ static int set_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		}
 		enc->pending_size = false;
 	}
-	if (vb2_is_busy(v4l2_m2m_get_vq(fh->m2m_ctx, f->type)))
-		return -EBUSY;
 	return fmt(file, priv, f);
 }
 
@@ -1459,6 +1481,7 @@ static int codec_reqbufs(struct file *file, void *priv, struct v4l2_requestbuffe
 static struct v4l2_ioctl_ops dec_ioctls;
 static const struct v4l2_ioctl_ops ioctls = {
 	.vidioc_querycap = querycap,
+	.vidioc_g_selection = enc_selection,
 	.vidioc_s_parm = codec_interval,
 	.vidioc_g_parm = codec_interval,
 	.vidioc_enum_fmt_vid_cap = enum_fmt,
@@ -1549,7 +1572,7 @@ static int enc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, enc);
 	enc->driver_name = "cannon-venc";
-	enc->card_name = "Cannon H264 Encoder";
+	enc->card_name = "Cannon H264/HEVC Encoder";
 	enc->fourcc = V4L2_PIX_FMT_H264;
 	np = of_parse_phandle(dev->of_node, "mediatek,larb", 0);
 	if (!np)

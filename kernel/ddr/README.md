@@ -6,7 +6,9 @@
 obj-$(CONFIG_ARCH_MEDIATEK) += cannon-ddr/
 ```
 
-驱动内建，适用于本仓库的 Cannon 设备树和 MT6359P。保持 `CONFIG_MTK_DVFSRC=n`，同一控制器只允许一个驱动管理。启动后等待 PMIC 和八个电源域就绪，检查原厂 SPM 接口、启动档位、PMIC 命令表及 VCORE。条件不符时保留启动配置。
+驱动内建，适用于本仓库的 Cannon 设备树和 MT6359P。开启 `CONFIG_INTERCONNECT=y`，保持 `CONFIG_MTK_DVFSRC=n`，同一控制器只允许一个驱动管理。启动后等待 PMIC 和八个电源域就绪，检查原厂 SPM 接口、启动档位、PMIC 命令表及 VCORE。条件不符时保留启动配置。
+
+设备树的 `memory-interconnect` 提供 ICC 路径，`memory-votes` 按 GPU、显示、相机、ISP、ISP2、解码、编码、音频和视频会话的顺序连接到 DRAM。固件使用两档带宽下限，驱动以最小非零峰值请求表示活跃。ICC 汇总中的 1 kB/s 是投票标记，不能用于估计吞吐量。
 
 显示、GPU、相机、ISP、ISP2、视频解码、视频编码和音频任一电源域上电前请求 4266 MT/s。全部关闭一秒后，将最低请求降至 3200 MT/s。硬件可以根据带宽需求保持更高档位。SPM 联动调节 VCORE，空闲请求 650 mV，活动请求 725 mV。视频会话在检查电压前请求高档，释放资源后撤销请求。驱动不重写 DRAM 训练数据和 PMIC 电压表。
 

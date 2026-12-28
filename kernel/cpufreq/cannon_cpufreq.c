@@ -13,6 +13,8 @@
  *        cannon_battery.ko (shared lock, same controller).
  */
 #include <linux/cpufreq.h>
+#include <linux/pm_opp.h>
+#include <linux/regulator/consumer.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -46,22 +48,6 @@ extern struct mutex cannon_fhctl_lock;
 #define FH_PLL_TGL_ORG	BIT(31)
 #define FH_DDS_MASK	0x3fffff
 
-/* MT6359P registers (see drivers/misc/mediatek/pmic/include/mt6359p) */
-#define VGPU11_ELR0	0x15b4
-#define VGPU11_DBG0	0x15a6
-#define VPROC1_ELR0	0x172e
-#define VPROC1_DBG0	0x1726
-#define VPROC2_ELR0	0x17b2
-#define VPROC2_DBG0	0x17a6
-#define VSRAM_PROC1_ELR	0x1b44
-#define VSRAM_PROC1_DA	0x1e90
-#define VSRAM_PROC2_ELR	0x1b46
-#define VSRAM_PROC2_DA	0x1eb0
-
-#define VPROC_BASE	40000
-#define VPROC_STEP	625
-#define VSRAM_BASE	50000
-#define VSRAM_STEP	625
 #define MIN_VPROC_VOLT	60000
 #define MAX_VPROC_VOLT	100000
 #define MIN_VSRAM_VOLT	75000
@@ -91,16 +77,13 @@ struct cannon_cluster {
 	void __iomem *pll;	/* ARM PLL CON1 */
 	void __iomem *div;	/* CKDIV1 */
 	int fh_id;
-	u16 vproc_elr, vproc_da;
-	u16 vsram_elr, vsram_da;
+	struct regulator *core, *sram;
+	cpumask_t cpus;
+	bool opp_added;
 };
 
 static DEFINE_MUTEX(cannon_cpufreq_lock);
 static void __iomem *cannon_apmixed, *cannon_mcu, *cannon_fhctl;
-extern int cannon_pmic_read16(u16 reg);
-extern int cannon_pmic_write16(u16 addr, u16 data);
-static int (*pmic_read16)(u16 reg);
-static int (*pmic_write16)(u16 addr, u16 data);
 static bool use_voltage = true;
 module_param(use_voltage, bool, 0644);
 
@@ -346,61 +329,31 @@ static int cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
 
 /* ---- PMIC voltage access ---- */
 
+static int voltage_10uv(struct regulator *supply)
+{
+	int uv = regulator_get_voltage(supply);
+
+	return uv < 0 ? uv : uv / 10;
+}
+
 static int cannon_vproc_read(struct cannon_cluster *c)
 {
-	int v = pmic_read16(c->vproc_da);
-
-	if (v < 0)
-		return v;
-	return VPROC_BASE + (v & 0x7f) * VPROC_STEP;
+	return voltage_10uv(c->core);
 }
 
 static int cannon_vsram_read(struct cannon_cluster *c)
 {
-	int v = pmic_read16(c->vsram_da);
-
-	if (v < 0)
-		return v;
-	return VSRAM_BASE + ((v >> 8) & 0x7f) * VSRAM_STEP;
-}
-
-static int cannon_reg_update(u16 addr, u16 mask, u16 val)
-{
-	int v = pmic_read16(addr);
-
-	if (v < 0)
-		return v;
-	v = (v & ~mask) | (val & mask);
-	if (pmic_write16(addr, v))
-		return -EIO;
-	v = pmic_read16(addr);
-	if (v < 0)
-		return v;
-	return (v & mask) == (val & mask) ? 0 : -EIO;
+	return voltage_10uv(c->sram);
 }
 
 static int cannon_vproc_write(struct cannon_cluster *c, unsigned int volt)
 {
-	u32 sel;
-
-	if (volt < MIN_VPROC_VOLT)
-		volt = MIN_VPROC_VOLT;
-	if (volt > MAX_VPROC_VOLT)
-		volt = MAX_VPROC_VOLT;
-	sel = (volt - VPROC_BASE + VPROC_STEP - 1) / VPROC_STEP;
-	return cannon_reg_update(c->vproc_elr, 0x7f, sel & 0x7f);
+	return regulator_set_voltage(c->core, volt * 10, volt * 10);
 }
 
 static int cannon_vsram_write(struct cannon_cluster *c, unsigned int volt)
 {
-	u32 sel;
-
-	if (volt < MIN_VSRAM_VOLT)
-		volt = MIN_VSRAM_VOLT;
-	if (volt > MAX_VSRAM_VOLT)
-		volt = MAX_VSRAM_VOLT;
-	sel = (volt - VSRAM_BASE + VSRAM_STEP - 1) / VSRAM_STEP;
-	return cannon_reg_update(c->vsram_elr, 0x7f, sel & 0x7f);
+	return regulator_set_voltage(c->sram, volt * 10, volt * 10);
 }
 
 static unsigned int cannon_settle_us(unsigned int old, unsigned int new)
@@ -558,7 +511,7 @@ static int cannon_cpufreq_target(struct cpufreq_policy *policy,
 
 	if (!c || index >= c->nr_opp)
 		return -EINVAL;
-	o = &c->opp[index];
+	o = &c->opp[c->table[index].driver_data];
 	mutex_lock(&cannon_cpufreq_lock);
 	pr_debug("cannon-cpufreq: %s idx=%u freq=%u volt=%u hw=%u\n",
 		 c->name, index, o->freq_khz, o->volt, cannon_hw_freq(c));
@@ -620,12 +573,18 @@ static struct cpufreq_driver cannon_cpufreq_drv = {
 
 static void cannon_cpufreq_put_resources(void)
 {
-	if (pmic_write16)
-		symbol_put(cannon_pmic_write16);
-	if (pmic_read16)
-		symbol_put(cannon_pmic_read16);
-	pmic_write16 = NULL;
-	pmic_read16 = NULL;
+	for (int i = 0; i < ARRAY_SIZE(clusters); i++) {
+		struct cannon_cluster *c = &clusters[i];
+
+		if (c->table)
+			dev_pm_opp_free_cpufreq_table(get_cpu_device(c->first_cpu), &c->table);
+		if (c->opp_added)
+			dev_pm_opp_of_cpumask_remove_table(&c->cpus);
+		if (!IS_ERR_OR_NULL(c->sram))
+			regulator_put(c->sram);
+		if (!IS_ERR_OR_NULL(c->core))
+			regulator_put(c->core);
+	}
 	if (cannon_fhctl)
 		iounmap(cannon_fhctl);
 	if (cannon_mcu)
@@ -656,14 +615,6 @@ static int __init cannon_cpufreq_register(void)
 		goto err_map;
 	}
 
-	pmic_read16 = symbol_get(cannon_pmic_read16);
-	pmic_write16 = symbol_get(cannon_pmic_write16);
-	if (!pmic_read16 || !pmic_write16) {
-		pr_err("cannon-cpufreq: cannon_battery PMIC access not found\n");
-		ret = -EPROBE_DEFER;
-		goto err_sym;
-	}
-
 	clusters[0].first_cpu = 0;
 	clusters[0].last_cpu = 5;
 	clusters[0].name = "LL";
@@ -672,10 +623,6 @@ static int __init cannon_cpufreq_register(void)
 	clusters[0].pll = apmixed + APMIXED_LL_CON1;
 	clusters[0].div = mcu + CKDIV1_LL;
 	clusters[0].fh_id = 0;
-	clusters[0].vproc_elr = VPROC2_ELR0;
-	clusters[0].vproc_da = VPROC2_DBG0;
-	clusters[0].vsram_elr = VSRAM_PROC2_ELR;
-	clusters[0].vsram_da = VSRAM_PROC2_DA;
 
 	clusters[1].first_cpu = 6;
 	clusters[1].last_cpu = 7;
@@ -685,10 +632,6 @@ static int __init cannon_cpufreq_register(void)
 	clusters[1].pll = apmixed + APMIXED_L_CON1;
 	clusters[1].div = mcu + CKDIV1_L;
 	clusters[1].fh_id = 1;
-	clusters[1].vproc_elr = VGPU11_ELR0;
-	clusters[1].vproc_da = VGPU11_DBG0;
-	clusters[1].vsram_elr = VSRAM_PROC1_ELR;
-	clusters[1].vsram_da = VSRAM_PROC1_DA;
 
 	mutex_lock(&cannon_fhctl_lock);
 	cannon_fhctl_init_one(0);
@@ -696,18 +639,48 @@ static int __init cannon_cpufreq_register(void)
 	mutex_unlock(&cannon_fhctl_lock);
 	for (i = 0; i < 2; i++) {
 		struct cannon_cluster *c = &clusters[i];
+		struct device *dev = get_cpu_device(c->first_cpu);
 		unsigned int j;
 
-		c->table = kcalloc(c->nr_opp + 1, sizeof(*c->table), GFP_KERNEL);
-		if (!c->table) {
-			ret = -ENOMEM;
+		c->core = regulator_get_optional(dev, i ? "cannon-vgpu11" : "cannon-vproc2");
+		c->sram = regulator_get_optional(dev, i ? "cannon-vsram-proc1" : "cannon-vsram-proc2");
+		if (IS_ERR(c->core) || IS_ERR(c->sram)) {
+			ret = IS_ERR(c->core) ? PTR_ERR(c->core) : PTR_ERR(c->sram);
 			goto err_table;
 		}
-		for (j = 0; j < c->nr_opp; j++) {
-			c->table[j].frequency = c->opp[j].freq_khz;
-			c->table[j].driver_data = j;
+		for (j = c->first_cpu; j <= c->last_cpu; j++)
+			cpumask_set_cpu(j, &c->cpus);
+		ret = dev_pm_opp_of_cpumask_add_table(&c->cpus);
+		if (ret)
+			goto err_table;
+		c->opp_added = true;
+		if (dev_pm_opp_get_opp_count(dev) != c->nr_opp) {
+			ret = -EINVAL;
+			goto err_table;
 		}
-		c->table[c->nr_opp].frequency = CPUFREQ_TABLE_END;
+		ret = dev_pm_opp_init_cpufreq_table(dev, &c->table);
+		if (ret)
+			goto err_table;
+		/* OPP sorts ascending, the qualified PLL table is descending.
+		 * Reject any unqualified frequency or voltage before switching.
+		 */
+		for (j = 0; j < c->nr_opp; j++) {
+			unsigned int id = c->nr_opp - j - 1;
+			const struct cannon_opp *o = &c->opp[id];
+			struct dev_pm_opp *opp;
+
+			opp = dev_pm_opp_find_freq_exact(dev, o->freq_khz * 1000UL, true);
+			if (IS_ERR(opp)) {
+				ret = PTR_ERR(opp);
+				goto err_table;
+			}
+			ret = dev_pm_opp_get_voltage(opp) == o->volt * 10 &&
+			      c->table[j].frequency == o->freq_khz ? 0 : -EINVAL;
+			dev_pm_opp_put(opp);
+			if (ret)
+				goto err_table;
+			c->table[j].driver_data = id;
+		}
 		pr_info("cannon-cpufreq: %s now %u kHz, vproc %d, vsram %d\n",
 			c->name, cannon_hw_freq(c),
 			cannon_vproc_read(c), cannon_vsram_read(c));
@@ -722,11 +695,7 @@ static int __init cannon_cpufreq_register(void)
 	return 0;
 
 err_table:
-	for (i = 0; i < 2; i++) {
-		kfree(clusters[i].table);
-		clusters[i].table = NULL;
-	}
-err_sym:
+	pr_err("cannon-cpufreq: supply or OPP registration failed: %d\n", ret);
 err_map:
 	cannon_cpufreq_put_resources();
 	return ret;
@@ -734,13 +703,7 @@ err_map:
 
 static void __exit cannon_cpufreq_unregister(void)
 {
-	int i;
-
 	cpufreq_unregister_driver(&cannon_cpufreq_drv);
-	for (i = 0; i < 2; i++) {
-		kfree(clusters[i].table);
-		clusters[i].table = NULL;
-	}
 	cannon_cpufreq_put_resources();
 }
 
