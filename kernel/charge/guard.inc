@@ -27,7 +27,9 @@ static struct device *parent;
 static DEFINE_MUTEX(state_lock);
 static void monitor(struct work_struct *work);
 static DECLARE_DELAYED_WORK(tick, monitor);
+#include "telemetry.inc"
 static enum power_supply_property props[] = {
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
@@ -39,6 +41,9 @@ static int get_property(struct power_supply *psy, enum power_supply_property p,
 			union power_supply_propval *v)
 {
 	switch (p) {
+	case POWER_SUPPLY_PROP_HEALTH:
+		v->intval = READ_ONCE(health);
+		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		v->intval = READ_ONCE(status);
 		break;
@@ -54,10 +59,10 @@ static int get_property(struct power_supply *psy, enum power_supply_property p,
 		v->intval = READ_ONCE(charge_ua);
 		return v->intval < 0 ? -ENODATA : 0;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
-		v->intval = 80;
+		v->intval = READ_ONCE(start_pct);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
-		v->intval = 90;
+		v->intval = READ_ONCE(stop_pct);
 		break;
 	default:
 		return -EINVAL;
@@ -70,6 +75,8 @@ static const struct power_supply_desc desc = {
 	.properties = props,
 	.num_properties = ARRAY_SIZE(props),
 	.get_property = get_property,
+	.set_property = set_threshold,
+	.property_is_writeable = threshold_writable,
 };
 static int sensor(struct power_supply *psy, enum power_supply_property p,
 		  int *result)
@@ -247,11 +254,23 @@ static int decide(struct chip_state *s1, u64 now)
 	/* Preserve the old diagnostic ABI, now reporting the gauge reading. */
 	rest_pct = valid ? pct : -1;
 	check_supply(s1, !!(s1->pwr & 0x80));
-	if (!bad && in && (s1->pwr & 0x80) && !READ_ONCE(suspending))
+	detected_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	source_ua = -1;
+	if (!bad && in && (s1->pwr & 0x80) && !READ_ONCE(suspending)) {
 		budget = source_budget();
+		detected_type = usb_kind(bc12);
+		/* Report the policy ceiling before taper, not measured draw. */
+		source_ua = budget * 1000;
+	}
+	health = bad || !valid ? POWER_SUPPLY_HEALTH_UNKNOWN :
+		 temp >= GUARD_HOT_STOP || READ_ONCE(thermal_inhibit) ?
+		 POWER_SUPPLY_HEALTH_OVERHEAT :
+		 temp < 100 ? POWER_SUPPLY_HEALTH_COLD :
+		 uv > 4350000 ? POWER_SUPPLY_HEALTH_OVERVOLTAGE :
+		 POWER_SUPPLY_HEALTH_GOOD;
 	if (bad || !valid || !on || fault || READ_ONCE(thermal_inhibit))
 		rated_1a = rated_1500ma = false;
-	if (bad || !valid || !on || pct >= 90 || temp < 150 || temp >= 400 ||
+	if (bad || !valid || !on || pct >= stop_pct || temp < 150 || temp >= 400 ||
 	    !pm_registered || fault || READ_ONCE(thermal_inhibit))
 		budget = USB_BASE_MA;
 	budget = taper_budget(uv, budget, now);
@@ -299,7 +318,7 @@ static int decide(struct chip_state *s1, u64 now)
 		}
 		return -ERANGE;
 	}
-	if (pct >= 90 || (holding && pct > 80)) {
+	if (pct >= stop_pct || (holding && pct > start_pct)) {
 		holding = true;
 		low_since = 0;
 		if (!on)
@@ -346,6 +365,7 @@ static void monitor(struct work_struct *work)
 	struct chip_state st;
 	int ret, previous = status, oldonline = online;
 	int prev_in = input_ua, prev_chg = charge_ua;
+	int prev_health = health, prev_type = detected_type, prev_max = source_ua;
 	mutex_lock(&state_lock);
 	if (otg_busy) {
 		mutex_unlock(&state_lock);
@@ -379,6 +399,13 @@ static void monitor(struct work_struct *work)
 				 (st.stat >> 6) == 2 ?
 					    POWER_SUPPLY_STATUS_FULL :
 					    POWER_SUPPLY_STATUS_NOT_CHARGING;
+			if (!online || READ_ONCE(suspending)) {
+				vbus_uv = -1;
+				next_adc = 0;
+			} else if (!next_adc || time_after_eq(jiffies, next_adc)) {
+				vbus_uv = measure_vbus();
+				next_adc = jiffies + 30 * HZ;
+			}
 			samples++;
 		}
 		if (!ret)
@@ -391,16 +418,22 @@ static void monitor(struct work_struct *work)
 		recover_since = 0;
 		stable_count = 0;
 		enabled = online = input_ua = charge_ua = -1;
+		detected_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		source_ua = vbus_uv = -1;
 		status = POWER_SUPPLY_STATUS_UNKNOWN;
 		fault = true;
 		low_since = 0;
 	}
+	if (fault)
+		health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 	if (ret != error)
 		pr_warn("cannon-chg: guard result=%d\n", ret);
 	error = ret;
 	paused_by_guard = owned;
 	mutex_unlock(&state_lock);
-	if (previous != status || oldonline != online ||
+	if (prev_type != detected_type || prev_max != source_ua)
+		power_supply_changed(usb);
+	if (prev_health != health || previous != status || oldonline != online ||
 	    prev_in != input_ua || prev_chg != charge_ua)
 		power_supply_changed(charger);
 	queue_delayed_work(system_freezable_wq, &tick,
@@ -419,6 +452,9 @@ static struct notifier_block supply_nb = { .notifier_call = supply_event };
 
 static void stop_guard(void)
 {
+	mutex_lock(&state_lock);
+	accepting = false;
+	mutex_unlock(&state_lock);
 	if (pm_registered)
 		unregister_pm_notifier(&charge_nb);
 	if (watching)
@@ -427,6 +463,8 @@ static void stop_guard(void)
 	if (pm_registered && reset_budget())
 		pr_err("cannon-chg: failed to restore USB budget on exit\n");
 	stop_thermal_guard();
+	if (usb_extended)
+		power_supply_unregister_extension(usb, &port_ext);
 	if (!IS_ERR_OR_NULL(charger))
 		power_supply_unregister(charger);
 	if (!IS_ERR_OR_NULL(parent))
@@ -458,8 +496,15 @@ static int start_guard(void)
 			stop_thermal_guard();
 		}
 	}
+	ret = power_supply_register_extension(usb, &port_ext, &charger->dev, NULL);
+	usb_extended = !ret;
+	if (ret)
+		pr_warn("cannon-chg: USB properties unavailable: %d\n", ret);
 	watching = !power_supply_reg_notifier(&supply_nb);
 	pm_registered = !register_pm_notifier(&charge_nb);
+	mutex_lock(&state_lock);
+	accepting = true;
+	mutex_unlock(&state_lock);
 	queue_delayed_work(system_freezable_wq, &tick, 2 * HZ);
 	return 0;
 }

@@ -136,11 +136,6 @@ static void key_mon_update(struct key_mon *k, bool raw)
 static void key_poll_work(struct work_struct *w);
 static DECLARE_DELAYED_WORK(key_poll_dw, key_poll_work);
 
-/* Stock Cannon wiring: the keypad has its own SPI, while EINT118
- * carries all MT6359P events. Never drain another PMIC function. */
-#define POWER_BITS (BIT(0) | BIT(2))
-#define CHR_EDGE BIT(MT6359_IRQ_CHRDET_EDGE - MT6359_IRQ_PSC_BASE)
-#define PSC_OWNED (POWER_BITS | CHR_EDGE)
 #define VOL_EVENT BIT(0)
 #define PWR_EVENT BIT(1)
 static unsigned int vol_irq, pwr_irq, confirmed;
@@ -148,22 +143,9 @@ static unsigned long events;
 static bool key_irqs = true;
 static bool pwr_blocked, pwr_ready;
 static unsigned int missed;
-static BLOCKING_NOTIFIER_HEAD(audio_irq);
+extern int cannon_pmic_key_irq(void);
+static typeof(&cannon_pmic_key_irq) key_line;
 module_param(pwr_blocked, bool, 0444);
-
-int cannon_accdet_notify(struct notifier_block *nb, bool add);
-int cannon_accdet_notify(struct notifier_block *nb, bool add)
-{
-	if (!add)
-		return blocking_notifier_chain_unregister(&audio_irq, nb);
-	if (!READ_ONCE(pwr_ready) || READ_ONCE(pwr_blocked))
-		return -ENXIO;
-	return blocking_notifier_chain_register(&audio_irq, nb);
-}
-EXPORT_SYMBOL_GPL(cannon_accdet_notify);
-static u16 added_bits;
-extern int cannon_pmic_write16(u16 addr, u16 data);
-static typeof(&cannon_pmic_write16) pmic_write16;
 module_param(key_irqs, bool, 0444);
 module_param(confirmed, uint, 0444);
 MODULE_PARM_DESC(confirmed, "Observed key sources: bit 0 keypad, bit 1 PMIC");
@@ -177,44 +159,10 @@ static irqreturn_t volume_event(int irq, void *data)
 
 static irqreturn_t power_event(int irq, void *data)
 {
-	int top, status;
-
-	/* EINT118 is level triggered. Drain owned sources before unmasking,
-	 * including a power edge arriving during ACCDET acknowledgement.
-	 */
-	for (int i = 0; i < 4; i++) {
-		top = pmic_read16(MT6359_TOP_INT_STATUS0);
-		if (!top)
-			return IRQ_HANDLED;
-		if (top < 0)
-			break;
-		if (top & BIT(MT6359_PSC_TOP)) {
-			status = pmic_read16(MT6359_PSC_TOP_INT_STATUS0);
-			if (status >= 0 && (status & PSC_OWNED) &&
-			    !pmic_write16(MT6359_PSC_TOP_INT_STATUS0, status & PSC_OWNED)) {
-				if (status & POWER_BITS) {
-					set_bit(1, &events);
-					mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
-				}
-				if (status & CHR_EDGE) {
-					struct power_supply *usb = power_supply_get_by_name("usb");
-
-					if (usb) {
-						power_supply_changed(usb);
-						power_supply_put(usb);
-					}
-				}
-			}
-		}
-		if (top & BIT(MT6359_AUD_TOP))
-			blocking_notifier_call_chain(&audio_irq, top, NULL);
-	}
-	if (pmic_read16(MT6359_TOP_INT_STATUS0) == 0)
-		return IRQ_HANDLED;
-	/* Unrelated level or bus fault: do not retrigger indefinitely. */
-	disable_irq_nosync(irq);
-	WRITE_ONCE(pwr_blocked, true);
-	blocking_notifier_call_chain(&audio_irq, 0, NULL);
+	if (key_line() < 0)
+		WRITE_ONCE(pwr_blocked, true);
+	else
+		set_bit(1, &events);
 	mod_delayed_work(system_dfl_wq, &key_poll_dw, 0);
 	return IRQ_HANDLED;
 }
@@ -273,13 +221,12 @@ static void key_poll_work(struct work_struct *w)
 static void start_key_irqs(void)
 {
 	struct device_node *np;
-	struct irq_domain *domain;
 	struct irq_fwspec spec = {
 		.param_count = 3,
 		.param = { 0, 74, IRQ_TYPE_EDGE_RISING },
 	};
 	unsigned int irq;
-	int ctrl;
+	int line;
 
 	if (!key_irqs)
 		return;
@@ -293,53 +240,25 @@ static void start_key_irqs(void)
 			vol_irq = irq;
 	}
 
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6853-pinctrl");
-	if (!np)
+	key_line = symbol_get(cannon_pmic_key_irq);
+	if (!key_line)
 		return;
-	domain = irq_find_host(np);
-	of_node_put(np);
-	if (!domain)
+	line = key_line();
+	if (line <= 0 || request_threaded_irq(line, NULL, power_event,
+					      IRQF_ONESHOT, "cannon-power-key", keys_input))
 		return;
-	irq = irq_find_mapping(domain, 118);
-	if (!irq || pmic_read16(MT6359_TOP_INT_STATUS0) != 0)
-		return;
-	ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
-	if (ctrl < 0)
-		return;
-	pmic_write16 = symbol_get(cannon_pmic_write16);
-	if (!pmic_write16)
-		return;
-	if (request_threaded_irq(irq, NULL, power_event,
-				 IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
-				 "cannon-power-key", keys_input))
-		return;
-	pwr_irq = irq;
-	added_bits = PSC_OWNED & ~ctrl;
-	if (added_bits) {
-		if (pmic_write16(MT6359_PSC_TOP_INT_CON0, ctrl | PSC_OWNED))
-			return;
-		ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
-		if (ctrl < 0 || (ctrl & POWER_BITS) != POWER_BITS)
-			return;
-	}
+	pwr_irq = line;
 	WRITE_ONCE(pwr_ready, true);
-	enable_irq(irq);
 }
 
 static void stop_key_irqs(void)
 {
-	int ctrl;
-
 	if (vol_irq)
 		free_irq(vol_irq, keys_input);
-	if (pwr_irq) {
+	if (pwr_irq)
 		free_irq(pwr_irq, keys_input);
-		ctrl = pmic_read16(MT6359_PSC_TOP_INT_CON0);
-		if (ctrl >= 0 && added_bits)
-			pmic_write16(MT6359_PSC_TOP_INT_CON0, ctrl & ~added_bits);
-	}
-	if (pmic_write16)
-		symbol_put(cannon_pmic_write16);
+	if (key_line)
+		symbol_put(cannon_pmic_key_irq);
 }
 
 static int __init cannon_keys_init(void)

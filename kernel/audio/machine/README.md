@@ -2,7 +2,7 @@
 
 耳机插拔通过 ALSA Headphone Jack 和 Linux 输入设备上报。未启用耳机麦克风偏压和线控按键。
 
-先加载 `cannon_keys`，再加载 `cannon_snd`。卸载时顺序相反。
+`cannon_battery` 提供 MT6359P 寄存器映射和中断分发。先加载它，再加载音频 MFD 和声卡。
 
 从仓库根目录执行 `make -C "$KDIR" ARCH=arm64 LLVM=1 M="$PWD/kernel/audio/machine" modules`。将 cannon_snd.ko 安装到匹配的持久模块目录，运行 depmod，并同步 userspace/cannon-support/files/usr/share/alsa/ucm2/conf.d/cannon-mt6359/HiFi.conf。停用检测可设置模块参数 jack_detect=0。
 

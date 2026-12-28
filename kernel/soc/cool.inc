@@ -18,10 +18,11 @@ static const struct thermal_trip trips[] = {
 	{ .temperature = 75000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
 	{ .temperature = 85000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
 	{ .temperature = 95000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
+	{ .temperature = 120000, .type = THERMAL_TRIP_CRITICAL },
 };
 static int max_level(struct thermal_cooling_device *c, unsigned long *v)
 {
-	*v = ARRAY_SIZE(trips);
+	*v = ARRAY_SIZE(limits[0].cap) - 1;
 	return 0;
 }
 static int get_level(struct thermal_cooling_device *c, unsigned long *v)
@@ -57,7 +58,7 @@ static bool match_cluster(struct thermal_zone_device *tz, const struct thermal_t
 
 	if (c->devdata != &limits[idx] || c->ops != &cool_ops)
 		return false;
-	for (i = 0; i < ARRAY_SIZE(trips); i++)
+	for (i = 0; i < ARRAY_SIZE(limits[0].cap) - 1; i++)
 		if (t->temperature == trips[i].temperature) {
 			spec->lower = spec->upper = i + 1;
 			return true;

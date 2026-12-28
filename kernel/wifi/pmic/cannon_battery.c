@@ -53,6 +53,9 @@ static int rd(u16 reg)
 	return v;
 }
 
+#include "regmap.inc"
+#include "irq.inc"
+
 static int adc(int ch)
 {
 	int i, v;
@@ -201,12 +204,16 @@ static const struct power_supply_desc bdesc = {
 };
 static const struct power_supply_desc udesc = {
 	.name="usb", .type=POWER_SUPPLY_TYPE_USB, .get_property=get,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) | BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) | BIT(POWER_SUPPLY_USB_TYPE_CDP),
 	.properties=usb_props, .num_properties=ARRAY_SIZE(usb_props)
 };
 static void cleanup(void)
 {
+	stop_irq();
 	if (!IS_ERR_OR_NULL(usb)) power_supply_unregister(usb);
 	if (!IS_ERR_OR_NULL(bat)) power_supply_unregister(bat);
+	if (!IS_ERR_OR_NULL(pmic_map)) regmap_exit(pmic_map);
 	if (!IS_ERR_OR_NULL(parent)) root_device_unregister(parent);
 	if (pm) iounmap(pm);
 }
@@ -229,16 +236,24 @@ static int __init start(void)
 	c=rd(0xa88);
 	pr_info("cannon-battery: adc0=%d adc3=%d adc11=%d chr=%d temp10=%d\n",
 		v,t,r,c,temp10(t,r));
-	if (!publish) return 0;
+	if (!publish) {
+		pmic_map = regmap_init(NULL, NULL, NULL, &pmic_cfg);
+		if (IS_ERR(pmic_map)) { err = PTR_ERR(pmic_map); goto fail; }
+		return 0;
+	}
 	if (v<13000 || v>24500 || c<0) goto fail;
 	parent=root_device_register("cannon_battery");
 	if (IS_ERR(parent)) { err=PTR_ERR(parent); goto fail; }
+	pmic_map = regmap_init(parent, NULL, NULL, &pmic_cfg);
+	if (IS_ERR(pmic_map)) { err = PTR_ERR(pmic_map); goto fail; }
 	bat=power_supply_register(parent,&bdesc,NULL);
 	if (IS_ERR(bat)) { err=PTR_ERR(bat); goto fail; }
 	usb=power_supply_register(parent,&udesc,NULL);
 	if (IS_ERR(usb)) { err=PTR_ERR(usb); goto fail; }
 	err = register_vcn();
 	if (err) goto fail;
+	if (setup_irq())
+		pr_info("cannon-pmic: defer EINT118 to first consumer\n");
 	return 0;
 fail:
 	cleanup();
@@ -250,7 +265,6 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Cannon MT6359P ADC telemetry");
 
 /* Use the same SWINF2 lock as the ADC and fuel gauge. */
-#include <mach/upmu_hw.h>
 static int write_conn(u16 addr, u16 data)
 {
 	int ret = idle();
@@ -295,23 +309,16 @@ EXPORT_SYMBOL_GPL(cannon_pmic_read_current_car);
 
 int cannon_pmic_read16(u16 reg)
 {
-	int ret;
+	unsigned int val;
+	int ret = regmap_read(pmic_map, reg, &val);
 
-	mutex_lock(&lock);
-	ret = rd(reg);
-	mutex_unlock(&lock);
-	return ret;
+	return ret ? ret : (int)val;
 }
 EXPORT_SYMBOL_GPL(cannon_pmic_read16);
 
 int cannon_pmic_write16(u16 addr, u16 data)
 {
-	int ret;
-
-	mutex_lock(&lock);
-	ret = write_conn(addr, data);
-	mutex_unlock(&lock);
-	return ret;
+	return regmap_write(pmic_map, addr, data);
 }
 EXPORT_SYMBOL_GPL(cannon_pmic_write16);
 

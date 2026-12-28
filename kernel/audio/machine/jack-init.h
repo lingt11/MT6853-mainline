@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/mfd/mt6397/core.h>
 static void hp_start(struct snd_soc_pcm_runtime *rtd)
 {
 	struct cannon_card_state *s = snd_soc_card_get_drvdata(rtd->card);
 	struct cannon_hp *hp = &s->hp;
 	struct device *codec = snd_soc_rtd_to_codec(rtd, 0)->component->dev;
+	struct mt6397_chip *chip;
 	unsigned int v;
 	int ret;
 
 	if (!jack_detect || rtd->card->num_aux_devs ||
 	    !of_machine_is_compatible("xiaomi,cannon"))
 		return;
-	hp->map = dev_get_regmap(codec->parent, NULL);
+	if (!codec->parent || !of_device_is_compatible(codec->parent->of_node,
+						      "cannon,mt6359-audio"))
+		return;
+	chip = dev_get_drvdata(codec->parent);
+	if (!chip)
+		return;
+	hp->map = chip->regmap;
 	if (!hp->map || regmap_read(hp->map, ACCDET_SW_EN_ADDR, &v) || v)
 		return;
 	for (int i = 0; i < ARRAY_SIZE(jack_setup); i++) {

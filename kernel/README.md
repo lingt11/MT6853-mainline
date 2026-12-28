@@ -17,7 +17,7 @@ make -C "$KDIR" M="$PWD/kernel/gauge" \
   KBUILD_EXTRA_SYMBOLS="$PWD/kernel/wifi/pmic/Module.symvers" modules
 ```
 
-先加载电源键模块，再加载依赖它分发[耳机插拔中断](audio/machine/)的声卡模块。
+先加载 PMIC 模块。按键和[耳机检测](audio/machine/)分别接收 MT6359P 子中断，不要求彼此的加载顺序。
 
 触控固件和 GPU 覆盖层需要先生成 C 头文件。从仓库根目录调用各自的构建脚本即可。
 

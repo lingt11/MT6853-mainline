@@ -76,29 +76,21 @@ static int configure(int i)
 	writel(0x200 | GENMASK(n[i] - 1, 0), a);
 	return 0;
 }
-static int hottest(int i, int *temp)
-{
-	int j, t, peak = INT_MIN;
-	void __iomem *a = lv + 0x100 * i;
-	if (readl(infra + 0x90) & BIT(10))
-		return -EAGAIN;
-	for (j = 0; j < n[i]; j++) {
-		u32 v = readl(a + 0x90 + 4 * j);
-		if (!(v & BIT(16)))
-			return -EAGAIN;
-		t = 280460 + ((-250460LL * (v & 0xffff)) >> 14);
-		if (t < -40000 || t > 150000)
-			return -ERANGE;
-		peak = max(peak, t);
-	}
-	*temp = peak;
-	return 0;
-}
-static int get_temp(struct thermal_zone_device *tz, int *temp)
-{
-	return hottest(*(int *)thermal_zone_device_priv(tz), temp);
-}
 #include "cool.inc"
+static struct freq_qos_request fault_req[ARRAY_SIZE(n)];
+
+static int sensor_limit(int i, bool limit)
+{
+	struct cluster_limit *l = &limits[i];
+	int cap = limit ? l->cap[ARRAY_SIZE(l->cap) - 1] : FREQ_QOS_MAX_DEFAULT_VALUE;
+
+	if (!freq_qos_request_active(&fault_req[i]))
+		return freq_qos_add_request(&l->policy->constraints, &fault_req[i],
+					    FREQ_QOS_MAX, cap);
+	return freq_qos_update_request(&fault_req[i], cap);
+}
+#include "lvts-guard.h"
+
 static const struct thermal_zone_device_ops ops = { .get_temp = get_temp, .should_bind = match_cluster };
 static int khz(char *buf, const struct kernel_param *kp)
 {
@@ -123,6 +115,12 @@ static void cleanup(void)
 	for (i = 0; i < 2; i++)
 		if (!IS_ERR_OR_NULL(zones[i]))
 			thermal_zone_device_unregister(zones[i]);
+	for (i = 0; i < ARRAY_SIZE(guards); i++) {
+		if (guards[i].initialized)
+			cancel_delayed_work_sync(&guards[i].work);
+		if (freq_qos_request_active(&fault_req[i]))
+			freq_qos_remove_request(&fault_req[i]);
+	}
 	release_limits();
 	while (started) {
 		void __iomem *a = lv + 0x100 * (--started);
@@ -174,9 +172,7 @@ static int __init start(void)
 	}
 	msleep(60);
 	for (i = 0; i < 2; i++) {
-		ret = hottest(i, &t);
-		if (ret)
-			goto fail;
+		guard_start(i, &t);
 		pr_info("cannon-soc: %s peak=%d mC\n", names[i], t);
 		ret = register_limit(i);
 		if (ret)

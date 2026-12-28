@@ -77,32 +77,39 @@ static int configure(int i)
 	writel(0x200 | GENMASK(n[i] - 1, 0), a);
 	return 0;
 }
-static int hottest(int i, int *temp)
+#include <linux/of_platform.h>
+#include <linux/pm_qos.h>
+static struct dev_pm_qos_request fault_req;
+static struct platform_device *gpu_dev;
+
+static int sensor_limit(int i, bool limit)
 {
-	int j, t, peak = INT_MIN;
-	void __iomem *a = lv + 0x100 * i;
-	if (readl(infra + 0x90) & BIT(10))
-		return -EAGAIN;
-	for (j = 0; j < n[i]; j++) {
-		u32 v = readl(a + 0x90 + 4 * j);
-		if (!(v & BIT(16)))
-			return -EAGAIN;
-		t = 280460 + ((-250460LL * (v & 0xffff)) >> 14);
-		if (t < -40000 || t > 150000)
-			return -ERANGE;
-		peak = max(peak, t);
+	if (!gpu_dev) {
+		struct device_node *np;
+
+		if (!limit)
+			return 0;
+		np = of_find_node_by_path("/gpu@13000000");
+		if (!np)
+			return -ENODEV;
+		gpu_dev = of_find_device_by_node(np);
+		of_node_put(np);
+		if (!gpu_dev)
+			return -ENODEV;
 	}
-	*temp = peak;
-	return 0;
+	if (!dev_pm_qos_request_active(&fault_req))
+		return dev_pm_qos_add_request(&gpu_dev->dev, &fault_req,
+					      DEV_PM_QOS_MAX_FREQUENCY, limit ? 390000 :
+					      PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
+	return dev_pm_qos_update_request(&fault_req, limit ? 390000 :
+					 PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
 }
-static int get_temp(struct thermal_zone_device *tz, int *temp)
-{
-	return hottest(*(int *)thermal_zone_device_priv(tz), temp);
-}
+#include "lvts-guard.h"
 static const struct thermal_trip trips[] = {
 	{ .temperature = 75000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
 	{ .temperature = 85000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
 	{ .temperature = 95000, .hysteresis = 5000, .type = THERMAL_TRIP_PASSIVE },
+	{ .temperature = 110000, .type = THERMAL_TRIP_CRITICAL },
 };
 /*
  * Panfrost registers a standard devfreq cooling device (state 0 is the
@@ -123,7 +130,7 @@ static bool match_cluster(struct thermal_zone_device *tz, const struct thermal_t
 	    c->ops->get_max_state(c, &max_state) ||
 	    max_state != cool_states[ARRAY_SIZE(cool_states) - 1])
 		return false;
-	for (i = 0; i < ARRAY_SIZE(trips); i++)
+	for (i = 0; i < ARRAY_SIZE(cool_states); i++)
 		if (t->temperature == trips[i].temperature) {
 			spec->lower = spec->upper = cool_states[i];
 			return true;
@@ -139,6 +146,12 @@ static void cleanup(void)
 
 	if (!IS_ERR_OR_NULL(zone))
 		thermal_zone_device_unregister(zone);
+	if (guards[0].initialized)
+		cancel_delayed_work_sync(&guards[0].work);
+	if (dev_pm_qos_request_active(&fault_req))
+		dev_pm_qos_remove_request(&fault_req);
+	if (gpu_dev)
+		put_device(&gpu_dev->dev);
 	if (started) {
 		writel(0, lv);
 		usleep_range(2000, 3000);
@@ -177,9 +190,7 @@ static int __init start(void)
 	if (err)
 		goto fail;
 	msleep(60);
-	err = hottest(0, &t);
-	if (err)
-		goto fail;
+	guard_start(0, &t);
 	pr_info("cannon-gpu: LVTS3-0 %d mC\n", t);
 	zone = thermal_zone_device_register_with_trips("cannon-gpu", trips,
 		ARRAY_SIZE(trips), &index_tc[0], &ops, NULL, 250, 1000);
