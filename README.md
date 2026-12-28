@@ -12,7 +12,7 @@ Redmi Note 9 5G（`cannon`）的主线 Linux 内核移植与 Arch Linux ARM 系�
 | 音频与传感器 | 扬声器、听筒、麦克风、耳机、[环境光、接近、地磁、加速度、角速度与计步](kernel/sensors/) |
 | 影像 | [四摄分时采集](kernel/camera/)、闪光灯、硬件 ISP、[V4L2 视频编解码、图像转换与 JPEG 编码](kernel/video/) |
 
-userspace目录下为适用archlinux的用户态临时/测试脚本,多数为早期方便测试的残留,内核对大部分（包含没什么卵用部分）的硬件进行了适配，按需使用。
+userspace目录下为适用archlinux的用户态文件,多数为早期方便测试的残留,内核对大部分（包含没什么卵用部分）的硬件进行了适配，按需使用。
 
 ## 构建与部署
 
