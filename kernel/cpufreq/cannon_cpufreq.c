@@ -292,12 +292,27 @@ static int cannon_fh_hop(struct cannon_cluster *c, u32 dds)
 	return 0;
 }
 
+static u32 cannon_opp_dds(const struct cannon_opp *o)
+{
+	u32 vco = o->freq_khz * o->pos_div * o->clk_div;
+
+	return ((vco / 1000) << 14) / 26;
+}
+
+/* A rounded policy frequency cannot authorize lowering the supply. */
+static bool cannon_at_opp(struct cannon_cluster *c, const struct cannon_opp *o)
+{
+	return (readl(c->pll) & FH_DDS_MASK) == cannon_opp_dds(o) &&
+	       cannon_get_posdiv(c) == o->pos_div &&
+	       cannon_get_clkdiv(c) == o->clk_div;
+}
+
 /* Vendor sequence: split dividers before changing PLL, merge them after. */
 static int cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
 {
 	unsigned int cur_pos = cannon_get_posdiv(c);
 	unsigned int cur_clk = cannon_get_clkdiv(c);
-	u32 vco, dds;
+	u32 dds;
 	int ret;
 
 	pr_debug("cannon-cpufreq: %s setfreq %u -> %u (pos %u->%u clk %u->%u)\n",
@@ -313,8 +328,7 @@ static int cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
 	    cannon_get_clkdiv(c) != max(cur_clk, o->clk_div))
 		return -EIO;
 
-	vco = o->freq_khz * o->pos_div * o->clk_div;
-	dds = ((vco / 1000) << 14) / 26;
+	dds = cannon_opp_dds(o);
 	ret = cannon_fh_hop(c, dds & FH_DDS_MASK);
 	if (ret)
 		return ret;
@@ -327,10 +341,7 @@ static int cannon_set_freq(struct cannon_cluster *c, const struct cannon_opp *o)
 	if (cur_pos > o->pos_div)
 		cannon_set_posdiv(c, o->pos_div);
 
-	if ((readl(c->pll) & FH_DDS_MASK) != dds ||
-	    cannon_get_posdiv(c) != o->pos_div || cannon_get_clkdiv(c) != o->clk_div)
-		return -EIO;
-	return 0;
+	return cannon_at_opp(c, o) ? 0 : -EIO;
 }
 
 /* ---- PMIC voltage access ---- */
@@ -572,7 +583,20 @@ static int cannon_cpufreq_target(struct cpufreq_policy *policy,
 			goto out;
 		}
 	}
-	if (cannon_opp_index(c, cannon_hw_freq(c)) != index) {
+	if (!cannon_at_opp(c, o)) {
+		/* An earlier partial PMIC transaction can leave VPROC at
+		 * target while SRAM has not reached its required voltage.
+		 */
+		int need = clamp_t(int, o->volt + NORMAL_DIFF_VSRAM_VPROC,
+				   MIN_VSRAM_VOLT, MAX_VSRAM_VOLT);
+		int sram = cannon_vsram_read(c);
+
+		if (sram < need) {
+			ret = sram < 0 ? sram : -EIO;
+			pr_err_ratelimited("cannon-cpufreq: %s VSRAM %d below %d, refusing transition\n",
+					   c->name, sram, need);
+			goto out;
+		}
 		ret = cannon_set_freq(c, o);
 		if (ret)
 			goto out;

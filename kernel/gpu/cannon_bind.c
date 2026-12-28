@@ -701,10 +701,9 @@ static int __init bind_gpu(void)
 		goto err_sym;
 	}
 	err = of_genpd_add_provider_simple(pd_node, &mfg_pd);
-	of_node_put(pd_node);
 	if (err) {
 		pr_err("cannon-mfg: add genpd provider failed %d\n", err);
-		goto err_sym;
+		goto err_domain;
 	}
 
 	/* Register rate-capable GPU clock. */
@@ -719,27 +718,53 @@ static int __init bind_gpu(void)
 		err = clk_hw_register(NULL, &mfg_clk_hw);
 		if (err) {
 			pr_err("cannon-mfg: clk_hw_register failed %d\n", err);
-			goto err_sym;
+			goto err_provider;
 		}
 	}
 	lookup = clkdev_hw_create(&mfg_clk_hw, NULL, "13000000.gpu");
 	if (!lookup) {
 		err = -ENOMEM;
-		goto err_sym;
+		goto err_clock;
 	}
 	err = of_overlay_fdt_apply(gpu_dtbo, sizeof(gpu_dtbo), &overlay, NULL);
 	if (err) {
 		pr_err("cannon-mfg: overlay failed %d\n", err);
-		if (overlay && of_overlay_remove(&overlay))
+		if (overlay && of_overlay_remove(&overlay)) {
+			/* The surviving overlay may still call into this module. */
+			of_node_put(pd_node);
 			return 0;
-		clkdev_drop(lookup);
-		clk_hw_unregister(&mfg_clk_hw);
-	} else {
-		init_resources();
+		}
+		goto err_lookup;
 	}
-	return err;
+	of_node_put(pd_node);
+	init_resources();
+	return 0;
 
+err_lookup:
+	clkdev_drop(lookup);
+err_clock:
+	clk_hw_unregister(&mfg_clk_hw);
+err_provider:
+	of_genpd_del_provider(pd_node);
+err_domain:
+	of_node_put(pd_node);
+	/* Never unload callbacks or unmap registers under a live domain. */
+	if (pm_genpd_remove(&mfg_pd)) {
+		pr_err("cannon-mfg: domain still referenced, retaining driver after error %d\n",
+		       err);
+		return 0;
+	}
 err_sym:
+	if (aux10215)
+		iounmap(aux10215);
+	if (infra)
+		iounmap(infra);
+	if (fhctl)
+		iounmap(fhctl);
+	if (topckg)
+		iounmap(topckg);
+	if (apmixed)
+		iounmap(apmixed);
 	if (pmic_write16)
 		symbol_put(cannon_pmic_write16);
 	if (pmic_read16)
