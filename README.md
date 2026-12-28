@@ -12,7 +12,11 @@ Redmi Note 9 5G（`cannon`）的主线 Linux 内核移植与 Arch Linux ARM 系�
 | 音频与传感器 | 扬声器、听筒、麦克风、耳机、[环境光、接近、地磁、加速度、角速度与计步](kernel/sensors/) |
 | 影像 | [四摄分时采集](kernel/camera/)、闪光灯、硬件 ISP、[V4L2 视频编解码、图像转换与 JPEG 编码](kernel/video/) |
 
-userspace目录下为适用archlinux的用户态文件,多数为早期方便测试的残留,内核对大部分（包含没什么卵用部分）的硬件进行了适配，按需使用。
+## 内核与用户态
+
+[内核驱动](kernel/)负责硬件初始化和资源管理。加载 `wlan_drv_gen4m` 时，驱动自动初始化 WMT、加载原厂固件和本机射频校准数据。Wi-Fi 连接与 DHCP 由 NetworkManager 管理。
+
+[用户态文件](userspace/)面向 Arch Linux ARM，包含启动环境、音频路由和 zram 配置。GNSS、部分视频编解码功能依赖原厂运行库，可按需部署。固件、校准数据和私有运行库需自行提供。
 
 ## 构建与部署
 
