@@ -15,6 +15,6 @@ sha256sum rng-core.ko cannon_trng.ko > ../rng.sha256
 
 [电量保存](../../kernel/gauge/)和[供电策略](../../kernel/charge/)需与启动环境中的驱动配套。RTC 使用 UTC。
 
-启动镜像需包含板级设备树和配套的 cannon_battery、cannon_bind、cannon_keys、cannon_touch、cannon_rtc、cannon_bl。MFG 驱动包含首次上电序列。CPU 调频、温控、充电和随机数使用系统模块树，更新模块后执行 depmod。cannon-boot 在 systemd 启动前写入 /run/modprobe.d 的板级策略，保留随机数质量上限和原有充电供电选择。
+启动镜像需包含板级设备树和配套的 cannon_battery、cannon_bind、cannon_keys、cannon_touch、cannon_rtc、cannon_bl。MFG 驱动包含首次上电序列。CPU 调频、温控、充电和随机数使用系统模块树，更新模块后执行 depmod。cannon-boot 在 systemd 启动前写入 /run/modprobe.d 的板级策略，传入可选的固定 MAC，保留随机数质量上限和原有充电供电选择。
 
-使用编号目录时可同时放置 cannon-boot、wifi-bringup、load-gauge、load-rng、cannon.conf、cannon-fm.service 和 cannon-gnss.service。对应挂载目标必须预先存在。GNSS 使用 /opt/cannon-gnss/nmea.py。
+使用编号目录时可同时放置 cannon-boot、load-gauge、load-rng、cannon.conf、cannon-fm.service 和 cannon-gnss.service。对应挂载目标必须预先存在。GNSS 使用 /opt/cannon-gnss/nmea.py。

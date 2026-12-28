@@ -16,6 +16,14 @@ ip link set lo up 2>/dev/null
 # Early userspace supplies policy only. Drivers bind via platform modaliases.
 mkdir -p /run/modprobe.d
 {
+    if [[ -s /etc/wifi-mac ]]; then
+        mac=$(</etc/wifi-mac)
+        if [[ $mac =~ ^[0-9a-fA-F][02468aAcCeE](:[0-9a-fA-F]{2}){5}$ && $mac != 00:00:00:00:00:00 ]]; then
+            printf 'options wlan_drv_gen4m cannon_mac=%s\n' "$mac"
+        else
+            say 'invalid /etc/wifi-mac, using board defaults'
+        fi
+    fi
     echo 'options rng_core default_quality=0'
     if [ -f /etc/cannon-dedicated-1500ma ]; then
         echo 'options cannon_charge guard=1 dedicated_1500ma=1'
@@ -24,8 +32,6 @@ mkdir -p /run/modprobe.d
     fi
 } > /run/modprobe.d/cannon-board.conf || say 'board policy unavailable'
 
-# WMT 用户态握手由 cannon-wifi.service 负责，驱动加载校准和固定 MAC。
-# 连接和 DHCP 仍由 NetworkManager 管理。
 # Start the USB serial console.
 i=0
 while [ $i -lt 50 ] && [ ! -c /dev/ttyGS0 ]; do sleep 0.1; i=$((i+1)); done

@@ -4,7 +4,7 @@
 | --- | --- |
 | [ramdisk](ramdisk/) | BusyBox init、USB gadget 和切换根文件系统 |
 | [arch](arch/) | systemd 入口、电量跨重启保存和硬件随机数策略 |
-| [cannon-support](cannon-support/) | Arch 软件包、WMT 启动、音频路由和 zram |
+| [cannon-support](cannon-support/) | Arch 软件包、音频路由和 zram |
 | [video](video/) | 需要原厂 vpud 的编解码路径 |
 | [panvk](panvk/) | Steam 私有 PanVK 驱动的 libdisplay-info 兼容库 |
 | [gnss](gnss/) | 原厂导航库桥接和 NMEA 串口 |

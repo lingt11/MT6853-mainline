@@ -8,7 +8,43 @@ from pathlib import Path
 import select
 import subprocess
 
-from bootdsp import END, decode, device
+import fcntl
+import re
+
+START = b'\xaa\xf0'
+END = b'\xaa\x0f'
+
+
+def decode(wire):
+    if not wire.startswith(START) or not wire.endswith(END):
+        raise ValueError('invalid delimiters')
+    raw = bytearray()
+    it = iter(wire[2:-2])
+    for c in it:
+        if c == 0xaa:
+            raise ValueError('unescaped delimiter')
+        if c == 0xde:
+            c = {0xdf: 0xaa, 0xe0: 0xde}.get(next(it, None))
+            if c is None:
+                raise ValueError('bad escape')
+        raw.append(c)
+    if len(raw) < 6 or (int.from_bytes(raw[:2], 'little') & 0xfff) != len(raw)-2:
+        raise ValueError('invalid length')
+    if sum(raw[:-2]) & 0xffff != int.from_bytes(raw[-2:], 'little'):
+        raise ValueError('invalid checksum')
+    return bytes(raw[2:-2])
+
+
+def device():
+    with open('/dev/stpwmt', 'rb', buffering=0) as wmt:
+        ids = tuple(fcntl.ioctl(wmt, 0x8004a00c, n) for n in range(4))
+    if ids != (0x6853, 0x8a00, 0x8a00, 0x10090000):
+        raise SystemExit('Unexpected WMT hardware')
+    name = Path('/sys/module/cannon_wmt_gnss/parameters/registered_node').read_text().strip()
+    if not re.fullmatch('gnss[0-9]+', name):
+        raise SystemExit('No Cannon GNSS node')
+    return name
+
 
 MNL = 'a0cfb5c2d0920aadce11d43d91832d9143575a0d4b682ac44a302ad5d7986ffa'
 

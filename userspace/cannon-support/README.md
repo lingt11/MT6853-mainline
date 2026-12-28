@@ -9,9 +9,9 @@ sh make-source.sh
 makepkg
 ```
 
-按需启用 cannon-wifi、cannon-zram 和 usb-audio-bridge 服务。系统中 /etc/systemd/system 的同名单元优先于包内文件。
+按需启用 cannon-zram 和 usb-audio-bridge 服务。系统中 /etc/systemd/system 的同名单元优先于包内文件。
 
-- Wi-Fi 需要 WMT 和打过[校准补丁](../../kernel/wifi/calibration.patch)的 WLAN 驱动。将原 /cannon13/WIFI_NVRAM 的本机校准数据安装到 /usr/lib/firmware/cannon/WIFI_NVRAM。可选 /etc/wifi-mac 作为模块参数传入，优先于 wifi.cfg。连接管理交给 NetworkManager。
+- Wi-Fi 由 wlan_drv_gen4m 自动启动。需要配套的 [WMT 补丁](../../kernel/wifi/bringup.patch)、WMT_SOC.cfg 和 SOC2.0 3c_1 原厂固件。升级时停用旧的 cannon-wifi.service 并移除蓝牙对它的依赖。蓝牙应在 systemd-modules-load.service 之后启动，检查 `/dev/stpwmt` 和 `/sys/module/wlan_drv_gen4m/parameters/power_error` 是否存在，无需等待启动器日志。将原 /cannon13/WIFI_NVRAM 的本机校准数据安装到 /usr/lib/firmware/cannon/WIFI_NVRAM。可选 /etc/wifi-mac 作为模块参数传入，优先于 wifi.cfg。连接管理交给 NetworkManager。
 - 音频依赖[声卡和功放](../../kernel/audio/machine/)、ALSA UCM2、PipeWire 和 WirePlumber。USB 桥接使用 /etc/cannon/usb-audio-bridge.conf 中的桌面用户配置。
 - zram 使用 3 GiB、LZ4 和优先级 150。联网校时交给系统时间服务。
 

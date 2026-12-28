@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathIsSymbolicLink=/sys/kernel/config/usb_gadget/g1/configs/c.1/uac2.usb0
 Description=Cannon USB audio bridge (host UAC2 capture to phone speaker)
 After=systemd-modules-load.service sound.target
 StartLimitIntervalSec=60

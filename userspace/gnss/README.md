@@ -8,7 +8,7 @@
 sh build-bridge.sh lab
 ```
 
-把构建后的 lab 目录以及 bootdsp.py、nmea.py 放入手机 /opt/cannon-gnss，安装 cannon-gnss.service 到 /etc/systemd/system 并执行 systemctl daemon-reload。
+把构建后的 lab 目录以及 nmea.py 放入手机 /opt/cannon-gnss，安装 cannon-gnss.service 到 /etc/systemd/system 并执行 systemctl daemon-reload。
 
 服务以非特权身份在独立根目录中加载原厂库。宿主程序独占原始 GNSS 接口。
 

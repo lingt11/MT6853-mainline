@@ -132,7 +132,6 @@ if rootfs_os_allowed /home/archroot/etc/os-release arch archarm && [ -x /home/ar
   }
   bind_optional load-gauge usr/local/lib/cannon-std/load-gauge
   bind_optional load-rng usr/local/lib/cannon-rng144/load
-  bind_optional wifi-bringup usr/lib/cannon/wifi-bringup
   bind_optional cannon-boot usr/local/sbin/cannon-boot
   bind_optional cannon.conf etc/modules-load.d/cannon.conf
   bind_optional cannon-fm.service etc/systemd/system/cannon-fm.service

@@ -5,8 +5,7 @@
 准备本机原厂 32 位运行库、设备树和兼容的 Android 工具链。将解包目录按 [runtime.py](runtime.py) 的路径组织到 stock/，在本目录执行下列命令。生成的 probe/ 仅供本机运行。
 
 ```sh
-python3 runtime.py
-python3 video_devinfo.py "$STOCK_FDT" probe
+python3 runtime.py "$STOCK_FDT"
 clang --target=armv7a-linux-androideabi30 -fPIC -Os -shared -nostdlib -fuse-ld=lld \
   -Wl,-soname,libcannon_event.so -o probe/vendor/lib/libcannon_event.so vpud_event.c
 ```
@@ -28,4 +27,11 @@ systemctl enable --now cannon-vpud.service
 
 需要开放桌面账号时，在首次加载模块前将 `options cannon_video desktop_uid=数字UID` 写入 /etc/modprobe.d/cannon-video.conf，替换为实际 UID，并授予对应视频节点的访问权限。该用户的所有进程均可提交码流。显示与视频仍共用 DMA 映射域，仅处理可信来源。
 
-使用支持 V4L2 M2M 的 FFmpeg 或 GStreamer。mpv 的可选配置见 [cannon-mpv.conf](cannon-mpv.conf)。格式超出驱动能力或设备忙时，由播放器决定是否切换软件解码。
+使用支持 V4L2 M2M 的 FFmpeg 或 GStreamer。格式超出驱动能力或设备忙时，由播放器决定是否切换软件解码。
+
+mpv 可选配置
+
+```ini
+hwdec=v4l2m2m-copy
+hwdec-codecs=h264,hevc,vp9,vp8
+```

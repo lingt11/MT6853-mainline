@@ -1,24 +1,93 @@
+--- a/drivers/misc/mediatek/connectivity/common/common_detect/wmt_detect.c
++++ b/drivers/misc/mediatek/connectivity/common/common_detect/wmt_detect.c
+@@ -75,6 +75,21 @@
+ 
+ extern bool cannon_conn_ready(void);
+ extern int cannon_rf_measured_id(void);
++int cannon_wmt_detect(void);
++int cannon_wmt_detect(void)
++{
++	int soc = wmt_plat_get_soc_chipid();
++
++	if (soc != 0x6853 || !cannon_conn_ready())
++		return -ENODEV;
++	mtk_wcn_wmt_set_chipid(soc);
++	if (wmt_detect_set_chip_type(soc) ||
++	    mtk_wcn_wmt_chipid_query() != soc ||
++	    wmt_detect_get_chip_type() != WMT_CHIP_TYPE_SOC)
++		return -EINVAL;
++	return mtk_wcn_common_drv_init();
++}
++
+ static long wmt_detect_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	int retval = 0;
 --- a/drivers/misc/mediatek/connectivity/common/common_main/linux/wmt_dev.c
 +++ b/drivers/misc/mediatek/connectivity/common/common_main/linux/wmt_dev.c
-@@ -770,6 +770,31 @@
+@@ -770,12 +770,94 @@
  }
  
  /* INT32 WMT_ioctl(struct inode *inode, struct file *filp, UINT32 cmd, unsigned long arg) */
-+/* One boot handshake per WMT instance. A caller may arrive first. */
-+static DECLARE_COMPLETION(cannon_launcher_ready);
 +MODULE_SOFTDEP("pre: cannon_btif_bind btif cannon_conn cannon_emi");
 +
-+int cannon_wait_launcher(void);
++extern int cannon_wmt_detect(void);
++int cannon_start_radio(void);
 +int cannon_wifi_power(bool on);
++static DEFINE_MUTEX(cannon_radio_lock);
++static bool cannon_radio_active;
 +
-+int cannon_wait_launcher(void)
++static int cannon_start_hif(void)
 +{
-+	long left = wait_for_completion_killable_timeout(&cannon_launcher_ready,
-+							msecs_to_jiffies(60000));
++	P_OSAL_OP op;
++	int ret;
 +
-+	return left > 0 ? 0 : left ? (int)left : -ETIMEDOUT;
++	if (hif_info)
++		return 0;
++	ret = wmt_lib_set_hif(0x23); /* MT6853 BTIF */
++	if (ret)
++		return ret;
++	op = wmt_lib_get_free_op();
++	if (!op)
++		return -EBUSY;
++	op->op.opId = WMT_OPID_HIF_CONF;
++	osal_memcpy(op->op.au4OpData, wmt_lib_get_hif(), sizeof(WMT_HIF_CONF));
++	op->op.u4InfoBit = WMT_OP_HIF_BIT;
++	op->signal.timeoutValue = 0;
++	if (!wmt_lib_put_act_op(op))
++		return -EIO;
++	hif_info = 1;
++	return 0;
 +}
-+EXPORT_SYMBOL(cannon_wait_launcher);
++
++/* BT, FM and GNSS share this WMT instance across WLAN reloads. */
++int cannon_start_radio(void)
++{
++	int ret = 0;
++
++	mutex_lock(&cannon_radio_lock);
++	if (cannon_radio_active)
++		goto out;
++	ret = cannon_wmt_detect();
++	if (ret)
++		goto out;
++	if (gWmtInitStatus != WMT_INIT_DONE) {
++		ret = -ENODEV;
++		goto out;
++	}
++	ret = cannon_start_hif();
++	if (ret)
++		goto out;
++	wmt_lib_set_stp_wmt_last_close(0);
++	WRITE_ONCE(cannon_radio_active, true);
++	if (!mtk_wcn_wmt_func_on(WMTDRV_TYPE_LPBK)) {
++		WRITE_ONCE(cannon_radio_active, false);
++		ret = -EIO;
++	}
++out:
++	mutex_unlock(&cannon_radio_lock);
++	return ret;
++}
++EXPORT_SYMBOL(cannon_start_radio);
 +
 +int cannon_wifi_power(bool on)
 +{
@@ -32,22 +101,247 @@
  LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
  {
  	INT32 iRet = 0;
-@@ -871,6 +896,8 @@
- 				break;
- 			case 2:
- 				bRet = mtk_wcn_wmt_func_on(WMTDRV_TYPE_LPBK);
-+				if (bRet == MTK_WCN_BOOL_TRUE)
-+					complete_all(&cannon_launcher_ready);
- 				break;
- 			case 3:
- 				bRet = mtk_wcn_wmt_func_off(WMTDRV_TYPE_LPBK);
+ 	UINT8 *pBuffer = NULL;
+ 
+ 	WMT_DBG_FUNC("cmd (%u), arg (0x%lx)\n", cmd, arg);
++	if (READ_ONCE(cannon_radio_active)) {
++		switch (cmd) {
++		case WMT_IOCTL_SET_PATCH_NAME:
++		case WMT_IOCTL_SET_STP_MODE:
++		case WMT_IOCTL_SET_PATCH_NUM:
++		case WMT_IOCTL_SET_PATCH_INFO:
++		case WMT_IOCTL_SET_ROM_PATCH_INFO:
++		case WMT_IOCTL_SET_LAUNCHER_KILL:
++		case WMT_IOCTL_WMT_CFG_NAME:
++			return -EBUSY;
++		}
++	}
+ 	switch (cmd) {
+ 	case WMT_IOCTL_SET_PATCH_NAME:	/* patch location */
+ 		{
+@@ -1531,7 +1613,7 @@
+ 
+ UINT8 wmt_dev_is_close(VOID)
+ {
+-	return gWmtClose;
++	return !READ_ONCE(cannon_radio_active) && gWmtClose;
+ }
+ 
+ extern bool cannon_conn_ready(void);
+--- a/drivers/misc/mediatek/connectivity/common/common_main/core/wmt_ctrl.c
++++ b/drivers/misc/mediatek/connectivity/common/common_main/core/wmt_ctrl.c
+@@ -574,105 +574,81 @@
+ }
+ 
+ 
+-INT32 wmt_ctrl_patch_search(P_WMT_CTRL_DATA pWmtCtrlData)
+-{
+-	P_DEV_WMT pDev = &gDevWmt;	/* single instance */
+-	INT32 iRet;
+-	UINT8 cmdStr[NAME_MAX + 1] = { 0 };
+-
+-	osal_snprintf(cmdStr, NAME_MAX, "srh_patch");
+-	iRet = wmt_ctrl_ul_cmd(pDev, cmdStr);
+-	if (iRet) {
+-		WMT_WARN_FUNC("wmt_ctrl_ul_cmd fail(%d)\n", iRet);
+-		return -1;
+-	}
+-	return 0;
+-}
+-
+-
+-INT32 wmt_ctrl_get_patch_num(P_WMT_CTRL_DATA pWmtCtrlData)
+-{
+-	P_DEV_WMT pDev = &gDevWmt;	/* single instance */
+-
+-	pWmtCtrlData->au4CtrlData[0] = pDev->patchNum;
+-	return 0;
+-}
+-
+-
+-INT32 wmt_ctrl_get_patch_info(P_WMT_CTRL_DATA pWmtCtrlData)
+-{
+-	P_DEV_WMT pDev = &gDevWmt;	/* single instance */
+-	UINT32 downLoadSeq = 0;
+-	P_WMT_PATCH_INFO pPatchinfo = NULL;
+-	PUINT8 pNbuf = NULL;
+-	PUINT8 pAbuf = NULL;
+-
+-	if (pDev->pWmtPatchInfo == NULL) {
+-		WMT_ERR_FUNC("pWmtPatchInfo is NULL\n");
+-		return -1;
+-	}
+-
+-	downLoadSeq = pWmtCtrlData->au4CtrlData[0];
+-	WMT_DBG_FUNC("download seq is %d\n", downLoadSeq);
+-
+-	pPatchinfo = pDev->pWmtPatchInfo + downLoadSeq - 1;
+-	pNbuf = (PUINT8) pWmtCtrlData->au4CtrlData[1];
+-	pAbuf = (PUINT8) pWmtCtrlData->au4CtrlData[2];
+-	if (pPatchinfo) {
+-		osal_memcpy(pNbuf, pPatchinfo->patchName, osal_sizeof(pPatchinfo->patchName));
+-		osal_memcpy(pAbuf, pPatchinfo->addRess, osal_sizeof(pPatchinfo->addRess));
+-		WMT_DBG_FUNC("get 4 address bytes is 0x%2x,0x%2x,0x%2x,0x%2x", pAbuf[0], pAbuf[1],
+-			     pAbuf[2], pAbuf[3]);
+-	} else
+-		WMT_ERR_FUNC("NULL patchinfo pointer\n");
+-
+-	return 0;
+-}
+-
+-INT32 wmt_ctrl_get_rom_patch_info(P_WMT_CTRL_DATA pWmtCtrlData)
+-{
+-	P_DEV_WMT pDev = &gDevWmt;	/* single instance */
+-	UINT32 type = 0;
+-	struct wmt_rom_patch_info *pPatchinfo = NULL;
+-	PUINT8 pNbuf = NULL;
+-	PUINT8 pAbuf = NULL;
+-	INT32 ret = 0;
+-	UINT8 cmdStr[NAME_MAX + 1] = { 0 };
+-
+-	type = pWmtCtrlData->au4CtrlData[0];
+-	WMT_DBG_FUNC("rom patch type is %d\n", type);
+-	pDev->ip_ver = pWmtCtrlData->au4CtrlData[3];
+-	pDev->fw_ver = pWmtCtrlData->au4CtrlData[4];
+-	WMT_DBG_FUNC("ip version is [%x] [%x]\n", pDev->ip_ver, pDev->fw_ver);
+-
+-	if (!pDev->pWmtRomPatchInfo[WMTDRV_TYPE_WMT]) {
+-		osal_snprintf(cmdStr, NAME_MAX, "srh_rom_patch");
+-		ret = wmt_ctrl_ul_cmd(pDev, cmdStr);
+-		if (ret) {
+-			WMT_WARN_FUNC("wmt_ctrl_ul_cmd fail(%d)\n", ret);
+-			return -1;
+-		}
+-	}
+-
+-	if (type < WMTDRV_TYPE_ANT) {
+-		pPatchinfo = pDev->pWmtRomPatchInfo[type];
+-		pNbuf = (PUINT8) pWmtCtrlData->au4CtrlData[1];
+-		pAbuf = (PUINT8) pWmtCtrlData->au4CtrlData[2];
+-		if (pPatchinfo) {
+-			osal_memcpy(pNbuf, pPatchinfo->patchName, osal_sizeof(pPatchinfo->patchName));
+-			osal_memcpy(pAbuf, pPatchinfo->addRess, osal_sizeof(pPatchinfo->addRess));
+-			WMT_DBG_FUNC("get 4 address bytes is 0x%2x,0x%2x,0x%2x,0x%2x",
+-					pAbuf[0], pAbuf[1], pAbuf[2], pAbuf[3]);
+-		} else {
+-			WMT_ERR_FUNC("NULL patchinfo pointer\n");
+-			ret = 1;
+-		}
+-	} else {
+-		WMT_ERR_FUNC("rom patch type %d is error!\n", type);
+-		ret = -1;
+-	}
+-
+-	return ret;
++/* MT6853 SOC2.0 3c_1. Do not accept load addresses from userspace. */
++struct cannon_patch {
++	const char *name;
++	u32 size;
++	u8 addr[4];
++};
++
++static const struct cannon_patch cannon_mcu = {
++	"soc2_0_patch_mcu_3c_1_hdr.bin", 21326, {0, 0xc0, 1, 0}
++};
++static const struct cannon_patch cannon_rom[WMTDRV_TYPE_ANT] = {
++	[WMTDRV_TYPE_BT] = {"soc2_0_ram_bt_3c_1_hdr.bin", 745832, {0, 0, 0x11, 0xf0}},
++	[WMTDRV_TYPE_WIFI] = {"soc2_0_ram_wifi_3c_1_hdr.bin", 252796, {0, 0, 0x1d, 0xf0}},
++	[WMTDRV_TYPE_WMT] = {"soc2_0_ram_mcu_3c_1_hdr.bin", 91132, {0, 0, 0, 0xf0}},
++};
++
++static int cannon_patch_info(P_WMT_CTRL_DATA ctrl, const struct cannon_patch *p)
++{
++	if (!p->name)
++		return 1;
++	strcpy((char *)ctrl->au4CtrlData[1], p->name);
++	memcpy((void *)ctrl->au4CtrlData[2], p->addr, sizeof(p->addr));
++	return 0;
++}
++
++static bool cannon_header_ok(const char *name, const osal_firmware *fw)
++{
++	const struct cannon_patch *p = &cannon_mcu;
++	int i;
++
++	if (strcmp(name, p->name)) {
++		for (i = 0; i < ARRAY_SIZE(cannon_rom); i++) {
++			p = &cannon_rom[i];
++			if (p->name && !strcmp(name, p->name))
++				break;
++		}
++		if (i == ARRAY_SIZE(cannon_rom))
++			return false;
++		if (fw->size != p->size || fw->data[31] != i)
++			return false;
++	}
++	return fw->size == p->size &&
++	       !memcmp(fw->data + 16, "ALPS\x8a\x00\x8a\x00\x11", 9) &&
++	       !memcmp(fw->data + 25, p->addr + 1, 3);
++}
++
++INT32 wmt_ctrl_patch_search(P_WMT_CTRL_DATA ctrl)
++{
++	gDevWmt.patchNum = 1;
++	return 0;
++}
++
++INT32 wmt_ctrl_get_patch_num(P_WMT_CTRL_DATA ctrl)
++{
++	ctrl->au4CtrlData[0] = 1;
++	return 0;
++}
++
++INT32 wmt_ctrl_get_patch_info(P_WMT_CTRL_DATA ctrl)
++{
++	if (ctrl->au4CtrlData[0] != 1)
++		return -EINVAL;
++	return cannon_patch_info(ctrl, &cannon_mcu);
++}
++
++INT32 wmt_ctrl_get_rom_patch_info(P_WMT_CTRL_DATA ctrl)
++{
++	u32 type = ctrl->au4CtrlData[0];
++
++	if (type >= ARRAY_SIZE(cannon_rom) ||
++	    ctrl->au4CtrlData[3] != 0x10090000 || ctrl->au4CtrlData[4] != 0x8a00)
++		return -ENODEV;
++	gDevWmt.ip_ver = ctrl->au4CtrlData[3];
++	gDevWmt.fw_ver = ctrl->au4CtrlData[4];
++	return cannon_patch_info(ctrl, &cannon_rom[type]);
+ }
+ 
+ INT32 wmt_ctrl_update_patch_version(P_WMT_CTRL_DATA pWmtCtrlData)
+@@ -905,7 +881,10 @@
+ 	WMT_DBG_FUNC("BF get patch, pPatch(%p)\n", pPatch);
+ 	if ((pFullPatchName != NULL)
+ 	    && (wmt_dev_patch_get(pFullPatchName, &pPatch) == 0)) {
+-		/*get full name patch success */
++		if (!cannon_header_ok(pFullPatchName, pPatch)) {
++			wmt_dev_patch_put(&pPatch);
++			return -EINVAL;
++		}
+ 		WMT_DBG_FUNC("get full patch name(%s) buf(0x%p) size(%zu)\n",
+ 			     pFullPatchName, (pPatch)->data, (pPatch)->size);
+ 		WMT_DBG_FUNC("AF get patch, pPatch(%p)\n", pPatch);
+@@ -921,7 +900,10 @@
+ 		WMT_DBG_FUNC("get def patch name(%s) buf(0x%p) size(%zu)\n",
+ 			     pDefPatchName, (pPatch)->data, (pPatch)->size);
+ 		WMT_DBG_FUNC("AF get patch, pPatch(%p)\n", pPatch);
+-		/*get full name patch success */
++		if (!cannon_header_ok(pDefPatchName, pPatch)) {
++			wmt_dev_patch_put(&pPatch);
++			return -EINVAL;
++		}
+ 		*ppBuf = (PUINT8)(pPatch)->data;
+ 		*pSize = (pPatch)->size;
+ 		gDevWmt.pPatch = pPatch;
 --- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
 +++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
 @@ -5290,11 +5290,30 @@
  /*----------------------------------------------------------------------------*/
  /* 1 Module Entry Point */
  extern bool cannon_conn_ready(void);
-+extern int cannon_wait_launcher(void);
++extern int cannon_start_radio(void);
 +extern int cannon_wifi_power(bool on);
 +static bool cannon_owns_power;
 +static int cannon_power_error;
@@ -68,7 +362,7 @@
  	int ret = 0;
  	struct GLUE_INFO *prGlueInfo = NULL;
  #if CFG_WLAN_ASSISTANT_NVRAM
-+	ret = cannon_wait_launcher();
++	ret = cannon_start_radio();
 +	if (ret)
 +		return ret;
  	ret = cannon_load_calibration();
@@ -98,13 +392,3 @@
  #if CFG_SUPPORT_PERSIST_NETDEV
  	uint32_t u4Idx = 0;
  	struct GLUE_INFO *prGlueInfo = NULL;
---- a/drivers/misc/mediatek/btif/common/mtk_btif.c
-+++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
-@@ -3745,6 +3745,7 @@
- 
- MODULE_AUTHOR("MBJ/WCN/SE/SS1/Chaozhong.Liang");
- MODULE_DESCRIPTION("MTK BTIF Driver$1.0$");
-+MODULE_SOFTDEP("pre: cannon_btif_bind");
- MODULE_LICENSE("GPL");
- 
- /*---------------------------------------------------------------------------*/
